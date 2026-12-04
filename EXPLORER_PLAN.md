@@ -76,18 +76,17 @@ References: [eframe](https://docs.rs/eframe/latest/eframe/),
 
 | Entity | Inspection features |
 | --- | --- |
-| Route | Raw fields, agency link, paginated trips, distinct shapes, variant selection |
-| Trip | Raw fields, route/service links, shape, numbered stop calls and ordered times |
-| Stop | Position, parent/children, group, serving routes/trips, scheduled departures |
-| Stop group | Representative point, bounds, all member locations and raw membership |
-| Service | Weekday calendar, date range, added/removed dates, related trips |
+| Route | Raw fields, agency link, patterns, paginated trips, distinct shapes, variant selection |
+| Trip | Raw fields (realtime id, product), route/service links, pattern, shape, numbered stop calls and ordered times |
+| Stop | Position, parent/children, serving patterns/routes/trips, scheduled departures |
+| Service | Materialized `service_dates`, related trips |
 | Shape | Geometry, paginated ordered points, referencing trips |
 | Agency | Stored fields and routes |
 | Transfer | Raw rule fields and links to referenced stops, routes, and trips |
 | Database | Path, schema/import/feed metadata, domain table browsing and schema details |
 
-Relationship metadata must cover source-ID references as well as declared SQL
-foreign keys. Keep derived stop groups distinguishable from imported GTFS stops.
+Relationship metadata should follow the declared integer foreign keys. Keep
+derived tables (patterns, service dates) distinguishable from imported GTFS data.
 Raw views describe stored database values, not original GTFS fields discarded
 or normalized during import. Hide FTS/R-tree implementation tables by default;
 offer them in an advanced schema view.
@@ -101,7 +100,7 @@ can still serve different stops. Variant summaries should distinguish direction,
 shape, and ordered stop sequence, with computation bounded or performed lazily.
 
 Allow optional service-date filtering, with an explicit all-services mode as
-the initial inspection default. Reuse calendar exception semantics. Do not choose
+the initial inspection default. Use the materialized `service_dates` table. Do not choose
 today silently when inspecting an archived schedule. Display service-day times
 above 24:00 faithfully, alongside their stored seconds where requested.
 
@@ -118,14 +117,14 @@ those rows in the inspector. Clicking a marker should expose overlapping calls.
 2. Route-to-trip vertical slice: select a route, inspect its shapes, select a
    trip, and synchronize stop-table selection with map highlights. Keep the UI
    responsive during queries and rapid selection changes.
-3. Connected exploration: stops, groups, agencies, services, transfers, history,
+3. Connected exploration: stops, agencies, services, transfers, history,
    optional date filters, and installed-version discovery.
 4. Raw browsing and polish: all domain tables, schema details, allowlisted
    filters/sorts, row export, persisted navigation preferences, and bounded caches.
 
 Verify queries with small fixtures containing multiple route variants, shared
 shapes with different stop patterns, missing shapes/coordinates, repeated stops,
-calendar exceptions, composite keys, and after-midnight times. Test stale-result
+service dates, composite keys, and after-midnight times. Test stale-result
 rejection and read-only behavior. Manually exercise a national feed for query
 latency, memory bounds, map interaction, and concurrent service activation.
 
@@ -182,15 +181,15 @@ shutdown on sending to an abandoned result queue.
   with page cursors and fetch one extra row to determine whether another page
   exists. Total counts and arbitrary column sorting can wait.
 - Trips: route-scoped, 100 rows per page ordered by internal ID, showing source
-  ID, headsign, direction, service ID, and shape ID. Include all services in this
+  ID, realtime ID, product, headsign, direction, service ID, and shape ID. Include all services in this
   milestone; date filtering comes in stage 3.
 - Route map: list distinct shape IDs with referencing trip counts separately
   from the paginated trip list. Initially enable the first shape, and let users
   toggle additional shapes with at most 20 enabled at once. Make this selection
-  limit visible. Do not label shape groups as complete stop-pattern variants;
-  full stop-pattern grouping is follow-up work.
+  limit visible. Shapes are not stop patterns; the route's patterns (distinct stop
+  sequences from `patterns`) are listed separately in a collapsible section.
 - Selected trip: highlight its actual shape and numbered stop calls. Render
-  stored times as service-day strings and expose raw seconds. Preserve nulls and
+  stored times as service-day `HH:MM:SS` strings (hours may exceed 24) and expose raw seconds. Preserve nulls and
   repeated calls. In this milestone missing shapes show markers only.
 - Fit map bounds when selecting a different route/trip or pressing Fit, never
   on every repaint. Selecting a stop row highlights and reveals its marker;

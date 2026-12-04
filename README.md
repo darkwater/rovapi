@@ -165,9 +165,9 @@ cargo run -p rovapi-explorer
 By default it opens the active schedule named in `ROVAPI_DATA_DIR/active.json`
 (`./data/active.json` when the variable is unset). Use
 `--database ./data/schedules/<version>.sqlite` to inspect another version.
-Search and page through routes, inspect route fields and distinct shapes on a
+Search and page through routes, inspect route fields, its stop patterns and distinct shapes on a
 Walkers map with OpenStreetMap tiles, then select a trip to see its exact shape
-and ordered stop calls. The map keeps its transit overlays when tiles are
+and ordered stop calls (service-day times, realtime id and product name included). The map keeps its transit overlays when tiles are
 unavailable. An existing database file
 is required; the explorer does not import feeds or acquire the service's
 data-directory writer lock.

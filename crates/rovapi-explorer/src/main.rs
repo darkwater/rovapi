@@ -8,11 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use db::{Data, Query, Request, ResultMessage, RouteRow, ShapeSummary, Slot, TripDetail, TripRow};
+use db::{
+    Data, Point, Query, Request, ResultMessage, RouteRow, ShapeSummary, Slot, TripDetail, TripRow,
+    clock,
+};
 use eframe::egui::{self, Color32};
 use egui_table::{CellInfo, Column, HeaderCellInfo, HeaderRow, Table, TableDelegate};
 use rovapi::Config;
-use rovapi_models::{ScheduledStopCall, ShapePoint};
+use rovapi_models::{RouteDetails, StopCall};
 use walkers::{
     HttpTiles, Map, MapMemory, Plugin, Projector, Tiles, lon_lat, sources::OpenStreetMap,
 };
@@ -75,9 +78,9 @@ struct Explorer {
     routes_more: bool,
     route_cursors: Vec<i64>,
     route_page: usize,
-    route: Option<RouteRow>,
+    route: Option<(i64, Box<RouteDetails>)>,
     shapes: Vec<ShapeSummary>,
-    enabled_shapes: BTreeMap<String, Vec<ShapePoint>>,
+    enabled_shapes: BTreeMap<String, Vec<Point>>,
     trips: Vec<TripRow>,
     trips_more: bool,
     trip_cursors: Vec<i64>,
@@ -257,11 +260,15 @@ impl Explorer {
                     self.routes = rows;
                     self.routes_more = has_more;
                 }
-                Ok(Data::Route { row, shapes }) => {
-                    self.route = Some(row.clone());
+                Ok(Data::Route {
+                    id,
+                    details,
+                    shapes,
+                }) => {
+                    self.route = Some((id, details));
                     self.shapes = shapes;
                     self.enqueue(Query::Trips {
-                        route_id: row.id,
+                        route_id: id,
                         after: 0,
                     });
                     if let Some(first) = self.shapes.first() {
@@ -279,8 +286,8 @@ impl Explorer {
                     self.enabled_shapes.insert(id, points);
                 }
                 Ok(Data::Trip(detail)) => {
-                    self.fit_points(&detail.shape, &detail.calls);
-                    self.trip = Some(detail);
+                    self.fit_points(&detail.shape, detail.calls());
+                    self.trip = Some(*detail);
                 }
             }
             if is_open {
@@ -289,8 +296,8 @@ impl Explorer {
         }
     }
 
-    fn fit_points(&mut self, points: &[ShapePoint], calls: &[ScheduledStopCall]) {
-        let positions = points.iter().map(|p| (p.longitude, p.latitude)).chain(
+    fn fit_points(&mut self, points: &[Point], calls: &[StopCall]) {
+        let positions = points.iter().map(|p| (p[0], p[1])).chain(
             calls
                 .iter()
                 .filter_map(|c| Some((c.stop.longitude?, c.stop.latitude?))),
@@ -322,11 +329,11 @@ impl Explorer {
             .map(|r| {
                 vec![
                     r.id.to_string(),
-                    r.route.source_id.to_string(),
+                    r.source_id.clone(),
                     format!(
                         "{} {}",
-                        r.route.short_name.as_deref().unwrap_or(""),
-                        r.route.long_name.as_deref().unwrap_or("")
+                        r.short_name.as_deref().unwrap_or(""),
+                        r.long_name.as_deref().unwrap_or("")
                     ),
                 ]
             })
@@ -352,7 +359,7 @@ impl Explorer {
         if let Some(index) = delegate.clicked
             && let Some(row) = self.routes.get(index)
         {
-            self.select_route(row.route.source_id.to_string());
+            self.select_route(row.source_id.clone());
         }
         ui.horizontal(|ui| {
             if ui
@@ -383,22 +390,22 @@ impl Explorer {
             .map(|r| {
                 vec![
                     r.id.to_string(),
-                    r.trip.source_id.to_string(),
-                    r.trip.headsign.clone().unwrap_or_default(),
-                    r.trip
-                        .direction_id
-                        .map(|v| v.to_string())
-                        .unwrap_or_default(),
-                    r.trip.service_id.to_string(),
-                    r.trip
-                        .shape_id
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
+                    r.source_id.clone(),
+                    r.realtime_id.clone().unwrap_or_default(),
+                    r.long_name.clone().unwrap_or_default(),
+                    r.headsign.clone().unwrap_or_default(),
+                    r.direction_id.map(|v| v.to_string()).unwrap_or_default(),
+                    r.service.clone(),
+                    r.shape.clone().unwrap_or_default(),
                 ]
             })
             .collect();
-        let mut delegate = Grid::new(["ID", "Trip", "Headsign", "Dir", "Service", "Shape"], rows);
+        let mut delegate = Grid::new(
+            [
+                "ID", "Trip", "Realtime", "Product", "Headsign", "Dir", "Service", "Shape",
+            ],
+            rows,
+        );
         ui.push_id("trips-table", |ui| {
             Table::new()
                 .id_salt("trips")
@@ -406,7 +413,9 @@ impl Explorer {
                 .columns(vec![
                     Column::new(55.0),
                     Column::new(150.0),
-                    Column::new(180.0),
+                    Column::new(130.0),
+                    Column::new(90.0),
+                    Column::new(160.0),
                     Column::new(40.0),
                     Column::new(100.0),
                     Column::new(120.0),
@@ -417,7 +426,7 @@ impl Explorer {
         if let Some(index) = delegate.clicked
             && let Some(row) = self.trips.get(index)
         {
-            self.select_trip(row.trip.source_id.to_string());
+            self.select_trip(row.source_id.clone());
         }
         ui.horizontal(|ui| {
             if ui
@@ -446,49 +455,72 @@ impl Explorer {
             self.trips.clear();
             self.trips_more = false;
             self.enqueue(Query::Trips {
-                route_id: route.id,
+                route_id: route.0,
                 after: self.trip_cursors[self.trip_page],
             });
         }
     }
 
     fn detail(&mut self, ui: &mut egui::Ui) {
-        let Some(route) = &self.route else {
+        let Some((route_db_id, details)) = &self.route else {
             ui.label("Select a route to inspect it.");
             return;
         };
+        let route_db_id = *route_db_id;
+        let summary = &details.route.summary;
         ui.heading(format!(
             "Route {}",
-            route
-                .route
-                .short_name
-                .as_deref()
-                .unwrap_or(route.route.source_id.as_str())
+            summary.short_name.as_deref().unwrap_or(summary.id.as_str())
         ));
         ui.label(format!(
-            "Database ID: {}   Source ID: {}",
-            route.id, route.route.source_id
+            "Database ID: {route_db_id}   Source ID: {}",
+            summary.id
         ));
         if ui.button("Copy route ID").clicked() {
-            ui.ctx().copy_text(route.route.source_id.to_string());
+            ui.ctx().copy_text(summary.id.to_string());
         }
         ui.label(format!(
-            "Short name: {}   Long name: {}   Agency: {}   Type: {}",
-            option(&route.route.short_name),
-            option(&route.route.long_name),
-            route
-                .route
-                .agency_source_id
+            "Short name: {}   Long name: {}   Agency: {}   Type: {} ({:?})",
+            option(&summary.short_name),
+            option(&summary.long_name),
+            summary
+                .agency_id
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "NULL".into()),
-            route.route.route_type
+            summary.route_type,
+            summary.mode
         ));
         ui.label(format!(
             "Color: {}   Text color: {}",
-            option(&route.route.color),
-            option(&route.route.text_color)
+            option(&summary.color),
+            option(&summary.text_color)
         ));
+        let patterns: Vec<String> = details
+            .patterns
+            .iter()
+            .map(|p| {
+                format!(
+                    "#{} dir {} -> {}: {} stops, {} trips",
+                    p.id,
+                    p.direction_id.map_or("-".into(), |d| d.to_string()),
+                    p.headsign.as_deref().unwrap_or("?"),
+                    p.stops.len(),
+                    p.trip_count
+                )
+            })
+            .collect();
+        egui::CollapsingHeader::new(format!("Patterns ({})", patterns.len()))
+            .id_salt("patterns")
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for line in &patterns {
+                            ui.label(line);
+                        }
+                    });
+            });
         ui.separator();
         ui.label(format!(
             "Shapes (showing up to 500; {}) — select up to 20",
@@ -526,7 +558,7 @@ impl Explorer {
             ui.heading("Trips");
             if ui.button("Fit map").clicked() {
                 if let Some(trip) = &self.trip {
-                    let (shape, calls) = (trip.shape.clone(), trip.calls.clone());
+                    let (shape, calls) = (trip.shape.clone(), trip.calls().to_vec());
                     self.fit_points(&shape, &calls);
                 } else if let Some(points) = self.enabled_shapes.values().next().cloned() {
                     self.fit_points(&points, &[]);
@@ -540,17 +572,39 @@ impl Explorer {
         );
         if let Some(trip) = &self.trip {
             ui.separator();
-            ui.heading(format!("Trip {}", trip.trip.source_id));
-            ui.label(format!("Database ID: {}   Route: {}   Service: {}   Headsign: {}   Short name: {}   Direction: {}   Shape: {}", trip.id, trip.trip.route_id, trip.trip.service_id, option(&trip.trip.headsign), option(&trip.trip.short_name), trip.trip.direction_id.map(|v| v.to_string()).unwrap_or_else(|| "NULL".into()), trip.trip.shape_id.as_ref().map(ToString::to_string).unwrap_or_else(|| "NULL".into())));
+            let t = &trip.details.trip;
+            ui.heading(format!("Trip {}", t.id));
+            ui.label(format!(
+                "Database ID: {}   Route: {}   Service dates: {}   Headsign: {}   Short name: {}   Product: {}   Realtime ID: {}",
+                trip.id,
+                trip.details.route.id,
+                trip.details.service_dates.len(),
+                option(&t.headsign),
+                option(&t.short_name),
+                option(&t.long_name),
+                option(&t.realtime_id),
+            ));
+            ui.label(format!(
+                "Direction: {}   Shape: {}   Pattern: {}   Block: {}",
+                t.direction_id.map_or("NULL".into(), |v| v.to_string()),
+                trip.details
+                    .shape_id
+                    .as_ref()
+                    .map_or("NULL", |s| s.as_str()),
+                trip.details
+                    .pattern_id
+                    .as_ref()
+                    .map_or("NULL", |s| s.as_str()),
+                option(&trip.details.block_id),
+            ));
             if ui.button("Copy trip ID").clicked() {
-                ui.ctx().copy_text(trip.trip.source_id.to_string());
+                ui.ctx().copy_text(t.id.to_string());
             }
         }
         let map_height = 420.0;
-        let overlays: Vec<&[ShapePoint]> =
-            self.enabled_shapes.values().map(Vec::as_slice).collect();
+        let overlays: Vec<&[Point]> = self.enabled_shapes.values().map(Vec::as_slice).collect();
         let trip_line = self.trip.as_ref().map_or(&[][..], |t| t.shape.as_slice());
-        let markers = self.trip.as_ref().map_or(&[][..], |t| t.calls.as_slice());
+        let markers = self.trip.as_ref().map_or(&[][..], |t| t.calls());
         let center = self.map.detached().unwrap_or_else(|| lon_lat(5.12, 52.09));
         let before_map_selection = self.selected_call;
         ui.allocate_ui_with_layout(
@@ -576,13 +630,13 @@ impl Explorer {
             self.reveal_call = true;
         }
         if let Some(trip) = &self.trip {
-            ui.heading(format!("Stop calls ({})", trip.calls.len()));
+            ui.heading(format!("Stop calls ({})", trip.calls().len()));
             let mut delegate = CallsGrid {
-                calls: &trip.calls,
+                calls: trip.calls(),
                 clicked: None,
                 selected: self.selected_call,
             };
-            let height = (trip.calls.len() as f32 * 24.0 + 32.0).clamp(90.0, 320.0);
+            let height = (trip.calls().len() as f32 * 24.0 + 32.0).clamp(90.0, 320.0);
             let reveal = if std::mem::take(&mut self.reveal_call) {
                 self.selected_call
             } else {
@@ -604,7 +658,7 @@ impl Explorer {
                             Column::new(90.0),
                             Column::new(75.0),
                         ])
-                        .num_rows(trip.calls.len() as u64);
+                        .num_rows(trip.calls().len() as u64);
                     if let Some(index) = reveal {
                         table = table.scroll_to_row(index as u64, Some(egui::Align::Center));
                     }
@@ -617,9 +671,9 @@ impl Explorer {
             if let Some(index) = delegate.clicked {
                 self.selected_call = Some(index);
             }
-            if let Some(selected) = self.selected_call.and_then(|index| trip.calls.get(index)) {
+            if let Some(selected) = self.selected_call.and_then(|index| trip.calls().get(index)) {
                 let overlap: Vec<_> = trip
-                    .calls
+                    .calls()
                     .iter()
                     .enumerate()
                     .filter(|(_, call)| {
@@ -744,7 +798,7 @@ impl<const N: usize> TableDelegate for Grid<N> {
 }
 
 struct CallsGrid<'a> {
-    calls: &'a [ScheduledStopCall],
+    calls: &'a [StopCall],
     clicked: Option<usize>,
     selected: Option<usize>,
 }
@@ -761,17 +815,17 @@ impl TableDelegate for CallsGrid<'_> {
         };
         let value: Cow<'_, str> = match cell.col_nr {
             0 => call.stop_sequence.to_string().into(),
-            1 => call.stop.source_id.as_str().into(),
+            1 => call.stop.id.as_str().into(),
             2 => call.stop.name.as_str().into(),
-            3 => option(&call.scheduled_arrival).into(),
+            3 => clock(call.arrival_seconds).into(),
             4 => call
-                .scheduled_arrival_seconds
+                .arrival_seconds
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "NULL".into())
                 .into(),
-            5 => option(&call.scheduled_departure).into(),
+            5 => clock(call.departure_seconds).into(),
             6 => call
-                .scheduled_departure_seconds
+                .departure_seconds
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "NULL".into())
                 .into(),
@@ -787,9 +841,9 @@ impl TableDelegate for CallsGrid<'_> {
 }
 
 struct TransitOverlay<'a> {
-    lines: Vec<&'a [ShapePoint]>,
-    selected_line: &'a [ShapePoint],
-    markers: &'a [ScheduledStopCall],
+    lines: Vec<&'a [Point]>,
+    selected_line: &'a [Point],
+    markers: &'a [StopCall],
     selected: &'a mut Option<usize>,
 }
 impl Plugin for TransitOverlay<'_> {
@@ -856,7 +910,7 @@ impl Plugin for TransitOverlay<'_> {
 fn draw_line(
     painter: &egui::Painter,
     projector: &Projector,
-    points: &[ShapePoint],
+    points: &[Point],
     color: Color32,
     width: f32,
 ) {
@@ -866,8 +920,8 @@ fn draw_line(
         return;
     };
     for point in sampled {
-        let a = projector.project(lon_lat(previous.longitude, previous.latitude));
-        let b = projector.project(lon_lat(point.longitude, point.latitude));
+        let a = projector.project(lon_lat(previous[0], previous[1]));
+        let b = projector.project(lon_lat(point[0], point[1]));
         painter.line_segment(
             [egui::pos2(a.x, a.y), egui::pos2(b.x, b.y)],
             egui::Stroke::new(width, color),
