@@ -59,6 +59,16 @@ pub struct Operator {
     pub phone: Option<String>,
 }
 
+/// A brand lines are marketed under, such as U-OV or RRReis, which can
+/// differ from the operator running them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brand {
+    /// The NeTEx id, such as `NL:CXX:Branding:UOV`.
+    pub id: String,
+    pub name: String,
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Bus,
@@ -84,6 +94,8 @@ pub struct Line {
     pub colour: Option<String>,
     /// Hex `RRGGBB`.
     pub text_colour: Option<String>,
+    /// The id of the line's brand, if it has one.
+    pub brand: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +160,7 @@ pub struct Journey {
 pub struct NetexTimetable {
     pub header: NetexHeader,
     pub operators: Vec<Operator>,
+    pub brands: Vec<Brand>,
     pub lines: Vec<Line>,
     pub stop_points: Vec<StopPoint>,
     pub shapes: Vec<Shape>,

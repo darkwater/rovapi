@@ -93,6 +93,7 @@ pub(super) struct RawJourney {
 pub(super) struct Collected {
     pub header: HeaderBuilder,
     pub operators: Vec<Operator>,
+    pub brands: Vec<super::Brand>,
     pub lines: Vec<super::Line>,
     pub line_access: HashMap<String, Option<bool>>,
     pub stops: Vec<StopPoint>,
@@ -301,6 +302,17 @@ impl Collected {
         self.header.record(&node);
         match node.name.as_str() {
             "Operator" => self.operator(&node),
+            "Branding" => {
+                if let Some(name) = node.text_of("Name").or_else(|| node.text_of("ShortName"))
+                    && !node.id.is_empty()
+                {
+                    self.brands.push(super::Brand {
+                        id: node.id.clone(),
+                        name: name.trim().to_owned(),
+                        url: node.text_of("Url").map(|url| url.trim().to_owned()),
+                    });
+                }
+            }
             "Line" => self.line(&node),
             "ScheduledStopPoint" => self.stop(&node),
             "PassengerStopAssignment" => {
@@ -432,6 +444,7 @@ impl Collected {
             mode: mode(node.text_of("TransportMode")),
             colour: colour("Colour"),
             text_colour: colour("TextColour"),
+            brand: node.ref_of("BrandingRef").map(ToString::to_string),
         });
     }
 

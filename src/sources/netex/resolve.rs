@@ -180,6 +180,7 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
     Ok(NetexTimetable {
         header,
         operators: raw.operators,
+        brands: raw.brands,
         lines: raw.lines,
         stop_points,
         shapes,

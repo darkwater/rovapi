@@ -63,6 +63,12 @@
                             </CustomerServiceContactDetails>
                         </Operator>
                     </organisations>
+                    <typesOfValue>
+                        <Branding version="1" id="NL:GVB:Branding:Tram">
+                            <Name>GVB Tram</Name>
+                            <Url>https://www.gvb.nl/tram</Url>
+                        </Branding>
+                    </typesOfValue>
                     <lines>
                         <Line version="1" id="NL:GVB:Line:19">
                             <privateCodes>
@@ -72,6 +78,7 @@
                             <TransportMode>tram</TransportMode>
                             <PublicCode>19</PublicCode>
                             <OperatorRef ref="NL:GVB:Operator:GVB" version="1"/>
+                            <BrandingRef ref="NL:GVB:Branding:Tram" version="1"/>
                             <Presentation>
                                 <Colour>77216f</Colour>
                                 <TextColour>FFFFFF</TextColour>

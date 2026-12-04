@@ -342,14 +342,16 @@ impl FeedBuilder {
         dates: &BTreeSet<Date>,
     ) -> Result<(), BuildError> {
         self.summary.netex_files += 1;
-        for operator in &timetable.operators {
-            self.agency(
-                &operator.data_owner_code,
-                &operator.name,
-                operator.url.as_deref(),
-                operator.phone.as_deref(),
-            )?;
-        }
+        let operators: HashMap<&str, _> = timetable
+            .operators
+            .iter()
+            .map(|operator| (operator.data_owner_code.as_str(), operator))
+            .collect();
+        let brands: HashMap<&str, _> = timetable
+            .brands
+            .iter()
+            .map(|brand| (brand.id.as_str(), brand))
+            .collect();
         let lines: HashMap<&str, _> = timetable
             .lines
             .iter()
@@ -381,9 +383,32 @@ impl FeedBuilder {
                 continue;
             }
             if used_lines.insert(line.id.as_str()) {
+                // Riders know lines by their brand (U-OV, RRReis, Breng),
+                // which can differ from the operator running them.
+                let operator = operators.get(line.data_owner_code.as_str());
+                let brand = line
+                    .brand
+                    .as_deref()
+                    .and_then(|id| brands.get(id))
+                    .filter(|brand| !brand.name.is_empty());
+                let agency_id = match brand {
+                    Some(brand) => format!("{}:{}", line.data_owner_code, brand.name),
+                    None => line.data_owner_code.clone(),
+                };
+                self.agency(
+                    &agency_id,
+                    brand
+                        .map(|brand| brand.name.as_str())
+                        .or(operator.map(|operator| operator.name.as_str()))
+                        .unwrap_or(&line.data_owner_code),
+                    brand
+                        .and_then(|brand| brand.url.as_deref())
+                        .or(operator.and_then(|operator| operator.url.as_deref())),
+                    operator.and_then(|operator| operator.phone.as_deref()),
+                )?;
                 self.route(
                     &line.id,
-                    &line.data_owner_code,
+                    &agency_id,
                     line.public_code.as_deref(),
                     Some(line.name.as_str()),
                     netex_route_type(line.mode),

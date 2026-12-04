@@ -73,6 +73,7 @@ fn is_record(name: &[u8]) -> bool {
         b"PublicationTimestamp"
             | b"ValidBetween"
             | b"Operator"
+            | b"Branding"
             | b"Line"
             | b"ScheduledStopPoint"
             | b"PassengerStopAssignment"

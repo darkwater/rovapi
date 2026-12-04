@@ -85,7 +85,14 @@ fn operators_lines_and_stops() {
             mode: Mode::Tram,
             colour: Some("77216F".into()),
             text_colour: Some("FFFFFF".into()),
+            brand: Some("NL:GVB:Branding:Tram".into()),
         }]
+    );
+    assert_eq!(table.brands.len(), 1);
+    assert_eq!(table.brands[0].name, "GVB Tram");
+    assert_eq!(
+        table.brands[0].url.as_deref(),
+        Some("https://www.gvb.nl/tram")
     );
     assert_eq!(table.stop_points.len(), 3);
     let azartplein = &table.stop_points[0];
