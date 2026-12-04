@@ -1,3 +1,4 @@
 route_id,service_id,trip_id,realtime_trip_id,trip_headsign,trip_short_name,trip_long_name,direction_id,shape_id,wheelchair_accessible,bikes_allowed
 route-8,weekday,trip-late,EX:8:901,Science Park,901,Nachtbus,0,shape-8,1,
 route-8,weekday,trip-day,EX:8:100,Noordlaan,100,,0,shape-8,1,2
+route-8,weekday,trip-night,EX:8:902,Science Park,902,Nachtbus,0,shape-8,1,

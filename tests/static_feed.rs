@@ -99,7 +99,7 @@ async fn fixture_app(temporary: &TemporaryDirectory) -> axum::Router {
         .import_and_activate(&version, fixture_zip(&fixture), ImportLimits::default())
         .unwrap();
     assert_eq!(summary.stops, 6);
-    assert_eq!(summary.stop_times, 5);
+    assert_eq!(summary.stop_times, 7);
     assert_eq!(summary.patterns, 2);
     assert_eq!(summary.transfers, 1);
     assert_eq!(data.active().unwrap(), Some(active));
@@ -171,15 +171,20 @@ async fn departures_follow_the_calendar_and_cross_midnight() {
     let temporary = TemporaryDirectory::new();
     let app = fixture_app(&temporary).await;
 
-    // Monday 28 September is removed by calendar_dates; the next run is
-    // outside the 24-hour window.
+    // Monday 28 September is removed by calendar_dates. The only departure in
+    // the next 24 hours is the night bus that Tuesday's service runs at 01:30.
     let removed: DeparturesPage = json(
         &app,
         "/stops/platform-a/departures?from=2026-09-28T05:00:00Z",
     )
     .await;
-    assert!(removed.departures.is_empty());
-    assert!(removed.next_cursor.is_none());
+    let trips: Vec<_> = removed
+        .departures
+        .iter()
+        .map(|d| d.trip.id.as_str())
+        .collect();
+    assert_eq!(trips, ["trip-night"]);
+    assert_eq!(removed.departures[0].service_date, date(2026, 9, 29));
 
     // Saturday 3 October is added. Its 25:11 trip leaves at 01:11 on Sunday
     // and must be found when asking from just after midnight.
@@ -194,6 +199,62 @@ async fn departures_follow_the_calendar_and_cross_midnight() {
         late.departures[0].departure,
         Some(at("2026-10-03T23:11:00Z"))
     );
+}
+
+#[tokio::test]
+async fn operating_days_include_night_services_and_exclude_early_mornings() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+
+    // Tuesday's operating day: its 08:00 trip, its 25:11 trip, and the 01:30
+    // night bus that the feed files under Wednesday's service date. Tuesday's
+    // own 01:30 night bus belongs to Monday night.
+    let expected = [
+        ("trip-day", date(2026, 9, 29), at("2026-09-29T06:00:00Z")),
+        ("trip-late", date(2026, 9, 29), at("2026-09-29T23:11:00Z")),
+        ("trip-night", date(2026, 9, 30), at("2026-09-29T23:30:00Z")),
+    ];
+    let page: DeparturesPage = json(&app, "/stops/platform-a/departures?date=2026-09-29").await;
+    let actual: Vec<_> = page
+        .departures
+        .iter()
+        .map(|d| (d.trip.id.as_str(), d.service_date, d.departure.unwrap()))
+        .collect();
+    assert_eq!(actual, expected);
+
+    let page: RouteTripsPage = json(&app, "/routes/route-8/trips?date=2026-09-29").await;
+    let actual: Vec<_> = page
+        .trips
+        .iter()
+        .map(|t| {
+            (
+                t.trip.id.as_str(),
+                t.service_date,
+                t.first_departure.unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected);
+
+    // Paging through the day with a cursor yields the same list.
+    let mut seen = Vec::new();
+    let mut uri = "/routes/route-8/trips?date=2026-09-29&limit=1".to_owned();
+    loop {
+        let page: RouteTripsPage = json(&app, &uri).await;
+        seen.extend(page.trips.iter().map(|t| t.trip.id.to_string()));
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        uri = format!("/routes/route-8/trips?date=2026-09-29&limit=1&cursor={cursor}");
+    }
+    assert_eq!(seen, ["trip-day", "trip-late", "trip-night"]);
+
+    let (status, _) = get(
+        &app,
+        "/stops/platform-a/departures?date=2026-09-29&from=2026-09-29T00:00:00Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -361,8 +422,10 @@ async fn routes_expose_patterns_and_dated_trips() {
     assert_eq!(page.trips[0].trip.id, "trip-late");
     assert!(page.next_cursor.is_none());
 
+    // Monday's own service is removed; only Monday night's bus remains.
     let page: RouteTripsPage = json(&app, "/routes/route-8/trips?date=2026-09-28").await;
-    assert!(page.trips.is_empty());
+    let trips: Vec<_> = page.trips.iter().map(|t| t.trip.id.as_str()).collect();
+    assert_eq!(trips, ["trip-night"]);
 }
 
 #[tokio::test]

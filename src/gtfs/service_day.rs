@@ -6,6 +6,24 @@
 
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 
+/// Service-day time at which an operating day starts.
+///
+/// GTFS service dates are the operator's notion of a day, but feeds differ in
+/// how they encode night services: most write a 01:30 night train as 25:30
+/// on the previous date, while some (GVB, RET) write 01:30 on the new date.
+/// Trips that start before this time on their service date are therefore
+/// counted as part of the previous operating day.
+pub const OPERATING_DAY_START: u32 = 4 * 3600;
+
+/// The (service date, first-departure range) pairs whose trips make up an
+/// operating day.
+pub fn operating_day(date: Date) -> [(Date, std::ops::Range<u32>); 2] {
+    [
+        (date, OPERATING_DAY_START..u32::MAX),
+        (date.tomorrow().unwrap_or(date), 0..OPERATING_DAY_START),
+    ]
+}
+
 /// `YYYYMMDD` as stored in the schedule database.
 pub fn compact(date: Date) -> u32 {
     date.year() as u32 * 10_000 + date.month() as u32 * 100 + date.day() as u32

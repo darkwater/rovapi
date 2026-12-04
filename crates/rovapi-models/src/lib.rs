@@ -537,8 +537,12 @@ impl RectQuery {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DeparturesQuery {
-    /// Start of the window; defaults to now. Ignored when `cursor` is given.
+    /// Start of a 24-hour window; defaults to now.
     pub from: Option<Timestamp>,
+    /// Instead of `from`: every departure of trips belonging to this operating
+    /// day, which runs from 04:00 until trips starting before 04:00 the next
+    /// morning (night services included, early-morning ones excluded).
+    pub date: Option<Date>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
     /// Comma-separated route IDs to keep.
@@ -559,7 +563,7 @@ pub struct TripQuery {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RouteTripsQuery {
-    /// Service date; defaults to the current one.
+    /// Operating day (see [`DeparturesQuery::date`]); defaults to the current one.
     pub date: Option<Date>,
     pub direction: Option<u8>,
     pub cursor: Option<String>,

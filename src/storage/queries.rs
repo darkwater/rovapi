@@ -37,10 +37,20 @@ pub struct NotFound(pub &'static str);
 pub type Lookup<T> = Result<Result<T, NotFound>, StorageError>;
 
 #[derive(Clone, Debug)]
+pub enum DepartureWindow {
+    /// Departures in the 24 hours from an instant.
+    From(Timestamp),
+    /// Every departure of trips belonging to an operating day.
+    OperatingDay(Date),
+}
+
+/// A position in a departure list: after this (instant, trip, stop sequence).
+pub type DepartureCursor = (Timestamp, String, u32);
+
+#[derive(Clone, Debug)]
 pub struct DepartureFilter {
-    pub from: Timestamp,
-    /// Continue after this (trip, stop sequence) among calls at exactly `from`.
-    pub after: Option<(String, u32)>,
+    pub window: DepartureWindow,
+    pub after: Option<DepartureCursor>,
     pub limit: usize,
     pub routes: Option<Vec<String>>,
     pub direction: Option<u8>,
@@ -50,10 +60,11 @@ pub struct DepartureFilter {
 
 #[derive(Clone, Debug)]
 pub struct RouteTripsFilter {
+    /// Operating day; see [`service_day::OPERATING_DAY_START`].
     pub date: Date,
     pub direction: Option<u8>,
-    /// Continue after this (first departure seconds, trip ID).
-    pub after: Option<(u32, String)>,
+    /// Continue after this (first departure instant, trip ID).
+    pub after: Option<(Timestamp, String)>,
     pub limit: usize,
 }
 
@@ -296,6 +307,7 @@ impl SqliteStore {
              JOIN stops AS s ON s.id = st.stop_id
              WHERE st.stop_id IN rarray(:stops)
                AND st.departure_seconds >= :low AND st.departure_seconds < :high
+               AND t.first_departure >= :first_min AND t.first_departure < :first_max
                AND (st.departure_seconds, t.source_id, st.stop_sequence)
                    > (:low, :after_trip, :after_sequence)
                AND (:terminating OR st.stop_sequence < t.last_sequence)
@@ -328,32 +340,22 @@ impl SqliteStore {
         let to_value = to_stops.as_deref().map(id_array);
 
         let timezone = self.timezone()?;
-        let start_date = service_day::local_date(filter.from, &timezone);
         let mut rows = Vec::new();
-        for offset in -1..=1_i64 {
-            let Ok(date) = start_date.checked_add(jiff::Span::new().days(offset)) else {
-                continue;
-            };
-            let day_start = service_day::day_start(date, &timezone);
-            let low = filter.from.duration_since(day_start).as_secs();
-            let high = (filter.from + DEPARTURE_HORIZON)
-                .duration_since(day_start)
-                .as_secs();
-            if high <= 0 {
-                continue;
-            }
-            let (after_trip, after_sequence) = match &filter.after {
-                Some((trip, sequence)) if low >= 0 => (trip.as_str(), i64::from(*sequence)),
+        for branch in departure_branches(&filter.window, filter.after.as_ref(), &timezone) {
+            let (after_trip, after_sequence) = match (&filter.after, branch.tie) {
+                (Some((_, trip, sequence)), true) => (trip.as_str(), i64::from(*sequence)),
                 _ => ("", -1),
             };
-            let compact_date = service_day::compact(date);
-            let low = low.max(0);
+            let compact_date = service_day::compact(branch.date);
+            let (first_min, first_max) = (branch.first.start, branch.first.end);
             let limit = filter.limit as i64 + 1;
             let mut parameters: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
                 (":date", &compact_date),
                 (":stops", &stops_value),
-                (":low", &low),
-                (":high", &high),
+                (":low", &branch.low),
+                (":high", &branch.high),
+                (":first_min", &first_min),
+                (":first_max", &first_max),
                 (":after_trip", &after_trip),
                 (":after_sequence", &after_sequence),
                 (":terminating", &filter.include_terminating),
@@ -368,7 +370,7 @@ impl SqliteStore {
             }
             let mut query = statement.query(parameters.as_slice())?;
             while let Some(row) = query.next()? {
-                rows.push(DepartureRow::read(row, date, day_start)?);
+                rows.push(DepartureRow::read(row, branch.date, branch.day_start)?);
             }
         }
         rows.sort_by(|left, right| {
@@ -547,10 +549,6 @@ impl SqliteStore {
             return Ok(None);
         };
         let timezone = self.timezone()?;
-        let (after_seconds, after_trip) = match &filter.after {
-            Some((seconds, trip)) => (i64::from(*seconds), trip.as_str()),
-            None => (-1, ""),
-        };
         let mut statement = self.connection.prepare_cached(
             "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
                     t.direction_id, t.wheelchair_accessible, t.bikes_allowed, t.pattern_id,
@@ -559,36 +557,54 @@ impl SqliteStore {
              JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
              WHERE t.route_id = :route
                AND (:direction IS NULL OR t.direction_id = :direction)
+               AND t.first_departure >= :first_min AND t.first_departure < :first_max
                AND (t.first_departure, t.source_id) > (:after_seconds, :after_trip)
              ORDER BY t.first_departure, t.source_id
              LIMIT :limit",
         )?;
-        let rows = statement
-            .query_map(
-                named_params! {
-                    ":date": service_day::compact(filter.date),
-                    ":route": route_id,
-                    ":direction": filter.direction,
-                    ":after_seconds": after_seconds,
-                    ":after_trip": after_trip,
-                    ":limit": filter.limit as i64 + 1,
-                },
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        map_trip_summary(row, 1)?,
-                        row.get::<_, Option<i64>>(9)?,
-                        row.get::<_, Option<u32>>(10)?,
-                        row.get::<_, Option<u32>>(11)?,
-                        row.get::<_, Option<u32>>(12)?,
-                        row.get::<_, Option<u32>>(13)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = Vec::new();
+        for (date, first) in service_day::operating_day(filter.date) {
+            let day_start = service_day::day_start(date, &timezone);
+            let (after_seconds, after_trip) = match &filter.after {
+                Some((at, trip)) => (at.duration_since(day_start).as_secs(), trip.as_str()),
+                None => (-1, ""),
+            };
+            let mut query = statement.query(named_params! {
+                ":date": service_day::compact(date),
+                ":route": route_id,
+                ":direction": filter.direction,
+                ":first_min": first.start,
+                ":first_max": first.end,
+                ":after_seconds": after_seconds,
+                ":after_trip": after_trip,
+                ":limit": filter.limit as i64 + 1,
+            })?;
+            while let Some(row) = query.next()? {
+                let first_departure: Option<u32> = row.get(12)?;
+                let at = |seconds: Option<u32>| {
+                    seconds.map(|seconds| service_day::timestamp(date, seconds, &timezone))
+                };
+                rows.push((
+                    row.get::<_, i64>(0)?,
+                    map_trip_summary(row, 1)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<u32>>(10)?,
+                    row.get::<_, Option<u32>>(11)?,
+                    at(first_departure),
+                    at(row.get(13)?),
+                    date,
+                ));
+            }
+        }
+        rows.sort_by(|left, right| {
+            left.5
+                .cmp(&right.5)
+                .then_with(|| left.1.id.cmp(&right.1.id))
+        });
         let next_cursor = (rows.len() > filter.limit).then(|| {
             let last = &rows[filter.limit - 1];
-            format!("{}_{}", last.5.unwrap_or(0), last.1.id)
+            let at = last.5.map_or(0, |at| at.as_second());
+            format!("{at}_{}", last.1.id)
         });
         let trips = rows
             .into_iter()
@@ -602,13 +618,10 @@ impl SqliteStore {
                     last_sequence,
                     first_departure,
                     last_arrival,
+                    service_date,
                 )| {
-                    let at = |seconds: Option<u32>| {
-                        seconds
-                            .map(|seconds| service_day::timestamp(filter.date, seconds, &timezone))
-                    };
                     Ok(ScheduledTrip {
-                        service_date: filter.date,
+                        service_date,
                         trip,
                         pattern_id: pattern.map(|id| id.to_string().into()),
                         origin: first_sequence
@@ -619,8 +632,8 @@ impl SqliteStore {
                             .map(|sequence| self.stop_ref_at(id, sequence))
                             .transpose()?
                             .flatten(),
-                        first_departure: at(first_departure),
-                        last_arrival: at(last_arrival),
+                        first_departure,
+                        last_arrival,
                     })
                 },
             )
@@ -920,9 +933,69 @@ pub fn decode_departure_cursor(cursor: &str) -> Option<(Timestamp, String, u32)>
     ))
 }
 
-pub fn decode_route_trips_cursor(cursor: &str) -> Option<(u32, String)> {
+pub fn decode_route_trips_cursor(cursor: &str) -> Option<(Timestamp, String)> {
     let (seconds, trip) = cursor.split_once('_')?;
-    Some((seconds.parse().ok()?, trip.to_owned()))
+    Some((
+        Timestamp::from_second(seconds.parse().ok()?).ok()?,
+        trip.to_owned(),
+    ))
+}
+
+/// One service date's share of a departure query.
+struct DepartureBranch {
+    date: Date,
+    day_start: Timestamp,
+    /// Departure service-day seconds, `low` inclusive unless `tie` applies.
+    low: i64,
+    high: i64,
+    /// Accepted trip first-departure seconds.
+    first: std::ops::Range<u32>,
+    /// Whether the cursor's (trip, sequence) breaks ties at `low`.
+    tie: bool,
+}
+
+fn departure_branches(
+    window: &DepartureWindow,
+    after: Option<&DepartureCursor>,
+    timezone: &TimeZone,
+) -> Vec<DepartureBranch> {
+    let branch = |date: Date, from: Option<Timestamp>, until: Option<Timestamp>, first| {
+        let day_start = service_day::day_start(date, timezone);
+        let seconds = |at: Timestamp| at.duration_since(day_start).as_secs();
+        let low = from.map_or(0, seconds);
+        let high = until.map_or(i64::MAX, seconds);
+        (high > 0).then_some(DepartureBranch {
+            date,
+            day_start,
+            low: low.max(0),
+            high,
+            first,
+            tie: after.is_some() && low >= 0,
+        })
+    };
+    let cursor = after.map(|(at, _, _)| *at);
+    match window {
+        DepartureWindow::From(from) => {
+            let from = cursor.unwrap_or(*from);
+            let start = service_day::local_date(from, timezone);
+            [start.yesterday(), Ok(start), start.tomorrow()]
+                .into_iter()
+                .flatten()
+                .filter_map(|date| {
+                    branch(
+                        date,
+                        Some(from),
+                        Some(from + DEPARTURE_HORIZON),
+                        0..u32::MAX,
+                    )
+                })
+                .collect()
+        }
+        DepartureWindow::OperatingDay(day) => service_day::operating_day(*day)
+            .into_iter()
+            .filter_map(|(date, first)| branch(date, cursor, None, first))
+            .collect(),
+    }
 }
 
 fn id_array(ids: &[i64]) -> Rc<Vec<Value>> {

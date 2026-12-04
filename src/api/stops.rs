@@ -9,7 +9,7 @@ use rovapi_models::{
 use super::{PathParam, QueryParams, coordinate, limit, list_limit, path, query, run};
 use crate::{
     error::ApiError,
-    storage::{DepartureFilter, decode_departure_cursor},
+    storage::{DepartureFilter, DepartureWindow, decode_departure_cursor},
 };
 
 pub(crate) async fn details(
@@ -82,13 +82,19 @@ pub(crate) async fn departures(
 ) -> Result<Json<DeparturesPage>, ApiError> {
     let id = path(id)?;
     let params = query(params)?;
-    let (from, after) = match &params.cursor {
-        Some(cursor) => {
-            let (from, trip, sequence) = decode_departure_cursor(cursor)
-                .ok_or_else(|| ApiError::bad_request("invalid cursor"))?;
-            (from, Some((trip, sequence)))
+    let after = params
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            decode_departure_cursor(cursor).ok_or_else(|| ApiError::bad_request("invalid cursor"))
+        })
+        .transpose()?;
+    let window = match (params.date, params.from) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request("use either from or date, not both"));
         }
-        None => (params.from.unwrap_or_else(Timestamp::now), None),
+        (Some(date), None) => DepartureWindow::OperatingDay(date),
+        (None, from) => DepartureWindow::From(from.unwrap_or_else(Timestamp::now)),
     };
     let routes = params.routes.as_deref().map(|routes| {
         routes
@@ -99,7 +105,7 @@ pub(crate) async fn departures(
             .collect()
     });
     let filter = DepartureFilter {
-        from,
+        window,
         after,
         limit: limit(params.limit, DEFAULT_LIMIT, MAX_LIMIT)?,
         routes,

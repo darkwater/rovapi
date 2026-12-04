@@ -119,7 +119,7 @@ use a trip's `realtime_id` plus service date when one must be remembered.
 | `GET /stops/{id}/departures` | Departure board; see below |
 | `GET /routes/search?q=12` | Routes by number, name or ID |
 | `GET /routes/{id}` | Route, operator, and its stop patterns per direction |
-| `GET /routes/{id}/trips?date=&direction=&cursor=` | The route's trips on a service date, by first departure |
+| `GET /routes/{id}/trips?date=&direction=&cursor=` | The route's trips on an operating day, by first departure |
 | `GET /trips/{id}?date=` | A trip's calls; absolute times when `date` is given |
 | `GET /trips/{id}/shape` | GeoJSON-ordered `[lon, lat]` coordinates and shape distances |
 
@@ -134,15 +134,27 @@ for "my bus": filter a board with `routes=` and `direction=`.
 
 ### Departures
 
-`GET /stops/{id}/departures` accepts a stop or a station and returns the next
-24 hours of departures from `from` (RFC 3339, default now; encode `+` as `%2B`).
+`GET /stops/{id}/departures` accepts a stop or a station and returns either the
+next 24 hours of departures from `from` (RFC 3339, default now; encode `+` as
+`%2B`), or with `date=YYYY-MM-DD` every departure of that operating day.
+
+An *operating day* follows the transit notion of a day rather than the clock:
+it includes night services after midnight and excludes early-morning trips that
+belong to the night before. Concretely it is the trips of that GTFS service date
+starting at 04:00 or later (including `25:30:00`-style times), plus trips filed
+under the next service date that start before 04:00. Most Dutch operators
+already file night services under the previous date; GVB and RET file them
+under the new date, which the cut-off corrects. `GET /routes/{id}/trips?date=`
+uses the same definition. Each item still reports its GTFS `service_date`,
+which identifies the trip run (`GET /trips/{id}?date=`).
 
 - `routes=a,b` and `direction=0|1` keep only those lines.
 - `to={stop or station}` keeps trips that later call there, and adds that call's
   arrival to each departure. This is the building block for planning a journey
   by hand.
 - `include_terminating=true` also returns calls where the trip ends.
-- `limit` (default 20, max 200) and `cursor` paginate; pass `next_cursor` back.
+- `limit` (default 20, max 200) and `cursor` paginate; pass `next_cursor` back
+  together with the same `date` or filters.
 
 Each departure carries absolute `departure` and `arrival` timestamps, the GTFS
 `service_date`, the platform, headsign, final destination, the trip (number,

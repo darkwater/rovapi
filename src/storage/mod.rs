@@ -15,8 +15,8 @@ use std::fmt;
 pub use import::ImportSummary;
 pub use pool::SqliteReader;
 pub use queries::{
-    DepartureFilter, NotFound, RouteTripsFilter, decode_departure_cursor,
-    decode_route_trips_cursor, encode_departure_cursor,
+    DepartureCursor, DepartureFilter, DepartureWindow, NotFound, RouteTripsFilter,
+    decode_departure_cursor, decode_route_trips_cursor, encode_departure_cursor,
 };
 pub use store::SqliteStore;
 
