@@ -120,14 +120,25 @@ impl LiveMap {
                     }
                 }
                 WsEvent::Message(_) => {}
-                WsEvent::Error(error) => lost = Some(error),
-                WsEvent::Closed => lost = Some("closed by the server".to_owned()),
+                // A failure is reported as an error and then a close; the
+                // first says more.
+                WsEvent::Error(error) => {
+                    lost.get_or_insert(error);
+                }
+                WsEvent::Closed => {
+                    lost.get_or_insert_with(|| "closed by the server".to_owned());
+                }
             }
         }
         if *subscribed && lost.is_none() {
             self.retry_delay = RETRY_MIN;
         }
-        if let Some(reason) = lost {
+        if let Some(mut reason) = lost {
+            if !*subscribed {
+                // Browsers hide why a connection failed.
+                log::warn!("could not connect to {}: {reason}", self.url);
+                reason = "couldn't connect".to_owned();
+            }
             self.connection = self.retry(now, reason);
             context.request_repaint();
         }
