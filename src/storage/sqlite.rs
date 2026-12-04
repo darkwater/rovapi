@@ -25,7 +25,7 @@ const SHAPE_SCHEMA: &str = include_str!("../../migrations/0003_shapes.sql");
 const TRANSFER_SCHEMA: &str = include_str!("../../migrations/0004_transfers.sql");
 const FEED_INFO_SCHEMA: &str = include_str!("../../migrations/0005_feed_info.sql");
 const STOP_GROUP_SCHEMA: &str = include_str!("../../migrations/0006_stop_groups.sql");
-const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 6;
 const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
 
 #[derive(Clone, Debug, PartialEq)]

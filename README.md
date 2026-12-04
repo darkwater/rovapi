@@ -20,7 +20,11 @@ models, and [EXPLORER_PLAN.md](EXPLORER_PLAN.md) for the native explorer.
 
 Starting the server automatically checks the complete Dutch static feed at
 `https://gtfs.ovapi.nl/nl/gtfs-nl.zip`. The check runs at startup and then
-daily shortly after 04:00 UTC. Downloads are content-addressed, imported in a
+every `ROVAPI_REFRESH_INTERVAL_MINUTES` (default 120, +-10% jitter) using
+conditional requests, so unchanged feeds cost one cheap HTTP 304. Failures back
+off exponentially from 5 minutes up to the poll interval, and content that
+failed to import is not re-imported until upstream publishes a different file.
+Downloads are content-addressed, imported in a
 blocking worker, and atomically replace the active reader only after the new
 SQLite database has been validated. Until the first import completes,
 readiness returns HTTP 503 while the HTTP server remains available.
@@ -58,7 +62,17 @@ write failure:
 ROVAPI_DATA_DIR=./data cargo run -- activate 2026-09-28
 ```
 
-Inspect the installed versions or print the active schedule and feed metadata:
+Old data is pruned after every successful activation: the active schedule plus
+the newest `ROVAPI_KEEP_SCHEDULES - 1` others (default 2, minimum 1) are kept,
+along with the snapshot of the active version, and stale staging/download files
+are removed. Run it manually with:
+
+```sh
+ROVAPI_DATA_DIR=./data cargo run -- prune
+```
+
+Inspect the installed versions (these two commands do not take the data-directory
+lock, so they work while the server runs) or print the active schedule and feed metadata:
 
 ```sh
 ROVAPI_DATA_DIR=./data cargo run -- versions

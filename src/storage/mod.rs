@@ -8,4 +8,5 @@ pub use rovapi_models::{
     ShapePoint as StoredShapePoint, Stop as StoredStop, StopGroup as StoredStopGroup,
     StopGroupDetails as StoredStopGroupDetails, Trip as StoredTrip,
 };
+pub use sqlite::SCHEMA_VERSION;
 pub use sqlite::{ImportSummary, ScheduleRepository, SqliteStore, StopInput, StorageError};

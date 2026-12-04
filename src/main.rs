@@ -1,4 +1,4 @@
-use std::{env, error::Error, fs::File, io, path::PathBuf, sync::Arc};
+use std::{env, error::Error, fs::File, io, path::PathBuf, sync::Arc, time::Duration};
 
 use rovapi::{
     AppState, Config,
@@ -6,15 +6,46 @@ use rovapi::{
     gtfs::ImportLimits,
     refresh::run_static_refresh,
     router,
-    schedule::{DataDirectory, ScheduleVersion},
+    schedule::{DataDirectory, ScheduleError, ScheduleVersion},
     storage::{SqliteReader, StorageError},
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+/// Maximum time in-flight HTTP connections get to drain after a shutdown signal.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time to wait for runtime tasks (including blocking imports, which
+/// cannot be cancelled) once the server has stopped.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // `#[tokio::main]` would wait for running spawn_blocking imports (minutes)
+    // on shutdown, so the runtime is built by hand and given a deadline.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
+}
+
+/// Applies the retention policy after a successful activation. Failures are
+/// logged only: the activation itself already succeeded.
+fn prune_after_activation(data_directory: &DataDirectory) {
+    match Config::keep_schedules_from_env() {
+        Ok(keep) => prune_after_activation_with(data_directory, keep),
+        Err(error) => warn!(%error, "skipping prune"),
+    }
+}
+
+fn prune_after_activation_with(data_directory: &DataDirectory, keep: usize) {
+    if let Err(error) = data_directory.prune(keep) {
+        warn!(%error, "pruning old schedule data failed");
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
     init_tracing();
 
     match command_from_args()? {
@@ -40,6 +71,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 stop_times = summary.stop_times,
                 "GTFS schedule imported and activated"
             );
+            prune_after_activation(&data_directory);
             return Ok(());
         }
         Command::Fetch { url, version } => {
@@ -55,6 +87,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     path = %database.display(),
                     "existing GTFS schedule activated"
                 );
+                prune_after_activation(&data_directory);
                 return Ok(());
             }
             if snapshot.is_file() {
@@ -76,6 +109,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     stop_times = summary.stop_times,
                     "existing GTFS snapshot imported and activated"
                 );
+                prune_after_activation(&data_directory);
                 return Ok(());
             }
 
@@ -104,6 +138,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         stop_times = summary.stop_times,
                         "downloaded GTFS schedule imported and activated"
                     );
+                    prune_after_activation(&data_directory);
                 }
             }
             return Ok(());
@@ -117,10 +152,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 path = %data_directory.database_path(&version).display(),
                 "GTFS schedule activated"
             );
+            prune_after_activation(&data_directory);
+            return Ok(());
+        }
+        Command::Prune => {
+            let data_directory = DataDirectory::open(Config::data_directory_from_env())?;
+            let report = data_directory.prune(Config::keep_schedules_from_env()?)?;
+            println!(
+                "removed {} files, freed {} bytes",
+                report.removed.len(),
+                report.bytes_freed
+            );
             return Ok(());
         }
         Command::Versions => {
-            let data_directory = DataDirectory::open(Config::data_directory_from_env())?;
+            // Read-only commands must work while the server holds the lock.
+            let data_directory = DataDirectory::open_read_only(Config::data_directory_from_env())?;
             let active = data_directory.active()?.map(|active| active.version);
             for version in data_directory.installed_versions()? {
                 let marker = if active.as_ref() == Some(&version) {
@@ -133,7 +180,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         Command::Status => {
-            let data_directory = DataDirectory::open(Config::data_directory_from_env())?;
+            let data_directory = DataDirectory::open_read_only(Config::data_directory_from_env())?;
             let Some(active) = data_directory.active()? else {
                 println!("null");
                 return Ok(());
@@ -158,7 +205,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = Config::from_env()?;
     let data_directory = Arc::new(DataDirectory::open(&config.data_directory)?);
-    let state = match data_directory.active()? {
+    // Cleans up staging files and downloads orphaned by a killed process.
+    prune_after_activation_with(&data_directory, config.keep_schedules);
+    let active = match data_directory.active() {
+        Err(ScheduleError::MissingDatabase(path)) => {
+            warn!(path = %path.display(), "active schedule database is missing; waiting for a refresh");
+            None
+        }
+        other => other?,
+    };
+    let state = match active {
         Some(active) => {
             let database = data_directory.database_path(&active.version);
             info!(version = active.version.as_str(), path = %database.display(), "loading schedule");
@@ -171,6 +227,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         expected_schema = expected,
                         "active schedule uses an unsupported schema; rebuilding in background"
                     );
+                    // The refresh loop sees the same unsupported schema and
+                    // rebuilds from the snapshot (or downloads it again).
                     AppState::new()
                 }
                 Err(error) => return Err(error.into()),
@@ -187,12 +245,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let refresh_task = tokio::spawn(run_static_refresh(
         Arc::clone(&data_directory),
         state.clone(),
+        config.refresh_interval,
+        config.keep_schedules,
     ));
 
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async {
+        let _ = stop_receiver.await;
+    });
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    let result = tokio::select! {
+        result = &mut server => result,
+        () = async {
+            shutdown_signal().await;
+            let _ = stop_sender.send(());
+            tokio::time::sleep(GRACEFUL_SHUTDOWN_TIMEOUT).await;
+        } => {
+            warn!("connections did not drain in time; shutting down anyway");
+            Ok(())
+        }
+    };
     refresh_task.abort();
+    result?;
 
     Ok(())
 }
@@ -202,6 +277,7 @@ enum Command {
     Import { gtfs_zip: PathBuf, version: String },
     Fetch { url: String, version: String },
     Activate { version: String },
+    Prune,
     Versions,
     Status,
     Help,
@@ -241,18 +317,19 @@ fn command_from_args() -> Result<Command, io::Error> {
                 version: version.to_owned(),
             })
         }
+        [command] if command == "prune" => Ok(Command::Prune),
         [command] if command == "versions" => Ok(Command::Versions),
         [command] if command == "status" => Ok(Command::Status),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: rovapi [import <gtfs.zip> <version> | fetch <url> <version> | activate <version> | versions | status]",
+            "usage: rovapi [import <gtfs.zip> <version> | fetch <url> <version> | activate <version> | prune | versions | status]",
         )),
     }
 }
 
 fn print_usage() {
     println!(
-        "rovapi\n\nUSAGE:\n    rovapi\n    rovapi import <gtfs.zip> <version>\n    rovapi fetch <url> <version>\n    rovapi activate <version>\n    rovapi versions\n    rovapi status\n\nENVIRONMENT:\n    ROVAPI_DATA_DIR       Data directory (default: data)\n    ROVAPI_BIND_ADDRESS   Listen address (default: 127.0.0.1:3000)\n    RUST_LOG              Tracing filter"
+        "rovapi\n\nUSAGE:\n    rovapi\n    rovapi import <gtfs.zip> <version>\n    rovapi fetch <url> <version>\n    rovapi activate <version>\n    rovapi prune\n    rovapi versions\n    rovapi status\n\nENVIRONMENT:\n    ROVAPI_DATA_DIR       Data directory (default: data)\n    ROVAPI_BIND_ADDRESS   Listen address (default: 127.0.0.1:3000)\n    ROVAPI_REFRESH_INTERVAL_MINUTES\n                          Feed poll interval, +-10% jitter (default: 120)\n    ROVAPI_KEEP_SCHEDULES Installed schedule databases to keep, including the\n                          active one (default: 2, minimum 1)\n    RUST_LOG              Tracing filter"
     );
 }
 

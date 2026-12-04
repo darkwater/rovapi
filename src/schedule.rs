@@ -17,6 +17,8 @@ use crate::{
 const ACTIVE_FILE: &str = "active.json";
 const ACTIVE_TEMP_FILE: &str = ".active.json.tmp";
 const LOCK_FILE: &str = ".rovapi.lock";
+/// Lock file name used by older releases; stale copies are removed by `prune`.
+const LEGACY_LOCK_FILE: &str = ".ovapi.lock";
 const MAX_ACTIVE_FILE_BYTES: u64 = 4 * 1024;
 const DOWNLOAD_STATE_FILE: &str = "static-feed.json";
 const DOWNLOAD_STATE_TEMP_FILE: &str = ".static-feed.json.tmp";
@@ -32,6 +34,17 @@ struct DownloadState {
     schedule_version: Option<ScheduleVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     import_format: Option<String>,
+    /// Content hash whose import failed; it is not retried until upstream
+    /// publishes different content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_sha256: Option<String>,
+}
+
+/// What `DataDirectory::prune` removed.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct PruneReport {
+    pub removed: Vec<PathBuf>,
+    pub bytes_freed: u64,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -82,7 +95,7 @@ pub struct ActiveSchedule {
 pub struct DataDirectory {
     root: PathBuf,
     schedules: PathBuf,
-    _lock: File,
+    _lock: Option<File>,
 }
 
 #[derive(Debug)]
@@ -110,7 +123,20 @@ impl DataDirectory {
         Ok(Self {
             root,
             schedules,
-            _lock: lock,
+            _lock: Some(lock),
+        })
+    }
+
+    /// Opens an existing data directory without taking the exclusive lock or
+    /// creating anything, so read-only commands work while the server runs.
+    /// Callers must not use it to write.
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self, ScheduleError> {
+        let root = root.as_ref().to_path_buf();
+        let schedules = root.join("schedules");
+        Ok(Self {
+            root,
+            schedules,
+            _lock: None,
         })
     }
 
@@ -239,6 +265,7 @@ impl DataDirectory {
             content_sha256: None,
             schedule_version: None,
             import_format: None,
+            failed_sha256: None,
         })
     }
 
@@ -250,13 +277,44 @@ impl DataDirectory {
         schedule_version: &ScheduleVersion,
         import_format: &str,
     ) -> Result<(), ScheduleError> {
+        // Keep the failure marker when the very same content is downloaded again.
+        let failed_sha256 = self
+            .read_download_state()
+            .ok()
+            .flatten()
+            .and_then(|state| state.failed_sha256)
+            .filter(|failed| failed == content_sha256);
         self.write_download_state(DownloadState {
             url: url.to_owned(),
             validators,
             content_sha256: Some(content_sha256.to_owned()),
             schedule_version: Some(schedule_version.clone()),
             import_format: Some(import_format.to_owned()),
+            failed_sha256,
         })
+    }
+
+    /// Records that importing the content currently referenced by the download
+    /// state failed, so identical content is not re-imported on every poll.
+    pub fn mark_import_failed(&self, url: &str) -> Result<(), ScheduleError> {
+        let Some(mut state) = self.read_download_state()? else {
+            return Ok(());
+        };
+        if state.url != url {
+            return Ok(());
+        }
+        state.failed_sha256 = state.content_sha256.clone();
+        self.write_download_state(state)
+    }
+
+    /// True when the content the download state refers to already failed to
+    /// import.
+    pub fn import_failed(&self, url: &str) -> Result<bool, ScheduleError> {
+        Ok(self.read_download_state()?.is_some_and(|state| {
+            state.url == url
+                && state.content_sha256.is_some()
+                && state.failed_sha256 == state.content_sha256
+        }))
     }
 
     fn write_download_state(&self, state: DownloadState) -> Result<(), ScheduleError> {
@@ -411,7 +469,12 @@ impl DataDirectory {
 
     pub fn installed_versions(&self) -> Result<Vec<ScheduleVersion>, ScheduleError> {
         let mut versions = Vec::new();
-        for entry in fs::read_dir(&self.schedules)? {
+        let entries = match fs::read_dir(&self.schedules) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(versions),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
                 continue;
@@ -428,6 +491,129 @@ impl DataDirectory {
         }
         versions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         Ok(versions)
+    }
+}
+
+impl DataDirectory {
+    /// Applies the retention policy: keeps the active database plus the newest
+    /// `keep_schedules - 1` other installed databases (by mtime), the snapshot
+    /// of the active version and the one referenced by the download state, and
+    /// removes everything else that is regenerable (stale staging files, the
+    /// download candidate and its `.part`, and the legacy lock file).
+    ///
+    /// Must only run while no import or download is in flight.
+    pub fn prune(&self, keep_schedules: usize) -> Result<PruneReport, ScheduleError> {
+        let keep_schedules = keep_schedules.max(1);
+        let active = self.active()?.map(|active| active.version);
+        let referenced = self
+            .read_download_state()
+            .ok()
+            .flatten()
+            .and_then(|state| state.schedule_version);
+        let mut report = PruneReport::default();
+
+        // Schedule databases.
+        let mut others = Vec::new();
+        let mut orphans = Vec::new();
+        for entry in fs::read_dir(&self.schedules)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') && name.contains(".sqlite.building") {
+                orphans.push(entry.path());
+            } else if let Some(value) = name.strip_suffix(".sqlite")
+                && let Ok(version) = ScheduleVersion::parse(value.to_owned())
+                && active.as_ref() != Some(&version)
+            {
+                let modified = entry
+                    .metadata()?
+                    .modified()
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                others.push((modified, version));
+            }
+        }
+        others.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.as_str().cmp(left.1.as_str()))
+        });
+        let spare = if active.is_some() {
+            keep_schedules - 1
+        } else {
+            keep_schedules
+        };
+        for (_, version) in others.into_iter().skip(spare) {
+            let database = self.database_path(&version);
+            for suffix in ["", "-wal", "-shm"] {
+                let mut path = database.clone().into_os_string();
+                path.push(suffix);
+                remove_counted(&PathBuf::from(path), &mut report)?;
+            }
+        }
+        for path in orphans {
+            remove_counted(&path, &mut report)?;
+        }
+
+        // Snapshots.
+        let snapshots = self.root.join("snapshots");
+        let keep_snapshots: Vec<PathBuf> = active
+            .iter()
+            .chain(referenced.iter())
+            .map(|version| self.snapshot_path(version))
+            .collect();
+        for entry in fs::read_dir(&snapshots)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = entry.path();
+            let orphan = name == ".static-feed.candidate.zip"
+                || name == ".static-feed.candidate.zip.part"
+                || name.ends_with(".gtfs.zip.part");
+            let stale_snapshot = name.ends_with(".gtfs.zip") && !keep_snapshots.contains(&path);
+            if orphan || stale_snapshot {
+                remove_counted(&path, &mut report)?;
+            }
+        }
+
+        remove_counted(&self.root.join(LEGACY_LOCK_FILE), &mut report)?;
+
+        if !report.removed.is_empty() {
+            tracing::info!(
+                files = report.removed.len(),
+                bytes_freed = report.bytes_freed,
+                "pruned old schedule data"
+            );
+            for path in &report.removed {
+                tracing::info!(path = %path.display(), "removed");
+            }
+        }
+        Ok(report)
+    }
+}
+
+fn remove_counted(path: &Path, report: &mut PruneReport) -> Result<(), std::io::Error> {
+    let size = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match fs::remove_file(path) {
+        Ok(()) => {
+            report.bytes_freed += size;
+            report.removed.push(path.to_owned());
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -704,6 +890,120 @@ mod tests {
                 .unwrap(),
             DownloadValidators::default()
         );
+    }
+
+    fn touch_database(data: &DataDirectory, name: &str, age_secs: u64) -> ScheduleVersion {
+        let version = ScheduleVersion::parse(name).unwrap();
+        let path = data.database_path(&version);
+        let file = File::create(&path).unwrap();
+        file.set_modified(SystemTime::now() - std::time::Duration::from_secs(age_secs))
+            .unwrap();
+        version
+    }
+
+    #[test]
+    fn prune_keeps_active_newest_and_referenced_snapshots() {
+        let temporary = TempDirectory::new();
+        let data = DataDirectory::open(&temporary.0).unwrap();
+        // The active schedule is the oldest by mtime but must survive.
+        let active = ScheduleVersion::parse("active").unwrap();
+        SqliteStore::create(data.staging_path(&active))
+            .unwrap()
+            .prepare_for_activation()
+            .unwrap();
+        data.install_and_activate(&active).unwrap();
+        File::options()
+            .write(true)
+            .open(data.database_path(&active))
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(1000))
+            .unwrap();
+        let newer = touch_database(&data, "newer", 10);
+        let older = touch_database(&data, "older", 500);
+
+        let referenced = ScheduleVersion::parse("referenced").unwrap();
+        for version in [&active, &referenced, &newer] {
+            fs::write(data.snapshot_path(version), b"zip").unwrap();
+        }
+        data.save_download_state(
+            "https://example.nl/gtfs.zip",
+            DownloadValidators::default(),
+            "abc",
+            &referenced,
+            "v1",
+        )
+        .unwrap();
+        fs::write(data.download_candidate_path(), b"candidate").unwrap();
+        let mut part = data.download_candidate_path().into_os_string();
+        part.push(".part");
+        fs::write(&part, b"part").unwrap();
+        fs::write(data.staging_path(&older), b"staging").unwrap();
+        fs::write(temporary.0.join(LEGACY_LOCK_FILE), b"").unwrap();
+
+        let report = data.prune(2).unwrap();
+
+        assert!(data.database_path(&active).is_file());
+        assert!(data.database_path(&newer).is_file());
+        assert!(!data.database_path(&older).exists());
+        assert!(!data.staging_path(&older).exists());
+        assert!(data.snapshot_path(&active).is_file());
+        assert!(data.snapshot_path(&referenced).is_file());
+        assert!(!data.snapshot_path(&newer).exists());
+        assert!(!data.download_candidate_path().exists());
+        assert!(!PathBuf::from(&part).exists());
+        assert!(!temporary.0.join(LEGACY_LOCK_FILE).exists());
+        assert_eq!(report.removed.len(), 6);
+        assert!(report.bytes_freed > 0);
+        assert_eq!(data.active().unwrap().unwrap().version, active);
+        // Idempotent.
+        assert_eq!(data.prune(2).unwrap(), PruneReport::default());
+    }
+
+    #[test]
+    fn prune_with_keep_one_retains_only_the_active_database() {
+        let temporary = TempDirectory::new();
+        let data = DataDirectory::open(&temporary.0).unwrap();
+        let active = ScheduleVersion::parse("active").unwrap();
+        SqliteStore::create(data.staging_path(&active))
+            .unwrap()
+            .prepare_for_activation()
+            .unwrap();
+        data.install_and_activate(&active).unwrap();
+        let other = touch_database(&data, "other", 1);
+
+        data.prune(0).unwrap();
+
+        assert!(data.database_path(&active).is_file());
+        assert!(!data.database_path(&other).exists());
+    }
+
+    #[test]
+    fn failed_import_marker_survives_redownload_of_same_content_only() {
+        let temporary = TempDirectory::new();
+        let data = DataDirectory::open(&temporary.0).unwrap();
+        let url = "https://example.nl/gtfs.zip";
+        let version = ScheduleVersion::parse("nl-v1-abc").unwrap();
+        data.save_download_state(url, DownloadValidators::default(), "abc", &version, "v1")
+            .unwrap();
+        assert!(!data.import_failed(url).unwrap());
+        data.mark_import_failed(url).unwrap();
+        assert!(data.import_failed(url).unwrap());
+        data.save_download_state(url, DownloadValidators::default(), "abc", &version, "v1")
+            .unwrap();
+        assert!(data.import_failed(url).unwrap());
+        let next = ScheduleVersion::parse("nl-v1-def").unwrap();
+        data.save_download_state(url, DownloadValidators::default(), "def", &next, "v1")
+            .unwrap();
+        assert!(!data.import_failed(url).unwrap());
+    }
+
+    #[test]
+    fn read_only_open_works_while_the_directory_is_locked() {
+        let temporary = TempDirectory::new();
+        let _writer = DataDirectory::open(&temporary.0).unwrap();
+        let reader = DataDirectory::open_read_only(&temporary.0).unwrap();
+        assert!(reader.installed_versions().unwrap().is_empty());
+        assert!(reader.active().unwrap().is_none());
     }
 
     #[test]

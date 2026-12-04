@@ -50,7 +50,9 @@ impl FeedDownloader {
     pub fn new(max_bytes: u64) -> Result<Self, DownloadError> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(15 * 60))
+            // No total timeout: slow links are fine as long as bytes keep
+            // arriving. The size limit bounds the overall transfer.
+            .read_timeout(Duration::from_secs(60))
             .user_agent(concat!(
                 "rovapi/",
                 env!("CARGO_PKG_VERSION"),
