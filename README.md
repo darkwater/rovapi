@@ -115,8 +115,9 @@ ROVAPI_BIND_ADDRESS=0.0.0.0:8080 ROVAPI_DATA_DIR=./data \
 
 ## Deploy
 
-`contrib/systemd/rovapi.service` runs ROVAPI as a systemd user service, with
-its data in `~/.local/state/rovapi`; installation steps are in the file.
+`contrib/systemd/rovapi.service` runs ROVAPI as a systemd user service
+straight from the checkout (`target/release/rovapi`, data in `data/`);
+installation steps are in the file.
 Expect about 0.5 GB of memory in use (plus ~2 GB the OS caches the schedule
 database in), up to ~1.3 GB during a schedule rebuild, and 4–11 GB of disk
 including a rebuild's temporary files. Logs go to the journal.

@@ -1,20 +1,18 @@
-# ROVAPI as a systemd user service.
+# ROVAPI as a systemd user service, running straight from the checkout.
 #
 # Install:
-#   cargo install --path .                      # puts the binary in ~/.cargo/bin
+#   cargo build --release
 #   cp contrib/systemd/rovapi.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now rovapi
 #   loginctl enable-linger "$USER"              # keep it running without a login session
 #
+# After pulling changes: cargo build --release && systemctl --user restart rovapi
 # Logs: journalctl --user -u rovapi -f
 #
-# The data directory is ~/.local/state/rovapi. To reuse an existing one (and
-# skip the first download and build), move it there before the first start:
-#   mv data ~/.local/state/rovapi
-#
-# A schedule rebuild takes about three minutes of one core and up to ~1.3 GB of
-# memory and ~7 GB of temporary disk; it runs at lower priority than the API.
+# It uses the checkout's data/ directory. A schedule rebuild takes about three
+# minutes of one core and up to ~1.3 GB of memory and ~7 GB of temporary disk;
+# it runs at lower priority than the API.
 
 [Unit]
 Description=ROVAPI public transport API
@@ -24,9 +22,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/rovapi
-StateDirectory=rovapi
-Environment=ROVAPI_DATA_DIR=%S/rovapi
+WorkingDirectory=%h/github/darkwater/rovapi
+ExecStart=%h/github/darkwater/rovapi/target/release/rovapi
+Environment=ROVAPI_DATA_DIR=data
 Environment=ROVAPI_BIND_ADDRESS=127.0.0.1:3000
 Environment=RUST_LOG=rovapi=info,tower_http=warn
 # Optional, with their defaults:
@@ -42,7 +40,8 @@ TimeoutStopSec=30
 Restart=on-failure
 RestartSec=10
 # Only one process may hold the data directory, and the NDOV loket allows one
-# connection per stream, so never run two instances.
+# connection per stream, so stop this service before running the server or
+# its import commands by hand.
 
 # Share the machine politely: the API stays responsive, rebuilds yield.
 Nice=5
@@ -52,7 +51,6 @@ MemoryHigh=3G
 MemoryMax=4G
 
 NoNewPrivileges=yes
-UMask=0077
 
 [Install]
 WantedBy=default.target
