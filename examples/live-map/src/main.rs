@@ -6,22 +6,28 @@
 //! elsewhere with `?api=ws://127.0.0.1:3000/vehicles/live` on the web, or
 //! the `ROVAPI_LIVE_URL` environment variable natively.
 
-use std::collections::HashMap;
+mod tracks;
 
 use eframe::egui;
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
-use rovapi_models::{Bounds, LiveMessage, LivePosition, LiveRequest, VehicleId};
-use walkers::{HttpTiles, Map, MapMemory, lat_lon, sources::OpenStreetMap};
+use rovapi_models::{Bounds, LiveMessage, LiveRequest};
+use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon, sources::OpenStreetMap};
+
+use tracks::Tracks;
 
 const DEFAULT_URL: &str = "wss://rovapi.fbk.red/vehicles/live";
 
-/// For now the map follows the vehicles around Utrecht only.
-const UTRECHT: Bounds = Bounds {
-    min_lat: 51.98,
-    min_lon: 4.95,
-    max_lat: 52.20,
-    max_lon: 5.30,
-};
+/// Utrecht Centraal, where the map starts.
+const START: (f64, f64) = (52.0894, 5.1101);
+
+/// The subscribed area extends this fraction of the viewport's size beyond
+/// each edge, so small pans need no new subscription.
+const MARGIN: f64 = 0.5;
+/// Resubscribe with a smaller area once the subscribed one is this many
+/// times larger than the viewport (after zooming in).
+const MAX_OVERSIZE: f64 = 16.0;
+/// Minimum seconds between subscriptions while the map moves.
+const SUBSCRIBE_INTERVAL: f64 = 0.3;
 
 /// Seconds to wait before reconnecting, doubling up to the maximum.
 const RETRY_MIN: f64 = 1.0;
@@ -31,7 +37,7 @@ enum Connection {
     Open {
         sender: WsSender,
         receiver: WsReceiver,
-        subscribed: bool,
+        opened: bool,
     },
     Waiting {
         retry_at: f64,
@@ -45,7 +51,10 @@ struct LiveMap {
     memory: MapMemory,
     connection: Connection,
     retry_delay: f64,
-    vehicles: HashMap<VehicleId, LivePosition>,
+    /// The area the server sends updates for, on this connection.
+    subscribed: Option<Bounds>,
+    last_subscribed_at: f64,
+    tracks: Tracks,
 }
 
 impl LiveMap {
@@ -61,20 +70,25 @@ impl LiveMap {
                 reason: "connecting".to_owned(),
             },
             retry_delay: RETRY_MIN,
-            vehicles: HashMap::new(),
+            subscribed: None,
+            last_subscribed_at: f64::NEG_INFINITY,
+            tracks: Tracks::default(),
         }
     }
 
     fn connect(&mut self, context: &egui::Context, now: f64) {
         let wake = context.clone();
         let options = ewebsock::Options::default();
+        self.subscribed = None;
+        // Paths from before the reconnect would join up with new ones.
+        self.tracks.clear();
         self.connection =
             match ewebsock::connect_with_wakeup(&self.url, options, move || wake.request_repaint())
             {
                 Ok((sender, receiver)) => Connection::Open {
                     sender,
                     receiver,
-                    subscribed: false,
+                    opened: false,
                 },
                 Err(error) => self.retry(now, error),
             };
@@ -97,9 +111,7 @@ impl LiveMap {
             self.connect(context, now);
         }
         let Connection::Open {
-            sender,
-            receiver,
-            subscribed,
+            receiver, opened, ..
         } = &mut self.connection
         else {
             return;
@@ -107,15 +119,10 @@ impl LiveMap {
         let mut lost = None;
         while let Some(event) = receiver.try_recv() {
             match event {
-                WsEvent::Opened => {
-                    let request = LiveRequest::Subscribe { bounds: UTRECHT };
-                    let text = serde_json::to_string(&request).expect("requests serialize");
-                    sender.send(WsMessage::Text(text));
-                    *subscribed = true;
-                }
+                WsEvent::Opened => *opened = true,
                 WsEvent::Message(WsMessage::Text(text)) => {
                     match serde_json::from_str::<LiveMessage>(&text) {
-                        Ok(message) => apply(&mut self.vehicles, message),
+                        Ok(message) => self.tracks.apply(message),
                         Err(error) => log::warn!("unexpected message: {error}"),
                     }
                 }
@@ -130,11 +137,11 @@ impl LiveMap {
                 }
             }
         }
-        if *subscribed && lost.is_none() {
+        if *opened && lost.is_none() {
             self.retry_delay = RETRY_MIN;
         }
         if let Some(mut reason) = lost {
-            if !*subscribed {
+            if !*opened {
                 // Browsers hide why a connection failed.
                 log::warn!("could not connect to {}: {reason}", self.url);
                 reason = "couldn't connect".to_owned();
@@ -144,40 +151,81 @@ impl LiveMap {
         }
     }
 
+    /// Subscribes to the area around the viewport when it is not covered,
+    /// or covered far too generously.
+    fn follow(&mut self, context: &egui::Context, viewport: Bounds, now: f64) {
+        let Connection::Open {
+            sender,
+            opened: true,
+            ..
+        } = &mut self.connection
+        else {
+            return;
+        };
+        let needed = self.subscribed.is_none_or(|subscribed| {
+            !covers(&subscribed, &viewport) || area(&subscribed) > MAX_OVERSIZE * area(&viewport)
+        });
+        if !needed {
+            return;
+        }
+        let wait = self.last_subscribed_at + SUBSCRIBE_INTERVAL - now;
+        if wait > 0.0 {
+            context.request_repaint_after_secs(wait as f32);
+            return;
+        }
+        let bounds = expand(&viewport, MARGIN);
+        let request = LiveRequest::Subscribe { bounds };
+        sender.send(WsMessage::Text(
+            serde_json::to_string(&request).expect("requests serialize"),
+        ));
+        self.subscribed = Some(bounds);
+        self.last_subscribed_at = now;
+    }
+
     fn status(&self) -> String {
         match &self.connection {
-            Connection::Open {
-                subscribed: true, ..
-            } => format!("Live · {} vehicles", self.vehicles.len()),
+            Connection::Open { opened: true, .. } if self.subscribed.is_some() => {
+                format!("Live · {} vehicles", self.tracks.len())
+            }
             Connection::Open { .. } => "Connecting…".to_owned(),
             Connection::Waiting { reason, .. } => format!("Disconnected ({reason}), retrying…"),
         }
     }
 }
 
-fn apply(vehicles: &mut HashMap<VehicleId, LivePosition>, message: LiveMessage) {
-    match message {
-        LiveMessage::Snapshot { vehicles: snapshot } => {
-            vehicles.clear();
-            vehicles.extend(
-                snapshot
-                    .into_iter()
-                    .map(|vehicle| (vehicle.id.clone(), vehicle)),
-            );
-        }
-        LiveMessage::Update { vehicles: updates } => {
-            vehicles.extend(
-                updates
-                    .into_iter()
-                    .map(|vehicle| (vehicle.id.clone(), vehicle)),
-            );
-        }
-        LiveMessage::Remove { ids } => {
-            for id in ids {
-                vehicles.remove(&id);
-            }
-        }
-        LiveMessage::Error { message } => log::warn!("server: {message}"),
+/// The area the map shows.
+fn viewport(projector: &Projector) -> Bounds {
+    let rect = projector.map_rect();
+    let top_left = projector.unproject(rect.left_top().to_vec2());
+    let bottom_right = projector.unproject(rect.right_bottom().to_vec2());
+    Bounds {
+        min_lat: bottom_right.y(),
+        min_lon: top_left.x(),
+        max_lat: top_left.y(),
+        max_lon: bottom_right.x(),
+    }
+}
+
+fn covers(outer: &Bounds, inner: &Bounds) -> bool {
+    outer.min_lat <= inner.min_lat
+        && outer.min_lon <= inner.min_lon
+        && outer.max_lat >= inner.max_lat
+        && outer.max_lon >= inner.max_lon
+}
+
+fn area(bounds: &Bounds) -> f64 {
+    (bounds.max_lat - bounds.min_lat) * (bounds.max_lon - bounds.min_lon)
+}
+
+/// `bounds` grown by `fraction` of its size on every side, kept on Earth.
+fn expand(bounds: &Bounds, fraction: f64) -> Bounds {
+    let latitude = (bounds.max_lat - bounds.min_lat) * fraction;
+    let longitude = (bounds.max_lon - bounds.min_lon) * fraction;
+    Bounds {
+        min_lat: (bounds.min_lat - latitude).max(-90.0),
+        min_lon: (bounds.min_lon - longitude).max(-180.0),
+        max_lat: (bounds.max_lat + latitude).min(90.0),
+        max_lon: (bounds.max_lon + longitude).min(180.0),
     }
 }
 
@@ -187,28 +235,18 @@ impl eframe::App for LiveMap {
         let now = ui.input(|input| input.time);
         self.poll(&context, now);
 
-        let centre = lat_lon(
-            (UTRECHT.min_lat + UTRECHT.max_lat) / 2.0,
-            (UTRECHT.min_lon + UTRECHT.max_lon) / 2.0,
-        );
-        let vehicles = &self.vehicles;
-        Map::new(Some(&mut self.tiles), &mut self.memory, centre).show(
-            ui,
-            |ui, _response, projector, _memory| {
-                let painter = ui.painter();
-                for vehicle in vehicles.values() {
-                    let point = projector
-                        .project(lat_lon(vehicle.latitude, vehicle.longitude))
-                        .to_pos2();
-                    painter.circle(
-                        point,
-                        4.0,
-                        egui::Color32::from_rgb(0x2b, 0x6c, 0xb0),
-                        egui::Stroke::new(1.0, egui::Color32::WHITE),
-                    );
-                }
-            },
-        );
+        let tracks = &self.tracks;
+        let viewport = Map::new(
+            Some(&mut self.tiles),
+            &mut self.memory,
+            lat_lon(START.0, START.1),
+        )
+        .show(ui, |ui, _response, projector, _memory| {
+            tracks.paint(ui.painter(), projector);
+            viewport(projector)
+        })
+        .inner;
+        self.follow(&context, viewport, now);
 
         egui::Area::new(egui::Id::unique("status"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 10.0))
@@ -261,4 +299,33 @@ fn main() {
             log::error!("failed to start: {error:?}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEW: Bounds = Bounds {
+        min_lat: 52.0,
+        min_lon: 5.0,
+        max_lat: 52.1,
+        max_lon: 5.2,
+    };
+
+    #[test]
+    fn subscriptions_cover_a_margin_around_the_viewport() {
+        let bounds = expand(&VIEW, MARGIN);
+        assert!(covers(&bounds, &VIEW));
+        assert!((area(&bounds) / area(&VIEW) - 4.0).abs() < 1e-9);
+        let world = expand(
+            &Bounds {
+                min_lat: -80.0,
+                min_lon: -170.0,
+                max_lat: 80.0,
+                max_lon: 170.0,
+            },
+            MARGIN,
+        );
+        assert_eq!((world.min_lat, world.max_lon), (-90.0, 180.0));
+    }
 }

@@ -265,7 +265,8 @@ position is `{id, latitude, longitude, bearing, observed_at}`, with the same
 `id` as `/vehicles/{id}`. Invalid requests get an `error` message and the
 connection stays open; the server pings every 30 seconds.
 
-A small example client, an egui map with a dot per vehicle, lives in
+A small example client, an egui map that draws the recent path of every
+vehicle in view, lives in
 `examples/live-map`. Run it natively with `cargo run -p rovapi-live-map`
 (`ROVAPI_LIVE_URL=ws://127.0.0.1:3000/vehicles/live` for a local server), or
 in the browser with `trunk serve` in that directory (`?api=` to override the
