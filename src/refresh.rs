@@ -102,15 +102,41 @@ pub async fn refresh_once(
         std::fs::remove_file(&candidate).map_err(ScheduleError::from)?;
     }
 
+    if let Some(version) = data.relabel_snapshot(STATIC_FEED_URL, import_format, |sha256| {
+        ScheduleVersion::parse(format!("nl-{import_format}-{sha256}"))
+    })? {
+        info!(
+            version = version.as_str(),
+            "import format changed; reusing the downloaded snapshot"
+        );
+    }
+
     let validators = data.verified_download_validators(STATIC_FEED_URL, import_format)?;
     info!(url = STATIC_FEED_URL, "checking static GTFS feed");
     let downloader = FeedDownloader::new(MAX_SNAPSHOT_BYTES)?;
-    let (version, snapshot) = match downloader
+    let outcome = match downloader
         .download(STATIC_FEED_URL, &candidate, &validators)
-        .await?
+        .await
     {
-        DownloadOutcome::NotModified => {
+        Ok(DownloadOutcome::NotModified) => {
             info!(url = STATIC_FEED_URL, "static GTFS feed has not changed");
+            DownloadOutcome::NotModified
+        }
+        Ok(outcome) => outcome,
+        // With nothing to serve, a local snapshot beats waiting for upstream.
+        Err(error) if !state.has_schedule() => {
+            match data.cached_download(STATIC_FEED_URL, import_format)? {
+                Some(_) => {
+                    warn!(%error, "static GTFS feed unreachable; building from the local snapshot");
+                    DownloadOutcome::NotModified
+                }
+                None => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let (version, snapshot) = match outcome {
+        DownloadOutcome::NotModified => {
             let Some(cached) = data.cached_download(STATIC_FEED_URL, import_format)? else {
                 // This should only be possible for legacy validator state. The
                 // next check will be unconditional because no digest is bound

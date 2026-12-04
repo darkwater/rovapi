@@ -236,6 +236,37 @@ impl DataDirectory {
         )
     }
 
+    /// After an import-format change, renames the last downloaded snapshot to
+    /// the version label of the new format and keeps its HTTP validators, so
+    /// the schedule can be rebuilt without downloading the feed again.
+    pub fn relabel_snapshot(
+        &self,
+        url: &str,
+        import_format: &str,
+        version_for: impl FnOnce(&str) -> Result<ScheduleVersion, ScheduleError>,
+    ) -> Result<Option<ScheduleVersion>, ScheduleError> {
+        let Some(state) = self.read_download_state()? else {
+            return Ok(None);
+        };
+        if state.url != url || state.import_format.as_deref() == Some(import_format) {
+            return Ok(None);
+        }
+        let (Some(sha256), Some(old_version)) = (state.content_sha256, state.schedule_version)
+        else {
+            return Ok(None);
+        };
+        let old_snapshot = self.snapshot_path(&old_version);
+        if !old_snapshot.is_file() {
+            return Ok(None);
+        }
+        let version = version_for(&sha256)?;
+        if version != old_version {
+            self.install_snapshot(&old_snapshot, &version)?;
+        }
+        self.save_download_state(url, state.validators, &sha256, &version, import_format)?;
+        Ok(Some(version))
+    }
+
     fn read_download_state(&self) -> Result<Option<DownloadState>, ScheduleError> {
         let path = self.root.join("state").join(DOWNLOAD_STATE_FILE);
         let file = match File::open(path) {
@@ -889,6 +920,42 @@ mod tests {
                 .unwrap(),
             DownloadValidators::default()
         );
+    }
+
+    #[test]
+    fn relabels_the_downloaded_snapshot_for_a_new_import_format() {
+        let temporary = TempDirectory::new();
+        let data = DataDirectory::open(&temporary.0).unwrap();
+        let url = "https://example.nl/gtfs.zip";
+        let validators = DownloadValidators {
+            etag: Some("\"abc\"".to_owned()),
+            last_modified: None,
+        };
+        let old = ScheduleVersion::parse("nl-v6-abc").unwrap();
+        fs::write(data.snapshot_path(&old), b"zip").unwrap();
+        data.save_download_state(url, validators.clone(), "abc", &old, "v6")
+            .unwrap();
+
+        let relabel = |format: &'static str| {
+            data.relabel_snapshot(url, format, |sha| {
+                ScheduleVersion::parse(format!("nl-{format}-{sha}"))
+            })
+            .unwrap()
+        };
+        let new = relabel("v7").unwrap();
+        assert_eq!(new.as_str(), "nl-v7-abc");
+        assert!(!data.snapshot_path(&old).exists());
+        assert_eq!(fs::read(data.snapshot_path(&new)).unwrap(), b"zip");
+        assert_eq!(
+            data.verified_download_validators(url, "v7").unwrap(),
+            validators
+        );
+        assert_eq!(
+            data.cached_download(url, "v7").unwrap(),
+            Some((new.clone(), data.snapshot_path(&new)))
+        );
+        // Already current: nothing to do.
+        assert_eq!(relabel("v7"), None);
     }
 
     fn touch_database(data: &DataDirectory, name: &str, age_secs: u64) -> ScheduleVersion {
