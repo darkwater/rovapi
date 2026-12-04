@@ -836,3 +836,57 @@ mod tests {
         );
     }
 }
+
+/// Bounds for the live vehicle stream, in WGS84 degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bounds {
+    pub min_lat: f64,
+    pub min_lon: f64,
+    pub max_lat: f64,
+    pub max_lon: f64,
+}
+
+impl Bounds {
+    pub fn contains(&self, latitude: f64, longitude: f64) -> bool {
+        (self.min_lat..=self.max_lat).contains(&latitude)
+            && (self.min_lon..=self.max_lon).contains(&longitude)
+    }
+}
+
+/// A message from the client on the `/vehicles/live` WebSocket, as JSON text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveRequest {
+    /// Follow the vehicles inside `bounds`. Send again whenever the viewport
+    /// changes; the server answers each with a fresh snapshot.
+    Subscribe { bounds: Bounds },
+}
+
+/// A message from the server on the `/vehicles/live` WebSocket, as JSON text.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveMessage {
+    /// Every vehicle currently inside the bounds. Replaces what the client
+    /// had; sent after each subscribe, and again if the client fell behind.
+    Snapshot { vehicles: Vec<LivePosition> },
+    /// Vehicles that moved inside, or into, the bounds. Sent as soon as the
+    /// position report is received.
+    Update { vehicles: Vec<LivePosition> },
+    /// Vehicles that left the bounds or are no longer tracked.
+    Remove { ids: Vec<VehicleId> },
+    /// The last request could not be handled; the connection stays open.
+    Error { message: String },
+}
+
+/// A vehicle's latest position, as pushed on the live stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LivePosition {
+    /// The same ID as `/vehicles/{id}`.
+    pub id: VehicleId,
+    pub latitude: f64,
+    pub longitude: f64,
+    /// Heading of travel in degrees clockwise from north, when known.
+    pub bearing: Option<f64>,
+    /// When the vehicle reported this position.
+    pub observed_at: Timestamp,
+}

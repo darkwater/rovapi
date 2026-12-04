@@ -7,12 +7,14 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use jiff::{SignedDuration, Timestamp, civil::Date};
 
+use rovapi_models::{LivePosition, VehicleId};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 use super::{
     JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation,
@@ -35,6 +37,24 @@ const FORGET_CHANGED_JOURNEY_AFTER: SignedDuration = SignedDuration::from_hours(
 const FORGET_OPEN_MESSAGE_AFTER: SignedDuration = SignedDuration::from_hours(24 * 7);
 /// Minimum movement for a new heading, to ignore GPS jitter at standstill.
 const MIN_HEADING_DISTANCE_METRES: f64 = 15.0;
+/// Batches of live changes a subscriber may fall behind by before it is
+/// told it lagged (and then gets a fresh snapshot).
+const LIVE_CHANNEL_CAPACITY: usize = 1024;
+
+/// A change to a vehicle's position, published to live subscribers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveChange {
+    /// The vehicle moved or turned; `previous` is where it was before.
+    Moved {
+        previous: Option<(f64, f64)>,
+        position: LivePosition,
+    },
+    /// The vehicle is no longer tracked; `last` is its last position.
+    Forgotten { id: VehicleId, last: (f64, f64) },
+}
+
+/// The changes from one received message, in order.
+pub type LiveBatch = Arc<[LiveChange]>;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct VehicleKey {
@@ -139,9 +159,18 @@ pub struct SourceStatus {
     pub messages: u64,
 }
 
-#[derive(Default)]
 pub struct RealtimeState {
     inner: RwLock<Inner>,
+    live: broadcast::Sender<LiveBatch>,
+}
+
+impl Default for RealtimeState {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::default(),
+            live: broadcast::Sender::new(LIVE_CHANNEL_CAPACITY),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -189,6 +218,32 @@ impl RealtimeState {
         self.inner.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Position changes from now on, one batch per received message.
+    pub fn subscribe_live(&self) -> broadcast::Receiver<LiveBatch> {
+        self.live.subscribe()
+    }
+
+    fn publish(&self, changes: Vec<LiveChange>) {
+        if !changes.is_empty() {
+            // Fails only when nobody is subscribed.
+            let _ = self.live.send(changes.into());
+        }
+    }
+
+    /// Every tracked vehicle and train with a position inside the bounds.
+    pub fn live_positions(&self, bounds: &rovapi_models::Bounds) -> Vec<LivePosition> {
+        let inner = self.read();
+        let vehicles = inner.vehicles.iter().filter_map(|(key, vehicle)| {
+            let position = vehicle.position?;
+            Some(vehicle_position(key, vehicle, position))
+        });
+        let trains = inner.train_positions.values().map(train_position);
+        vehicles
+            .chain(trains)
+            .filter(|live| bounds.contains(live.latitude, live.longitude))
+            .collect()
+    }
+
     /// Records that a message from `data_owner` was received at `now`.
     pub fn note_message(&self, data_owner: &str, now: Timestamp) {
         let mut inner = self.write();
@@ -198,10 +253,14 @@ impl RealtimeState {
     }
 
     pub fn apply_kv6(&self, events: impl IntoIterator<Item = Kv6Event>) {
-        let mut inner = self.write();
-        for event in events {
-            inner.apply_kv6(event);
-        }
+        let changes = {
+            let mut inner = self.write();
+            events
+                .into_iter()
+                .filter_map(|event| inner.apply_kv6(event))
+                .collect()
+        };
+        self.publish(changes);
     }
 
     pub fn apply_train_departures(&self, departures: impl IntoIterator<Item = TrainDeparture>) {
@@ -237,18 +296,27 @@ impl RealtimeState {
     }
 
     pub fn apply_train_positions(&self, positions: impl IntoIterator<Item = TrainPosition>) {
-        let mut inner = self.write();
-        for position in positions {
-            if inner
-                .train_positions
-                .get(&position.train_number)
-                .is_none_or(|known| known.timestamp <= position.timestamp)
-            {
+        let mut changes = Vec::new();
+        {
+            let mut inner = self.write();
+            for position in positions {
+                let known = inner.train_positions.get(&position.train_number);
+                if known.is_some_and(|known| known.timestamp > position.timestamp) {
+                    continue;
+                }
+                let previous = known.map(|known| (known.position, known.heading));
+                if previous != Some((position.position, position.heading)) {
+                    changes.push(LiveChange::Moved {
+                        previous: previous.map(|(position, _)| position),
+                        position: train_position(&position),
+                    });
+                }
                 inner
                     .train_positions
                     .insert(position.train_number, position);
             }
         }
+        self.publish(changes);
     }
 
     /// A train's departure from a station (lowercase IFF station code).
@@ -434,10 +502,18 @@ impl RealtimeState {
 
     /// Forgets vehicles and journeys that have been silent for long.
     pub fn prune(&self, now: Timestamp) {
+        let mut forgotten = Vec::new();
         let mut inner = self.write();
-        inner
-            .vehicles
-            .retain(|_, vehicle| now.duration_since(vehicle.observed_at) < FORGET_VEHICLE_AFTER);
+        inner.vehicles.retain(|key, vehicle| {
+            let keep = now.duration_since(vehicle.observed_at) < FORGET_VEHICLE_AFTER;
+            if !keep && let Some(last) = vehicle.position {
+                forgotten.push(LiveChange::Forgotten {
+                    id: VehicleId::from(key.to_string()),
+                    last,
+                });
+            }
+            keep
+        });
         inner.journeys.retain(|_, journey| {
             let keep = if journey.changed() {
                 FORGET_CHANGED_JOURNEY_AFTER
@@ -452,20 +528,59 @@ impl RealtimeState {
         inner
             .train_runs
             .retain(|_, run| now.duration_since(run.timestamp) < FORGET_CHANGED_JOURNEY_AFTER);
-        inner
-            .train_positions
-            .retain(|_, train| now.duration_since(train.timestamp) < FORGET_VEHICLE_AFTER);
+        inner.train_positions.retain(|_, train| {
+            let keep = now.duration_since(train.timestamp) < FORGET_VEHICLE_AFTER;
+            if !keep {
+                forgotten.push(LiveChange::Forgotten {
+                    id: train_vehicle_id(train.train_number),
+                    last: train.position,
+                });
+            }
+            keep
+        });
         inner.messages.retain(|_, message| match message.ends_at {
             Some(end) => end > now,
             None => message
                 .published_at
                 .is_none_or(|at| now.duration_since(at) < FORGET_OPEN_MESSAGE_AFTER),
         });
+        drop(inner);
+        self.publish(forgotten);
+    }
+}
+
+/// The API ID of a train, as used by `/vehicles`.
+pub fn train_vehicle_id(number: u32) -> VehicleId {
+    VehicleId::from(format!("NS:{number}"))
+}
+
+fn vehicle_position(
+    key: &VehicleKey,
+    vehicle: &VehicleStatus,
+    (latitude, longitude): (f64, f64),
+) -> LivePosition {
+    LivePosition {
+        id: VehicleId::from(key.to_string()),
+        latitude,
+        longitude,
+        bearing: vehicle.bearing,
+        observed_at: vehicle.observed_at,
+    }
+}
+
+fn train_position(train: &TrainPosition) -> LivePosition {
+    LivePosition {
+        id: train_vehicle_id(train.train_number),
+        latitude: train.position.0,
+        longitude: train.position.1,
+        bearing: train.heading,
+        observed_at: train.timestamp,
     }
 }
 
 impl Inner {
-    fn apply_kv6(&mut self, event: Kv6Event) {
+    /// Applies one report; returns the position change it caused, if any.
+    fn apply_kv6(&mut self, event: Kv6Event) -> Option<LiveChange> {
         let key = (event.journey.clone(), event.reinforcement);
         let vehicle_key = event.vehicle_number.map(|number| VehicleKey {
             data_owner: event.journey.data_owner.clone(),
@@ -477,7 +592,7 @@ impl Inner {
             .entry(key.clone())
             .or_insert_with(|| JourneyStatus::new(event.timestamp));
         if journey.kv6_at.is_some_and(|at| event.timestamp < at) {
-            return;
+            return None;
         }
         journey.kv6_at = Some(event.timestamp);
         journey.observed_at = journey.observed_at.max(event.timestamp);
@@ -505,12 +620,10 @@ impl Inner {
         };
         let punctuality = journey.punctuality;
 
-        let Some(vehicle_key) = vehicle_key else {
-            return;
-        };
+        let vehicle_key = vehicle_key?;
         let vehicle = self
             .vehicles
-            .entry(vehicle_key)
+            .entry(vehicle_key.clone())
             .or_insert_with(|| VehicleStatus {
                 journey: None,
                 position: None,
@@ -520,8 +633,9 @@ impl Inner {
                 observed_at: event.timestamp,
             });
         if event.timestamp < vehicle.observed_at {
-            return;
+            return None;
         }
+        let before = (vehicle.position, vehicle.bearing);
         vehicle.observed_at = event.timestamp;
         vehicle.last_kind = event.kind;
         vehicle.punctuality = punctuality;
@@ -538,6 +652,11 @@ impl Inner {
                 vehicle.position = Some(position);
             }
         }
+        let position = vehicle.position?;
+        ((vehicle.position, vehicle.bearing) != before).then(|| LiveChange::Moved {
+            previous: before.0,
+            position: vehicle_position(&vehicle_key, vehicle, position),
+        })
     }
 
     fn apply_kv17(&mut self, mutation: Kv17Mutation) {
@@ -685,6 +804,76 @@ mod tests {
             position,
             distance_since_last_stop: None,
         }
+    }
+
+    #[test]
+    fn moves_and_forgotten_vehicles_are_published() {
+        let state = RealtimeState::new();
+        let mut live = state.subscribe_live();
+        state.apply_kv6([event(
+            Kv6Kind::Departure,
+            "2026-12-04T10:00:00Z",
+            None,
+            Some((52.0, 5.0)),
+        )]);
+        let batch = live.try_recv().unwrap();
+        let [
+            LiveChange::Moved {
+                previous: None,
+                position,
+            },
+        ] = &batch[..]
+        else {
+            panic!("expected one move, got {batch:?}");
+        };
+        assert_eq!(position.id, "GVB:2090");
+        assert_eq!((position.latitude, position.longitude), (52.0, 5.0));
+
+        // Standing still is not news; moving is, with where it came from.
+        state.apply_kv6([event(
+            Kv6Kind::OnRoute,
+            "2026-12-04T10:00:10Z",
+            None,
+            Some((52.0, 5.0)),
+        )]);
+        assert!(live.try_recv().is_err());
+        state.apply_kv6([event(
+            Kv6Kind::OnRoute,
+            "2026-12-04T10:00:20Z",
+            None,
+            Some((52.001, 5.0)),
+        )]);
+        let batch = live.try_recv().unwrap();
+        let [
+            LiveChange::Moved {
+                previous: Some(previous),
+                position,
+            },
+        ] = &batch[..]
+        else {
+            panic!("expected one move, got {batch:?}");
+        };
+        assert_eq!(*previous, (52.0, 5.0));
+        assert_eq!(position.bearing, Some(0.0));
+
+        let bounds = rovapi_models::Bounds {
+            min_lat: 51.9,
+            min_lon: 4.9,
+            max_lat: 52.1,
+            max_lon: 5.1,
+        };
+        assert_eq!(state.live_positions(&bounds).len(), 1);
+
+        state.prune("2026-12-04T11:00:00Z".parse().unwrap());
+        let batch = live.try_recv().unwrap();
+        assert_eq!(
+            &batch[..],
+            [LiveChange::Forgotten {
+                id: VehicleId::from("GVB:2090".to_owned()),
+                last: (52.001, 5.0)
+            }]
+        );
+        assert!(state.live_positions(&bounds).is_empty());
     }
 
     #[test]

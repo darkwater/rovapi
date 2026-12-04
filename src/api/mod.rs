@@ -1,6 +1,7 @@
 //! HTTP handlers. Each one validates its input, then runs one storage query on
 //! the active schedule.
 
+pub(crate) mod live;
 pub(crate) mod routes;
 pub(crate) mod schedule;
 pub(crate) mod stops;

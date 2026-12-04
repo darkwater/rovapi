@@ -148,6 +148,7 @@ publications; to remember a trip run, use its `realtime_id` and service date.
 | `GET /trips/{id}?date=` | A trip's calls; absolute times when `date` is given |
 | `GET /trips/{id}/shape` | GeoJSON-ordered `[lon, lat]` coordinates and shape distances |
 | `GET /vehicles/in-rect?min_lat=&min_lon=&max_lat=&max_lon=` | Live vehicles in a map viewport, with their trip and route |
+| `GET /vehicles/live` (WebSocket) | Vehicle positions pushed as they are received; see below |
 | `GET /vehicles/{operator}:{number}` | One live vehicle |
 | `GET /realtime` | Realtime feed status per operator |
 | `GET /alerts` | Operator messages to travellers in effect, with the stops they apply to |
@@ -245,6 +246,30 @@ running early is expected to wait at stops rather than depart early. No
 rebuilt within seconds after a restart; KV15 messages and KV17 changes, which
 are only sent when they change, are saved to `data/state/realtime.json` every
 minute and restored at startup.
+
+### Live positions
+
+`/vehicles/live` is a WebSocket for maps. Every message is a JSON text frame
+(`LiveRequest` and `LiveMessage` in `rovapi-models`). The client sends the area
+it shows, and again whenever the viewport changes:
+
+```json
+{"type": "subscribe", "bounds": {"min_lat": 52.0, "min_lon": 5.0, "max_lat": 52.2, "max_lon": 5.3}}
+```
+
+The server answers each subscribe with a `snapshot` of all vehicles inside,
+then pushes an `update` for vehicles that move inside or into the bounds the
+moment their report is processed, and a `remove` for vehicles that leave or are
+no longer tracked. A client that falls behind gets a fresh `snapshot`. A
+position is `{id, latitude, longitude, bearing, observed_at}`, with the same
+`id` as `/vehicles/{id}`. Invalid requests get an `error` message and the
+connection stays open; the server pings every 30 seconds.
+
+A small example client, an egui map with a dot per vehicle, lives in
+`examples/live-map`. Run it natively with `cargo run -p rovapi-live-map`
+(`ROVAPI_LIVE_URL=ws://127.0.0.1:3000/vehicles/live` for a local server), or
+in the browser with `trunk serve` in that directory (`?api=` to override the
+URL). The `Live map` workflow publishes it on GitHub Pages.
 
 ## Rust API models
 
