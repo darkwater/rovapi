@@ -97,8 +97,8 @@ impl Tracks {
         }
     }
 
-    /// Draws each vehicle as its path, newest segment strongest; vehicles
-    /// seen in one place only are dots.
+    /// Draws each vehicle as a dot at its last position, trailing its path
+    /// with the newest segment strongest.
     pub fn paint(&self, painter: &Painter, projector: &Projector) {
         let visible = painter.clip_rect().expand(50.0);
         for track in self.tracks.values() {
@@ -113,10 +113,6 @@ impl Tracks {
             if !screen.iter().any(|point| visible.contains(*point)) {
                 continue;
             }
-            if let [point] = screen[..] {
-                painter.circle_filled(point, DOT_RADIUS, colour);
-                continue;
-            }
             let mut alpha = 1.0;
             for segment in screen.windows(2).rev() {
                 painter.line_segment(
@@ -124,6 +120,9 @@ impl Tracks {
                     Stroke::new(LINE_WIDTH, colour.gamma_multiply(alpha)),
                 );
                 alpha *= FADE;
+            }
+            if let Some(&last) = screen.last() {
+                painter.circle_filled(last, DOT_RADIUS, colour);
             }
         }
     }
