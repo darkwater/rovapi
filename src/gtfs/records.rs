@@ -130,10 +130,18 @@ pub struct Transfer {
     pub from_trip_id: String,
     #[serde(default)]
     pub to_trip_id: String,
-    #[serde(default)]
-    pub transfer_type: u8,
+    /// Use [`Transfer::transfer_type`]; empty means 0.
+    #[serde(default, rename = "transfer_type")]
+    pub raw_transfer_type: Option<u8>,
     #[serde(default)]
     pub min_transfer_time: Option<u32>,
+}
+
+impl Transfer {
+    /// The transfer type, where an empty field means 0 (recommended transfer).
+    pub fn transfer_type(&self) -> u8 {
+        self.raw_transfer_type.unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

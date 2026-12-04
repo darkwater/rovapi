@@ -454,7 +454,7 @@ impl Importer<'_> {
                 optional_lookup(routes, "route", &transfer.to_route_id)?,
                 optional_lookup(trips, "trip", &transfer.from_trip_id)?,
                 optional_lookup(trips, "trip", &transfer.to_trip_id)?,
-                transfer.transfer_type,
+                transfer.transfer_type(),
                 transfer.min_transfer_time,
             ])?;
             Ok::<_, StorageError>(())

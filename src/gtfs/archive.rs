@@ -41,7 +41,7 @@ pub struct GtfsArchive<R> {
 
 #[derive(Debug)]
 pub enum GtfsError {
-    Csv(csv::Error),
+    Csv { file: String, error: csv::Error },
     DuplicateFile(String),
     InvalidPath(String),
     Io(std::io::Error),
@@ -154,7 +154,15 @@ impl<R: Read + Seek> GtfsArchive<R> {
         }
         let file = self.archive.by_name(name)?;
         let mut csv = csv::ReaderBuilder::new().flexible(true).from_reader(file);
-        Ok(csv.byte_records().next().transpose()?.is_some())
+        let first = csv
+            .byte_records()
+            .next()
+            .transpose()
+            .map_err(|error| GtfsError::Csv {
+                file: name.to_owned(),
+                error,
+            })?;
+        Ok(first.is_some())
     }
 
     fn visit_optional_file<T: DeserializeOwned, E: From<GtfsError>>(
@@ -182,7 +190,12 @@ impl<R: Read + Seek> GtfsArchive<R> {
         let mut csv = csv::ReaderBuilder::new().flexible(true).from_reader(file);
         let mut count = 0;
         for row in csv.deserialize() {
-            let record = row.map_err(GtfsError::from).map_err(E::from)?;
+            let record = row
+                .map_err(|error| GtfsError::Csv {
+                    file: name.to_owned(),
+                    error,
+                })
+                .map_err(E::from)?;
             visitor(record)?;
             count += 1;
         }
@@ -234,7 +247,7 @@ fn validate_archive<R: Read + Seek>(
 impl fmt::Display for GtfsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Csv(error) => write!(formatter, "invalid GTFS CSV: {error}"),
+            Self::Csv { file, error } => write!(formatter, "invalid GTFS CSV in {file}: {error}"),
             Self::DuplicateFile(name) => write!(formatter, "duplicate GTFS file {name:?}"),
             Self::InvalidPath(path) => write!(formatter, "invalid GTFS archive path {path:?}"),
             Self::Io(error) => write!(formatter, "GTFS I/O error: {error}"),
@@ -248,17 +261,11 @@ impl fmt::Display for GtfsError {
 impl std::error::Error for GtfsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Csv(error) => Some(error),
+            Self::Csv { error, .. } => Some(error),
             Self::Io(error) => Some(error),
             Self::Zip(error) => Some(error),
             _ => None,
         }
-    }
-}
-
-impl From<csv::Error> for GtfsError {
-    fn from(error: csv::Error) -> Self {
-        Self::Csv(error)
     }
 }
 

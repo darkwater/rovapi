@@ -452,13 +452,13 @@ pub fn validate<R: Read + Seek>(
                 "transfer primary key occurs more than once".to_owned(),
             );
         }
-        if transfer.transfer_type > 5 {
+        if transfer.transfer_type() > 5 {
             report.issue(
                 "invalid_transfer_type",
                 record.clone(),
                 "transfer_type must be between 0 and 5".to_owned(),
             );
-        } else if transfer.transfer_type <= 3 {
+        } else if transfer.transfer_type() <= 3 {
             if transfer.from_stop_id.is_empty() || transfer.to_stop_id.is_empty() {
                 report.issue(
                     "missing_transfer_stop",
@@ -474,7 +474,7 @@ pub fn validate<R: Read + Seek>(
                 "from_trip_id and to_trip_id are required for transfer types 4 and 5".to_owned(),
             );
         }
-        if transfer.transfer_type == 2 && transfer.min_transfer_time.is_none() {
+        if transfer.transfer_type() == 2 && transfer.min_transfer_time.is_none() {
             report.issue(
                 "missing_transfer_time",
                 record.clone(),
@@ -497,7 +497,7 @@ pub fn validate<R: Read + Seek>(
                 );
                 continue;
             };
-            let valid_type = if matches!(transfer.transfer_type, 4 | 5) {
+            let valid_type = if matches!(transfer.transfer_type(), 4 | 5) {
                 *location_type == 0
             } else {
                 matches!(location_type, 0 | 1)
@@ -689,6 +689,18 @@ mod tests {
         }
         output.set_position(0);
         GtfsArchive::open(output, ImportLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn treats_an_empty_transfer_type_as_recommended() {
+        // OVapi publishes trip-to-trip rows with an empty transfer_type.
+        let report = validate(&mut archive(&[(
+            "transfers.txt",
+            "from_stop_id,to_stop_id,from_route_id,to_route_id,from_trip_id,to_trip_id,transfer_type,min_transfer_time\nstop-1,stop-1,,,trip-1,trip-1,,\n",
+        )]))
+        .unwrap();
+        assert!(report.is_valid(), "{:?}", report.issues);
+        assert_eq!(report.counts.transfers, 1);
     }
 
     #[test]
