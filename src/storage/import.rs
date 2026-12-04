@@ -199,8 +199,8 @@ impl Importer<'_> {
         let mut statement = self.transaction.prepare(
             "INSERT INTO stops(
                 source_id, code, name, latitude, longitude, location_type,
-                platform_code, wheelchair_boarding
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                platform_code, wheelchair_boarding, official_bearing
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let mut parents = Vec::new();
         let stops = &mut self.stops;
@@ -219,6 +219,9 @@ impl Importer<'_> {
                 stop.location_type.unwrap_or(0),
                 non_empty(&stop.platform_code),
                 stop.wheelchair_boarding,
+                stop.compass_direction
+                    .filter(|degrees| degrees.is_finite())
+                    .map(|degrees| degrees.rem_euclid(360.0)),
             ])?;
             let id = self.transaction.last_insert_rowid();
             if !stop.parent_station.is_empty() {
@@ -690,6 +693,14 @@ impl Importer<'_> {
         for (stop, degrees) in bearings.finish() {
             update.execute(params![stop, degrees])?;
         }
+        // Where the shapes say nothing, use the stop register's direction.
+        // Exactly 0 is left out: it is several times more common than any
+        // other value, so mostly an unset default rather than due north.
+        self.transaction.execute(
+            "UPDATE stops SET bearing = official_bearing
+             WHERE bearing IS NULL AND official_bearing IS NOT NULL AND official_bearing != 0",
+            [],
+        )?;
         Ok(())
     }
 

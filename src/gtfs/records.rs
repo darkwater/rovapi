@@ -36,6 +36,9 @@ pub struct Stop {
     pub platform_code: String,
     #[serde(default)]
     pub wheelchair_boarding: Option<u8>,
+    /// ROVAPI extension: the stop register's compass direction, in degrees.
+    #[serde(default)]
+    pub compass_direction: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

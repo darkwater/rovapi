@@ -156,6 +156,7 @@ struct StopRow {
     parent: Option<String>,
     platform_code: Option<String>,
     wheelchair: Option<bool>,
+    compass: Option<f64>,
 }
 
 /// Writes a GTFS feed from NDOV sources.
@@ -220,6 +221,7 @@ impl FeedBuilder {
                             parent: Some(place.code.clone()),
                             platform_code: quay.name.filter(|name| name.len() <= 4),
                             wheelchair: quay.wheelchair_accessible,
+                            compass: quay.bearing,
                         },
                     ),
                 );
@@ -233,6 +235,7 @@ impl FeedBuilder {
                     parent: None,
                     platform_code: None,
                     wheelchair: None,
+                    compass: None,
                 },
             );
         }
@@ -484,6 +487,7 @@ impl FeedBuilder {
                             parent: None,
                             platform_code: None,
                             wheelchair: None,
+                            compass: None,
                         },
                     );
                 }
@@ -726,6 +730,7 @@ impl FeedBuilder {
                 parent: None,
                 platform_code: None,
                 wheelchair: None,
+                compass: None,
             });
             self.stops.insert(parent.clone(), row);
         }
@@ -746,6 +751,7 @@ impl FeedBuilder {
             parent: Some(parent),
             platform_code: track.map(str::to_owned),
             wheelchair: None,
+            compass: None,
         });
         id
     }
@@ -861,6 +867,7 @@ impl FeedBuilder {
                 "parent_station",
                 "platform_code",
                 "wheelchair_boarding",
+                "compass_direction",
             ],
         )?;
         // Parents first is not required by GTFS, but keeps the file readable.
@@ -880,6 +887,9 @@ impl FeedBuilder {
                 row.parent.as_deref().unwrap_or(""),
                 row.platform_code.as_deref().unwrap_or(""),
                 tristate(row.wheelchair),
+                &row.compass
+                    .map(|degrees| format!("{degrees:.0}"))
+                    .unwrap_or_default(),
             ])?;
         }
         self.summary.stops = self.stops.len();

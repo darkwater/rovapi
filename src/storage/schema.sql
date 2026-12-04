@@ -44,6 +44,9 @@ CREATE TABLE stops (
     -- Derived: compass heading (degrees clockwise from north) of vehicles
     -- leaving this stop, or NULL when they leave in several directions.
     bearing              REAL,
+    -- The stop register's compass direction; fills in `bearing` where the
+    -- route shapes give none.
+    official_bearing     REAL,
     -- Derived: scheduled departures over the feed period, including those
     -- of a station's platforms. Ranks search results.
     departure_count      INTEGER NOT NULL DEFAULT 0,

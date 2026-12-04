@@ -404,9 +404,13 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
     let noordlaan: StopDetails = json(&app, &format!("/stops/bus-north?{window}")).await;
     let bearing = noordlaan.stop.bearing.unwrap();
     assert!((25.0..40.0).contains(&bearing), "{bearing}");
-    // Nothing calls at the opposite stop.
+    // Platform A's official direction (180°) is overruled by its routes.
+    // Nothing calls at the opposite stop, so the official direction is used;
+    // an official 0° is treated as unset.
     let opposite: StopDetails = json(&app, &format!("/stops/bus-north-opposite?{window}")).await;
-    assert_eq!(opposite.stop.bearing, None);
+    assert_eq!(opposite.stop.bearing, Some(200.0));
+    let placeholder: StopDetails = json(&app, &format!("/stops/unknown-position?{window}")).await;
+    assert_eq!(placeholder.stop.bearing, None);
 
     // Platforms are reached through their station; parentless stops are listed.
     let results: Vec<StopWithLines> =
