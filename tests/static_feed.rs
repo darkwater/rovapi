@@ -16,15 +16,19 @@ use std::sync::Arc;
 use rovapi::{
     AppState,
     gtfs::ImportLimits,
-    realtime::{JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation, state::RealtimeState},
+    realtime::{
+        JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation,
+        kv15::{Kv15Change, MessageKey, StopMessage},
+        state::RealtimeState,
+    },
     router,
     schedule::{DataDirectory, ScheduleVersion},
     storage::SqliteReader,
 };
 use rovapi_models::{
-    BoardingRule, DeparturesPage, LocationType, Mode, NearbyStop, ReadyResponse, RouteDetails,
-    RouteTripsPage, ScheduleMetadata, StopDetails, StopWithLines, StopsInRect, Timestamp,
-    TripDetails, TripProgress, TripShape, Vehicle, VehicleActivity,
+    Alert, BoardingRule, CallStatus, DeparturesPage, LocationType, Mode, NearbyStop, ReadyResponse,
+    RouteDetails, RouteTripsPage, ScheduleMetadata, StopDetails, StopWithLines, StopsInRect,
+    Timestamp, TripDetails, TripProgress, TripShape, Vehicle, VehicleActivity,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -545,7 +549,7 @@ async fn realtime_reports_merge_into_departures_trips_and_vehicles() {
         journey: run(100, saturday),
         reinforcement: 0,
         timestamp: at("2026-10-03T06:02:10Z"),
-        user_stop_code: Some("A".to_owned()),
+        user_stop_code: Some("A1".to_owned()),
         passage_sequence: Some(0),
         vehicle_number: Some(4321),
         punctuality: Some(120),
@@ -558,6 +562,7 @@ async fn realtime_reports_merge_into_departures_trips_and_vehicles() {
         timestamp: at("2026-10-03T05:00:00Z"),
         change: JourneyChange::Cancel,
         user_stop_code: None,
+        passage_sequence: 0,
     }]);
     let app = fixture_app_with(&temporary, Some(realtime)).await;
 
@@ -608,6 +613,7 @@ async fn realtime_reports_merge_into_departures_trips_and_vehicles() {
     assert_eq!(vehicle_trip.trip.as_ref().unwrap().id, "trip-day");
     assert_eq!(vehicle_trip.destination.as_ref().unwrap().id, "bus-north");
     let single: Vehicle = json(&app, "/vehicles/EX:4321").await;
+    assert_eq!(single.trip.unwrap().realtime_id, "EX:8:100");
     assert_eq!(single.id, "EX:4321");
     let (status, _) = get(&app, "/vehicles/EX:9999").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -630,4 +636,102 @@ async fn vehicles_are_unavailable_without_realtime() {
     )
     .await;
     assert!(page.departures.iter().all(|d| d.realtime.is_none()));
+}
+
+#[tokio::test]
+async fn calls_are_placed_skipped_and_alerted_from_stop_codes() {
+    let temporary = TemporaryDirectory::new();
+    let realtime = Arc::new(RealtimeState::new());
+    let saturday = date(2026, 10, 3);
+    let at_stop = |kind, code: &str, time: &str| Kv6Event {
+        kind,
+        journey: run(100, saturday),
+        reinforcement: 0,
+        timestamp: at(time),
+        user_stop_code: Some(code.to_owned()),
+        passage_sequence: Some(0),
+        vehicle_number: Some(4321),
+        punctuality: Some(60),
+        position: None,
+        distance_since_last_stop: None,
+    };
+    realtime.apply_kv6([at_stop(Kv6Kind::Departure, "A1", "2026-10-03T06:01:00Z")]);
+    let stop_change = |change, code: &str| Kv17Mutation {
+        journey: run(100, saturday),
+        reinforcement: 0,
+        timestamp: at("2026-10-03T05:30:00Z"),
+        change,
+        user_stop_code: Some(code.to_owned()),
+        passage_sequence: 0,
+    };
+    realtime.apply_kv17([
+        stop_change(JourneyChange::Cancel, "N1"),
+        stop_change(
+            JourneyChange::Message("Halte Noordlaan vervalt".to_owned()),
+            "N1",
+        ),
+    ]);
+    realtime.apply_kv15([Kv15Change::Publish(Box::new(StopMessage {
+        key: MessageKey {
+            data_owner: "EX".to_owned(),
+            date: "2026-10-03".to_owned(),
+            number: 7,
+        },
+        user_stop_codes: vec!["B1".to_owned()],
+        lines: Vec::new(),
+        priority: "PTPROCESS".to_owned(),
+        kind: "GENERAL".to_owned(),
+        starts_at: None,
+        ends_at: None,
+        text: "Perron B tijdelijk verplaatst".to_owned(),
+        reason: None,
+        effect: None,
+        measure: None,
+        advice: None,
+        published_at: None,
+    }))]);
+    let app = fixture_app_with(&temporary, Some(realtime)).await;
+
+    let trip: TripDetails = json(&app, "/trips/trip-day?date=2026-10-03").await;
+    let statuses: Vec<_> = trip
+        .calls
+        .iter()
+        .map(|call| call.realtime.as_ref().unwrap().status)
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            Some(CallStatus::Departed),
+            Some(CallStatus::Upcoming),
+            Some(CallStatus::Skipped)
+        ]
+    );
+    let skipped = trip.calls[2].realtime.as_ref().unwrap();
+    assert_eq!(skipped.expected_arrival, None);
+    assert_eq!(skipped.messages, ["Halte Noordlaan vervalt"]);
+    assert!(trip.calls[1].realtime.as_ref().unwrap().messages.is_empty());
+
+    let page: DeparturesPage = json(
+        &app,
+        "/stops/station-ut/departures?from=2026-10-03T07:00:00%2B02:00&limit=5",
+    )
+    .await;
+    let at_b = page
+        .departures
+        .iter()
+        .find(|d| d.trip.id == "trip-day" && d.stop.id == "platform-b")
+        .unwrap();
+    assert_eq!(
+        at_b.realtime.as_ref().unwrap().status,
+        Some(CallStatus::Upcoming)
+    );
+    assert_eq!(page.alerts.len(), 1);
+    assert_eq!(page.alerts[0].stop_ids, ["platform-b"]);
+
+    let platform: StopDetails = json(&app, "/stops/platform-b").await;
+    assert_eq!(platform.alerts[0].text, "Perron B tijdelijk verplaatst");
+    let platform: StopDetails = json(&app, "/stops/platform-a").await;
+    assert!(platform.alerts.is_empty());
+    let all: Vec<Alert> = json(&app, "/alerts").await;
+    assert_eq!(all.len(), 1);
 }

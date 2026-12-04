@@ -179,6 +179,7 @@ impl SqliteStore {
             parent,
             children,
             lines,
+            alerts: Vec::new(),
         }))
     }
 
@@ -456,6 +457,7 @@ impl SqliteStore {
         Ok(Ok(DeparturesPage {
             departures,
             next_cursor,
+            alerts: Vec::new(),
         }))
     }
 
@@ -842,6 +844,71 @@ impl SqliteStore {
             );
         }
         Ok(found)
+    }
+
+    /// Operator stop codes `(data owner, user stop code)` of a stop, or of a
+    /// station and its platforms. Empty for an unknown stop.
+    pub fn stop_codes(&self, source_id: &str) -> Result<Vec<(String, String)>, StorageError> {
+        let Some(id) = self.stop_id(source_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self.connection.prepare_cached(
+            "SELECT DISTINCT data_owner, user_stop_code FROM stop_codes
+             WHERE stop_id IN rarray(?1) ORDER BY 1, 2",
+        )?;
+        let rows = statement.query_map([id_array(&self.stop_set(id)?)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The stops carrying each operator stop code.
+    pub fn stops_for_codes(
+        &self,
+        codes: &[(String, String)],
+    ) -> Result<HashMap<(String, String), Vec<String>>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT s.source_id FROM stop_codes AS sc JOIN stops AS s ON s.id = sc.stop_id
+             WHERE sc.data_owner = ?1 AND sc.user_stop_code = ?2 ORDER BY s.source_id",
+        )?;
+        let mut found = HashMap::new();
+        for code in codes {
+            let stops = statement
+                .query_map(params![code.0, code.1], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !stops.is_empty() {
+                found.insert(code.clone(), stops);
+            }
+        }
+        Ok(found)
+    }
+
+    /// A trip's calls with the stop codes one operator uses for them, in
+    /// order: `(stop sequence, codes)`.
+    pub fn trip_call_codes(
+        &self,
+        trip_source_id: &str,
+        data_owner: &str,
+    ) -> Result<Vec<(u32, Vec<String>)>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT st.stop_sequence, sc.user_stop_code
+             FROM trips AS t
+             JOIN stop_times AS st ON st.trip_id = t.id
+             LEFT JOIN stop_codes AS sc ON sc.stop_id = st.stop_id AND sc.data_owner = ?2
+             WHERE t.source_id = ?1
+             ORDER BY st.stop_sequence",
+        )?;
+        let mut calls: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut rows = statement.query(params![trip_source_id, data_owner])?;
+        while let Some(row) = rows.next()? {
+            let sequence: u32 = row.get(0)?;
+            let code: Option<String> = row.get(1)?;
+            match calls.last_mut() {
+                Some((last, codes)) if *last == sequence => codes.extend(code),
+                _ => calls.push((sequence, code.into_iter().collect())),
+            }
+        }
+        Ok(calls)
     }
 
     fn stop_id(&self, source_id: &str) -> Result<Option<i64>, StorageError> {

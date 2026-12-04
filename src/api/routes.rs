@@ -73,6 +73,7 @@ pub(crate) async fn trips(
                 trip.service_date,
                 trip.last_arrival,
                 trip.first_departure,
+                None,
             );
         }
         Json(page)

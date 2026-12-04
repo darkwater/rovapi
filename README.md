@@ -141,6 +141,7 @@ publications; to remember a trip run, use its `realtime_id` and service date.
 | `GET /vehicles/in-rect?min_lat=&min_lon=&max_lat=&max_lon=` | Live vehicles in a map viewport, with their trip and route |
 | `GET /vehicles/{operator}:{number}` | One live vehicle |
 | `GET /realtime` | Realtime feed status per operator |
+| `GET /alerts` | Operator messages to travellers in effect, with the stops they apply to |
 
 ### Stops, stations and lines
 
@@ -208,17 +209,23 @@ the free best-effort feed at `tcp://pubsub.besteffort.ndovloket.nl:7658`
 It reconnects after five minutes without data, as the loket asks.
 
 KV6 reports vehicle positions and punctuality; KV17 cancels and restores trip
-runs. A BISON journey (`operator:line:journey` on an operating day) is the GTFS
+runs, skips stops and explains why; KV15 carries messages for travellers at
+stops. Operators refer to stops by their own codes, which the stop register
+maps to our stops. A BISON journey (`operator:line:journey` on an operating day) is the GTFS
 trip with that `realtime_id` on the same service date, which matches over 98%
 of reporting vehicles with a current schedule. Bus, tram and metro operators
 are covered; trains (NS InfoPlus) are not yet.
 
 Departures, route trips and dated trip calls carry a `realtime` object when the
 run has been reported: delay, expected arrival and departure, cancellation,
-progress and vehicle. The delay is assumed to persist, except that a vehicle
+progress, vehicle, the operator's explanations, and the call's `status`
+(upcoming, at stop, departed, or skipped) once the vehicle has reported a stop
+of the trip. Stop details and departure boards list the `alerts` in effect. The delay is assumed to persist, except that a vehicle
 running early is expected to wait at stops rather than depart early. No
-`realtime` means no report, not "on time". State is kept in memory only and is
-rebuilt within seconds after a restart.
+`realtime` means no report, not "on time". Vehicle state is kept in memory and
+rebuilt within seconds after a restart; KV15 messages and KV17 changes, which
+are only sent when they change, are saved to `data/state/realtime.json` every
+minute and restored at startup.
 
 ## Rust API models
 

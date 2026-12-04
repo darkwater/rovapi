@@ -1,7 +1,10 @@
 use axum::{Json, extract::State};
 use rovapi_models::{TripDetails, TripQuery, TripShape};
 
-use super::{PathParam, QueryParams, path, query, run, vehicles::call_realtime};
+use super::{
+    PathParam, QueryParams, path, query, run,
+    vehicles::{call_codes, call_realtime},
+};
 use crate::error::ApiError;
 
 pub(crate) async fn details(
@@ -15,6 +18,16 @@ pub(crate) async fn details(
         .await?
         .ok_or_else(|| ApiError::not_found("trip does not exist"))?;
     if let Some(date) = trip.service_date {
+        let codes = call_codes(
+            &state,
+            vec![(
+                trip.trip.id.to_string(),
+                trip.trip.realtime_id.clone(),
+                date,
+            )],
+        )
+        .await?;
+        let calls = codes.get(trip.trip.id.as_str());
         for call in &mut trip.calls {
             call.realtime = call_realtime(
                 &state,
@@ -22,6 +35,7 @@ pub(crate) async fn details(
                 date,
                 call.arrival,
                 call.departure,
+                calls.map(|calls| (calls, call.stop_sequence)),
             );
         }
     }

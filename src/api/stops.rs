@@ -9,7 +9,7 @@ use rovapi_models::{
 
 use super::{
     PathParam, QueryParams, coordinate, limit, list_limit, path, query, run,
-    vehicles::call_realtime,
+    vehicles::{call_codes, call_realtime, stop_alerts},
 };
 use crate::{
     error::ApiError,
@@ -39,10 +39,12 @@ pub(crate) async fn details(
     let id = path(id)?;
     let params = query(params)?;
     let window = lines_window(params.from, params.hours)?;
-    run(&state, move |store, _| store.stop_details(&id, window))
+    let stop = id.clone();
+    let mut details = run(&state, move |store, _| store.stop_details(&id, window))
         .await?
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found("stop does not exist"))
+        .ok_or_else(|| ApiError::not_found("stop does not exist"))?;
+    details.alerts = stop_alerts(&state, stop).await?;
+    Ok(Json(details))
 }
 
 pub(crate) async fn search(
@@ -149,17 +151,37 @@ pub(crate) async fn departures(
         to: params.to.map(|stop| stop.into_inner()),
         include_terminating: params.include_terminating,
     };
+    let stop = id.clone();
     let mut page = run(&state, move |store, _| store.departures(&id, &filter))
         .await?
         .map_err(|missing| ApiError::not_found(format!("{} does not exist", missing.0)))?;
+    let codes = call_codes(
+        &state,
+        page.departures
+            .iter()
+            .map(|departure| {
+                (
+                    departure.trip.id.to_string(),
+                    departure.trip.realtime_id.clone(),
+                    departure.service_date,
+                )
+            })
+            .collect(),
+    )
+    .await?;
     for departure in &mut page.departures {
+        let placement = codes
+            .get(departure.trip.id.as_str())
+            .map(|calls| (calls, departure.stop_sequence));
         departure.realtime = call_realtime(
             &state,
             departure.trip.realtime_id.as_deref(),
             departure.service_date,
             departure.arrival,
             departure.departure,
+            placement,
         );
     }
+    page.alerts = stop_alerts(&state, stop).await?;
     Ok(Json(page))
 }

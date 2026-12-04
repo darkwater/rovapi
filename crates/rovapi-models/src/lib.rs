@@ -317,6 +317,8 @@ pub struct StopDetails {
     pub children: Vec<Stop>,
     /// Lines departing here (or from any platform, for a station).
     pub lines: Vec<StopLine>,
+    /// Operator messages in effect for this stop or its platforms.
+    pub alerts: Vec<Alert>,
 }
 
 /// A stop in a list, with the lines departing there.
@@ -368,6 +370,17 @@ pub enum TripProgress {
     Finished,
 }
 
+/// Where a vehicle is relative to one call of its trip.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallStatus {
+    Upcoming,
+    AtStop,
+    Departed,
+    /// The trip runs but no longer calls here.
+    Skipped,
+}
+
 /// Realtime information for a scheduled call (or trip), when the trip run
 /// has been reported. Absent means no realtime data, not "on time".
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -383,6 +396,31 @@ pub struct CallRealtime {
     pub vehicle_id: Option<VehicleId>,
     /// Time of the last report about this trip run.
     pub observed_at: Timestamp,
+    /// Known once the vehicle has reported a stop of this trip, or when the
+    /// operator skips this call.
+    pub status: Option<CallStatus>,
+    /// Explanations from the operator for changes to this trip or call.
+    pub messages: Vec<String>,
+}
+
+/// A message from an operator to travellers at one or more stops (KV15).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Alert {
+    /// `{operator}:{date}:{number}`.
+    pub id: String,
+    pub operator: String,
+    /// `CALAMITY`, `PTPROCESS`, `COMMERCIAL` or `MISC`.
+    pub priority: String,
+    pub text: String,
+    pub reason: Option<String>,
+    pub effect: Option<String>,
+    pub measure: Option<String>,
+    pub advice: Option<String>,
+    pub starts_at: Option<Timestamp>,
+    pub ends_at: Option<Timestamp>,
+    pub stop_ids: Vec<StopId>,
+    /// Line planning numbers the alert concerns; empty for all.
+    pub lines: Vec<String>,
 }
 
 /// A scheduled call of a trip at the requested stop.
@@ -418,6 +456,8 @@ pub struct DestinationCall {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeparturesPage {
     pub departures: Vec<Departure>,
+    /// Operator messages in effect for the stop or its platforms.
+    pub alerts: Vec<Alert>,
     /// Pass as `cursor` to continue after the last departure.
     pub next_cursor: Option<String>,
 }

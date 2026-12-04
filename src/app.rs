@@ -107,6 +107,7 @@ pub fn router(state: AppState) -> Router {
         .route("/vehicles/in-rect", get(vehicles::in_rect))
         .route("/vehicles/{id}", get(vehicles::details))
         .route("/realtime", get(vehicles::status))
+        .route("/alerts", get(vehicles::all_alerts))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(Arc::new(state))

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<VV_TM_PUSH xmlns:tmi8="http://bison.connekt.nl/tmi8/kv17/core" xmlns="http://bison.connekt.nl/tmi8/kv17/msg">
+  <SubscriberID>ARRkv17</SubscriberID>
+  <Version>BISON 8.4.0</Version>
+  <DossierName>KV17cvlinfo</DossierName>
+  <Timestamp>2026-12-04T15:19:15+01:00</Timestamp>
+  <KV17cvlinfo>
+    <KV17JOURNEY>
+      <dataownercode>ARR</dataownercode>
+      <lineplanningnumber>26201</lineplanningnumber>
+      <operatingday>2026-12-04</operatingday>
+      <journeynumber>1086</journeynumber>
+      <reinforcementnumber>0</reinforcementnumber>
+    </KV17JOURNEY>
+    <KV17MUTATEJOURNEYSTOP>
+      <timestamp>2026-12-04T15:19:15+01:00</timestamp>
+      <SHORTEN>
+        <userstopcode>66210420</userstopcode>
+        <passagesequencenumber>0</passagesequencenumber>
+        <showcancelledtrip>message</showcancelledtrip>
+      </SHORTEN>
+      <MUTATIONMESSAGE>
+        <userstopcode>66210420</userstopcode>
+        <passagesequencenumber>0</passagesequencenumber>
+        <reasoncontent>Deze halte vervalt tijdelijk. Maak gebruik van de halte Randweg, Kasteel Hoensbroek en de tijdelijke halte Schuureikenweg thv huisnummer 60</reasoncontent>
+      </MUTATIONMESSAGE>
+    </KV17MUTATEJOURNEYSTOP>
+  </KV17cvlinfo>
+</VV_TM_PUSH>
+

@@ -1,0 +1,4 @@
+stop_id,data_owner,user_stop_code
+platform-a,EX,A1
+platform-b,EX,B1
+bus-north,EX,N1

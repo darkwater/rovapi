@@ -244,9 +244,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let realtime = Arc::new(rovapi::realtime::state::RealtimeState::new());
             state = state.with_realtime(Arc::clone(&realtime));
             info!(%endpoint, "subscribing to BISON realtime data");
+            let checkpoint = config.data_directory.join("state").join("realtime.json");
+            if let Some(parent) = checkpoint.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             Some(tokio::spawn(rovapi::realtime::run(
                 endpoint.clone(),
                 realtime,
+                checkpoint,
             )))
         }
         None => None,

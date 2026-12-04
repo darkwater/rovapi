@@ -27,24 +27,40 @@ pub fn parse(xml: &[u8]) -> Result<Vec<Kv17Mutation>, ParseError> {
                 tracing::debug!("skipping KV17 mutation without a valid timestamp");
                 continue;
             };
-            let user_stop_code = if stop_level {
-                mutate.field("userstopcode").map(str::to_owned)
-            } else {
-                None
-            };
-            // Every child that is not one of the identifying fields is a change.
-            let changes = mutate
+            for child in mutate
                 .children
                 .iter()
                 .filter(|child| !is_header_field(child))
-                .map(|child| change_of(child, stop_level));
-            for change in changes {
+            {
+                // The stop is named inside the change element; older
+                // producers put it beside it.
+                let user_stop_code = stop_level
+                    .then(|| {
+                        child
+                            .field("userstopcode")
+                            .or_else(|| mutate.field("userstopcode"))
+                    })
+                    .flatten()
+                    .map(str::to_owned);
+                if stop_level && user_stop_code.is_none() {
+                    tracing::debug!(
+                        change = child.name,
+                        "skipping KV17 stop mutation without a stop"
+                    );
+                    continue;
+                }
+                let passage_sequence = child
+                    .field("passagesequencenumber")
+                    .or_else(|| mutate.field("passagesequencenumber"))
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
                 mutations.push(Kv17Mutation {
                     journey: journey.clone(),
                     reinforcement,
                     timestamp,
-                    change,
-                    user_stop_code: user_stop_code.clone(),
+                    change: change_of(child, stop_level),
+                    user_stop_code,
+                    passage_sequence,
                 });
             }
         }
@@ -61,8 +77,16 @@ fn is_header_field(node: &Node) -> bool {
 
 fn change_of(node: &Node, stop_level: bool) -> JourneyChange {
     match (node.name.as_str(), stop_level) {
-        ("CANCEL", false) => JourneyChange::Cancel,
-        ("RECOVER", false) => JourneyChange::Recover,
+        ("CANCEL", false) | ("SHORTEN", true) => JourneyChange::Cancel,
+        ("RECOVER", _) => JourneyChange::Recover,
+        ("MUTATIONMESSAGE", _) => node
+            .field("reasoncontent")
+            .or_else(|| node.field("advicecontent"))
+            .filter(|text| !text.is_empty())
+            .map_or_else(
+                || JourneyChange::Other("MUTATIONMESSAGE".to_owned()),
+                |text| JourneyChange::Message(text.to_owned()),
+            ),
         (name, _) => JourneyChange::Other(name.to_owned()),
     }
 }
@@ -109,6 +133,23 @@ mod tests {
         );
         assert_eq!(mutations[2].change, JourneyChange::Other("CANCEL".into()));
         assert_eq!(mutations[2].user_stop_code.as_deref(), Some("S9"));
+    }
+
+    const SHORTEN: &[u8] = include_bytes!("../../tests/fixtures/ndov/kv17-arr-shorten.xml");
+
+    #[test]
+    fn skipped_stop_with_its_explanation() {
+        let mutations = parse(SHORTEN).unwrap();
+        assert_eq!(mutations.len(), 2);
+        assert_eq!(mutations[0].change, JourneyChange::Cancel);
+        assert_eq!(mutations[0].user_stop_code.as_deref(), Some("66210420"));
+        assert_eq!(mutations[0].passage_sequence, 0);
+        assert_eq!(mutations[0].journey.realtime_id(), "ARR:26201:1086");
+        let JourneyChange::Message(text) = &mutations[1].change else {
+            panic!("expected a message, got {:?}", mutations[1].change);
+        };
+        assert!(text.starts_with("Deze halte vervalt tijdelijk"));
+        assert_eq!(mutations[1].user_stop_code.as_deref(), Some("66210420"));
     }
 
     #[test]

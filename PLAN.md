@@ -246,8 +246,9 @@ The first source is NDOV (KV6/KV17) rather than the OVapi GTFS-RT conversion.
 - [x] Expected/cancelled times on departures, trips and route trips
 - [x] Vehicle bbox and single-vehicle endpoints; feed status and readiness
 - [ ] NS InfoPlus (DVS departures, RIT trips, train positions)
-- [ ] KV15 stop messages as alerts
-- [ ] Map KV6 user stop codes to GTFS stops (KV1) to know which stops are passed
+- [x] KV15 stop messages as alerts
+- [x] Map operator stop codes to stops (CHB) to place vehicles and skip stops
+- [x] Checkpoint KV15/KV17 state across restarts
 - [ ] Better predictions (KV78Turbo, or the vehicle's progress along its shape)
 - [ ] Raw snapshot capture and deterministic replay tests
 - [ ] Optional periodic realtime checkpoint and restart recovery
