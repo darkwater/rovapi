@@ -41,6 +41,9 @@ CREATE TABLE stops (
     parent_id            INTEGER REFERENCES stops(id),
     platform_code        TEXT,
     wheelchair_boarding  INTEGER,
+    -- Derived: compass heading (degrees clockwise from north) of vehicles
+    -- leaving this stop, or NULL when they leave in several directions.
+    bearing              REAL,
     CHECK ((latitude IS NULL) = (longitude IS NULL))
 ) STRICT;
 

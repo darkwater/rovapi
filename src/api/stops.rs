@@ -1,23 +1,42 @@
 use axum::{Json, extract::State};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use rovapi_models::{
-    DEFAULT_LIMIT, DeparturesPage, DeparturesQuery, MAX_LIMIT, MAX_NEARBY_RADIUS_METRES,
-    MAX_RECT_LIMIT, NearbyStop, NearbyStopsQuery, RectQuery, SearchQuery, Stop, StopDetails,
-    StopsInRect,
+    DEFAULT_LIMIT, DEFAULT_LINES_HOURS, DeparturesPage, DeparturesQuery, MAX_LIMIT,
+    MAX_LINES_HOURS, MAX_NEARBY_RADIUS_METRES, MAX_RECT_LIMIT, MAX_RECT_LIMIT_WITH_LINES,
+    NearbyStop, NearbyStopsQuery, RectQuery, StopDetails, StopQuery, StopSearchQuery,
+    StopWithLines, StopsInRect,
 };
 
 use super::{PathParam, QueryParams, coordinate, limit, list_limit, path, query, run};
 use crate::{
     error::ApiError,
-    storage::{DepartureFilter, DepartureWindow, decode_departure_cursor},
+    storage::{DepartureFilter, DepartureWindow, LinesWindow, decode_departure_cursor},
 };
+
+/// The window for lines listed with stops.
+fn lines_window(from: Option<Timestamp>, hours: Option<u32>) -> Result<LinesWindow, ApiError> {
+    let hours = hours.unwrap_or(DEFAULT_LINES_HOURS);
+    if !(1..=MAX_LINES_HOURS).contains(&hours) {
+        return Err(ApiError::bad_request(format!(
+            "hours must be between 1 and {MAX_LINES_HOURS}"
+        )));
+    }
+    let from = from.unwrap_or_else(Timestamp::now);
+    Ok(LinesWindow {
+        from,
+        until: from + SignedDuration::from_hours(i64::from(hours)),
+    })
+}
 
 pub(crate) async fn details(
     State(state): super::State,
     id: PathParam,
+    params: QueryParams<StopQuery>,
 ) -> Result<Json<StopDetails>, ApiError> {
     let id = path(id)?;
-    run(&state, move |store, _| store.stop_details(&id))
+    let params = query(params)?;
+    let window = lines_window(params.from, params.hours)?;
+    run(&state, move |store, _| store.stop_details(&id, window))
         .await?
         .map(Json)
         .ok_or_else(|| ApiError::not_found("stop does not exist"))
@@ -25,13 +44,14 @@ pub(crate) async fn details(
 
 pub(crate) async fn search(
     State(state): super::State,
-    params: QueryParams<SearchQuery>,
-) -> Result<Json<Vec<Stop>>, ApiError> {
+    params: QueryParams<StopSearchQuery>,
+) -> Result<Json<Vec<StopWithLines>>, ApiError> {
     let params = query(params)?;
     let limit = list_limit(params.limit)?;
+    let window = lines_window(params.from, params.hours)?;
     Ok(Json(
         run(&state, move |store, _| {
-            store.search_places(&params.q, limit)
+            store.search_places(&params.q, limit, window)
         })
         .await?,
     ))
@@ -44,6 +64,7 @@ pub(crate) async fn nearby(
     let params = query(params)?;
     let limit = list_limit(params.limit)?;
     let (latitude, longitude) = coordinate(params.lat, params.lon)?;
+    let window = lines_window(params.from, params.hours)?;
     if !(0.0..=MAX_NEARBY_RADIUS_METRES).contains(&params.radius) {
         return Err(ApiError::bad_request(format!(
             "radius must be between 0 and {MAX_NEARBY_RADIUS_METRES} metres"
@@ -51,7 +72,7 @@ pub(crate) async fn nearby(
     }
     Ok(Json(
         run(&state, move |store, _| {
-            store.nearby_stops(latitude, longitude, params.radius, limit)
+            store.nearby_stops(latitude, longitude, params.radius, limit, window)
         })
         .await?,
     ))
@@ -62,7 +83,16 @@ pub(crate) async fn in_rect(
     params: QueryParams<RectQuery>,
 ) -> Result<Json<StopsInRect>, ApiError> {
     let params = query(params)?;
-    let limit = limit(Some(params.limit), params.limit, MAX_RECT_LIMIT)?;
+    let max = if params.lines {
+        MAX_RECT_LIMIT_WITH_LINES
+    } else {
+        MAX_RECT_LIMIT
+    };
+    let limit = limit(Some(params.limit.min(max)), params.limit, max)?;
+    let window = params
+        .lines
+        .then(|| lines_window(params.from, params.hours))
+        .transpose()?;
     let min = coordinate(params.min_lat, params.min_lon)?;
     let max = coordinate(params.max_lat, params.max_lon)?;
     if min.0 > max.0 || min.1 > max.1 {
@@ -71,7 +101,10 @@ pub(crate) async fn in_rect(
         ));
     }
     Ok(Json(
-        run(&state, move |store, _| store.stops_in_rect(min, max, limit)).await?,
+        run(&state, move |store, _| {
+            store.stops_in_rect(min, max, limit, window)
+        })
+        .await?,
     ))
 }
 

@@ -112,9 +112,9 @@ use a trip's `realtime_id` plus service date when one must be remembered.
 | --- | --- |
 | `GET /health/live`, `GET /health/ready` | Liveness; readiness also fails once the schedule has ended |
 | `GET /schedule`, `GET /agencies` | Loaded schedule version, timezone, date range; operators |
-| `GET /stops/search?q=utrecht cs` | Stations and stops without a station, by name or code |
+| `GET /stops/search?q=utrecht cs` | Stations and stops without a station, by name or code, with their lines |
 | `GET /stops/nearby?lat=&lon=&radius=` | Stops (not stations) within 5 km, nearest first, with their lines |
-| `GET /stops/in-rect?min_lat=&min_lon=&max_lat=&max_lon=&limit=` | All locations in a map viewport, with a `truncated` flag |
+| `GET /stops/in-rect?min_lat=&min_lon=&max_lat=&max_lon=&limit=&lines=` | All locations in a map viewport, with a `truncated` flag; lines on request |
 | `GET /stops/{id}` | A stop or station with its parent, platforms, and the lines departing there |
 | `GET /stops/{id}/departures` | Departure board; see below |
 | `GET /routes/search?q=12` | Routes by number, name or ID |
@@ -128,9 +128,21 @@ use a trip's `realtime_id` plus service date when one must be remembered.
 A *stop* is where a vehicle calls: one side of a road, or one train platform.
 A *station* (GTFS `location_type` 1, e.g. `stoparea:17843`) groups stops. Train
 platforms are always grouped this way, so ask a station for departures when the
-platform does not matter. `GET /stops/{id}` lists the *lines* that depart there:
-a route, direction and headsign, with the platforms they use. That is the unit
-for "my bus": filter a board with `routes=` and `direction=`.
+platform does not matter.
+
+Every stop endpoint lists the *lines* departing there: a route, direction and
+headsign, with the platforms used, the number of departures and the next one.
+Lines are those departing in the next `hours` hours (default 6, max 48) from
+`from` (default now), so they reflect what actually runs rather than every
+route in the feed period. A line is the unit for "my bus": filter a board with
+`routes=` and `direction=`. Search and nearby always include lines; the map
+query does with `lines=true`, which caps it at 2,000 stops.
+
+Stops have a `bearing`: the compass heading (degrees clockwise from north) of
+vehicles leaving them, derived from the next stop of every route that calls
+there. The two stops on either side of a road differ by roughly 180°, which
+together with the headsigns tells them apart. Stations, and stops where
+vehicles leave in different directions, have none.
 
 ### Departures
 

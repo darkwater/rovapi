@@ -20,6 +20,11 @@ pub const MAX_LIMIT: usize = 200;
 pub const DEFAULT_RECT_LIMIT: usize = 10_000;
 pub const MAX_RECT_LIMIT: usize = 25_000;
 pub const MAX_NEARBY_RADIUS_METRES: f64 = 5_000.0;
+/// Default and maximum look-ahead for the lines listed with a stop.
+pub const DEFAULT_LINES_HOURS: u32 = 6;
+pub const MAX_LINES_HOURS: u32 = 48;
+/// Most stops a map query may return when it includes lines.
+pub const MAX_RECT_LIMIT_WITH_LINES: usize = 2_000;
 
 pub mod error_code {
     pub const BAD_REQUEST: &str = "bad_request";
@@ -248,6 +253,11 @@ pub struct Stop {
     pub parent_id: Option<StopId>,
     pub platform_code: Option<String>,
     pub wheelchair_boarding: Option<bool>,
+    /// Compass heading of departing vehicles in degrees clockwise from north,
+    /// derived from the next stop on each route. Absent for stations and for
+    /// stops where vehicles leave in different directions. Two stops on
+    /// either side of a road differ by roughly 180°.
+    pub bearing: Option<f64>,
 }
 
 impl Stop {
@@ -285,16 +295,18 @@ pub struct Route {
     pub url: Option<String>,
 }
 
-/// One line (route + direction) as it serves a stop or station.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// One line (route, direction, headsign) departing from a stop or station
+/// within the requested look-ahead window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StopLine {
     pub route: RouteSummary,
     pub direction_id: Option<u8>,
     pub headsign: Option<String>,
     /// The platforms or stops where this line departs; one entry for a plain stop.
     pub stop_ids: Vec<StopId>,
-    /// Scheduled trips over the whole feed period, as a rough frequency signal.
-    pub trip_count: u32,
+    /// Departures within the window.
+    pub departures: u32,
+    pub next_departure: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -306,16 +318,26 @@ pub struct StopDetails {
     pub lines: Vec<StopLine>,
 }
 
+/// A stop in a list, with the lines departing there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopWithLines {
+    #[serde(flatten)]
+    pub stop: Stop,
+    /// Absent when the request did not ask for lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<StopLine>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NearbyStop {
-    pub stop: Stop,
+    #[serde(flatten)]
+    pub stop: StopWithLines,
     pub distance_metres: f64,
-    pub lines: Vec<StopLine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StopsInRect {
-    pub stops: Vec<Stop>,
+    pub stops: Vec<StopWithLines>,
     /// True when more stops matched than `limit`.
     pub truncated: bool,
 }
@@ -491,6 +513,23 @@ pub struct SearchQuery {
     pub limit: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// The lines listed with stops are those departing within `hours` (default
+/// [`DEFAULT_LINES_HOURS`]) from `from` (default now).
+pub struct StopSearchQuery {
+    pub q: String,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    pub from: Option<Timestamp>,
+    pub hours: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StopQuery {
+    pub from: Option<Timestamp>,
+    pub hours: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NearbyStopsQuery {
     pub lat: f64,
@@ -499,6 +538,8 @@ pub struct NearbyStopsQuery {
     pub radius: f64,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    pub from: Option<Timestamp>,
+    pub hours: Option<u32>,
 }
 
 impl NearbyStopsQuery {
@@ -509,6 +550,8 @@ impl NearbyStopsQuery {
             lon: point.x(),
             radius,
             limit,
+            from: None,
+            hours: None,
         }
     }
 }
@@ -521,6 +564,11 @@ pub struct RectQuery {
     pub max_lon: f64,
     #[serde(default = "default_rect_limit")]
     pub limit: usize,
+    /// Include departing lines; limits the result to [`MAX_RECT_LIMIT_WITH_LINES`].
+    #[serde(default)]
+    pub lines: bool,
+    pub from: Option<Timestamp>,
+    pub hours: Option<u32>,
 }
 
 impl RectQuery {
@@ -531,6 +579,9 @@ impl RectQuery {
             max_lat: rect.max().y,
             max_lon: rect.max().x,
             limit,
+            lines: false,
+            from: None,
+            hours: None,
         }
     }
 }

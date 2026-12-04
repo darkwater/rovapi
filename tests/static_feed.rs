@@ -20,8 +20,8 @@ use rovapi::{
 };
 use rovapi_models::{
     BoardingRule, DeparturesPage, LocationType, Mode, NearbyStop, ReadyResponse, RouteDetails,
-    RouteTripsPage, ScheduleMetadata, Stop, StopDetails, StopsInRect, Timestamp, TripDetails,
-    TripShape,
+    RouteTripsPage, ScheduleMetadata, StopDetails, StopWithLines, StopsInRect, Timestamp,
+    TripDetails, TripShape,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -336,9 +336,12 @@ async fn departures_paginate_with_a_cursor() {
 async fn stops_expose_hierarchy_lines_search_and_geography() {
     let temporary = TemporaryDirectory::new();
     let app = fixture_app(&temporary).await;
+    // Saturday morning; lines are those departing in the next 24 hours.
+    let window = "from=2026-10-03T07:00:00%2B02:00&hours=24";
 
-    let station: StopDetails = json(&app, "/stops/station-ut").await;
+    let station: StopDetails = json(&app, &format!("/stops/station-ut?{window}")).await;
     assert_eq!(station.stop.location_type, LocationType::Station);
+    assert_eq!(station.stop.bearing, None);
     let children: Vec<_> = station.children.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(children, ["platform-a", "platform-b"]);
     assert_eq!(station.lines.len(), 2);
@@ -348,32 +351,65 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
         .find(|line| line.headsign.as_deref() == Some("Noordlaan"))
         .unwrap();
     assert_eq!(noordlaan.stop_ids, ["platform-a", "platform-b"]);
+    assert_eq!(noordlaan.departures, 2);
+    assert_eq!(noordlaan.next_departure, at("2026-10-03T06:00:00Z"));
+    assert_eq!(noordlaan.route.short_name.as_deref(), Some("8"));
     let science_park = station
         .lines
         .iter()
         .find(|line| line.headsign.as_deref() == Some("Science Park"))
         .unwrap();
     assert_eq!(science_park.stop_ids, ["platform-a"]);
+    assert_eq!(science_park.next_departure, at("2026-10-03T23:11:00Z"));
 
-    let platform: StopDetails = json(&app, "/stops/platform-b").await;
+    // A short window only sees the morning trip.
+    let station: StopDetails = json(
+        &app,
+        "/stops/station-ut?from=2026-10-03T07:00:00%2B02:00&hours=2",
+    )
+    .await;
+    assert_eq!(station.lines.len(), 1);
+    // Monday 28 September has no service at all.
+    let quiet: StopDetails = json(
+        &app,
+        "/stops/station-ut?from=2026-09-28T05:00:00%2B02:00&hours=12",
+    )
+    .await;
+    assert!(quiet.lines.is_empty());
+
+    let platform: StopDetails = json(&app, &format!("/stops/platform-b?{window}")).await;
     assert_eq!(platform.parent.unwrap().id, "station-ut");
     assert_eq!(platform.stop.wheelchair_boarding, Some(false));
     assert_eq!(platform.lines.len(), 1);
+    // Vehicles leave platform B northwards but also arrive there from the
+    // north-east, so it has no single heading; platform A always faces
+    // south-west towards B.
+    assert_eq!(platform.stop.bearing, None);
+    let platform: StopDetails = json(&app, &format!("/stops/platform-a?{window}")).await;
+    let bearing = platform.stop.bearing.unwrap();
+    assert!((200.0..230.0).contains(&bearing), "{bearing}");
 
     // Platforms are reached through their station; parentless stops are listed.
-    let results: Vec<Stop> = json(&app, "/stops/search?q=utrecht").await;
-    let ids: Vec<_> = results.iter().map(|s| s.id.as_str()).collect();
+    let results: Vec<StopWithLines> =
+        json(&app, &format!("/stops/search?q=utrecht&{window}")).await;
+    let ids: Vec<_> = results.iter().map(|s| s.stop.id.as_str()).collect();
     assert!(ids.contains(&"station-ut"));
     assert!(ids.contains(&"bus-north"));
     assert!(!ids.contains(&"platform-a"));
+    let station = results.iter().find(|s| s.stop.id == "station-ut").unwrap();
+    assert_eq!(station.lines.as_ref().unwrap().len(), 2);
 
-    let nearby: Vec<NearbyStop> =
-        json(&app, "/stops/nearby?lat=52.0910&lon=5.1110&radius=300").await;
-    let ids: Vec<_> = nearby.iter().map(|s| s.stop.id.as_str()).collect();
+    let nearby: Vec<NearbyStop> = json(
+        &app,
+        &format!("/stops/nearby?lat=52.0910&lon=5.1110&radius=500&{window}"),
+    )
+    .await;
+    let ids: Vec<_> = nearby.iter().map(|s| s.stop.stop.id.as_str()).collect();
     // bus-north is only an arrival stop and bus-north-opposite is unused, so
     // neither is useful to board at.
     assert_eq!(ids, ["platform-a", "platform-b"]);
     assert!(nearby[0].distance_metres < nearby[1].distance_metres);
+    assert_eq!(nearby[0].stop.lines.as_ref().unwrap().len(), 2);
 
     let rect: StopsInRect = json(
         &app,
@@ -386,6 +422,18 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
         "the (0, 0) placeholder has no position"
     );
     assert!(!rect.truncated);
+    assert!(rect.stops.iter().all(|s| s.lines.is_none()));
+    let rect: StopsInRect = json(
+        &app,
+        &format!("/stops/in-rect?min_lat=52&min_lon=5&max_lat=53&max_lon=6&lines=true&{window}"),
+    )
+    .await;
+    let station = rect
+        .stops
+        .iter()
+        .find(|s| s.stop.id == "station-ut")
+        .unwrap();
+    assert_eq!(station.lines.as_ref().unwrap().len(), 2);
     let rect: StopsInRect = json(
         &app,
         "/stops/in-rect?min_lat=52&min_lon=5&max_lat=53&max_lon=6&limit=2",

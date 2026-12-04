@@ -26,6 +26,9 @@ pub struct ImportSummary {
     pub patterns: u64,
 }
 
+/// How closely the headings at a stop must agree for it to get a bearing.
+const MIN_BEARING_AGREEMENT: f64 = 0.7;
+
 /// Indexes that are cheaper to build once after the bulk load.
 const POST_LOAD_INDEXES: &str = "
     CREATE INDEX stop_times_by_stop ON stop_times(stop_id, departure_seconds);
@@ -564,6 +567,11 @@ impl Importer<'_> {
             }
         }
         self.summary.patterns = patterns.len() as u64;
+        self.derive_stop_bearings(
+            patterns
+                .iter()
+                .map(|((_, _, stops), pattern)| (stops.as_slice(), pattern.trip_count)),
+        )?;
 
         let mut update_statement = self.transaction.prepare(
             "UPDATE trips SET pattern_id = ?2, first_sequence = ?3, last_sequence = ?4,
@@ -574,6 +582,62 @@ impl Importer<'_> {
             update_statement.execute(params![
                 update.0, update.1, update.2, update.3, update.4, update.5
             ])?;
+        }
+        Ok(())
+    }
+
+    /// Sets each stop's bearing to the trip-weighted mean heading of the
+    /// segments leaving it (the arriving one, at a terminus). Stops whose
+    /// headings disagree, such as terminal loops, get none.
+    fn derive_stop_bearings<'p>(
+        &self,
+        patterns: impl Iterator<Item = (&'p [i64], u32)>,
+    ) -> Result<(), StorageError> {
+        let mut positions = HashMap::new();
+        let mut statement = self
+            .transaction
+            .prepare("SELECT id, latitude, longitude FROM stops WHERE latitude IS NOT NULL")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            positions.insert(row.get::<_, i64>(0)?, (row.get(1)?, row.get(2)?));
+        }
+        drop(rows);
+
+        // Sum of weighted unit vectors (east, north) and of weights per stop.
+        let mut headings: HashMap<i64, (f64, f64, f64)> = HashMap::new();
+        for (stops, trip_count) in patterns {
+            for (index, &stop) in stops.iter().enumerate() {
+                let segment = match (index.checked_sub(1), stops.get(index + 1)) {
+                    (_, Some(&next)) => (stop, next),
+                    (Some(previous), None) => (stops[previous], stop),
+                    (None, None) => continue,
+                };
+                let (Some(&from), Some(&to)) =
+                    (positions.get(&segment.0), positions.get(&segment.1))
+                else {
+                    continue;
+                };
+                let Some(bearing) = initial_bearing(from, to) else {
+                    continue;
+                };
+                let weight = f64::from(trip_count);
+                let entry = headings.entry(stop).or_default();
+                entry.0 += weight * bearing.sin();
+                entry.1 += weight * bearing.cos();
+                entry.2 += weight;
+            }
+        }
+
+        let mut update = self
+            .transaction
+            .prepare("UPDATE stops SET bearing = ?2 WHERE id = ?1")?;
+        for (stop, (east, north, weight)) in headings {
+            // Mean resultant length: 1 when all agree, 0 when they cancel out.
+            if east.hypot(north) / weight < MIN_BEARING_AGREEMENT {
+                continue;
+            }
+            let degrees = east.atan2(north).to_degrees().rem_euclid(360.0);
+            update.execute(params![stop, (degrees * 10.0).round() / 10.0])?;
         }
         Ok(())
     }
@@ -614,6 +678,20 @@ fn read_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<Call> {
     })
 }
 
+/// Compass heading in radians from `from` to `to` (latitude, longitude), or
+/// `None` for coincident points.
+fn initial_bearing(from: (f64, f64), to: (f64, f64)) -> Option<f64> {
+    if from == to {
+        return None;
+    }
+    let (latitude_from, latitude_to) = (from.0.to_radians(), to.0.to_radians());
+    let longitude_delta = (to.1 - from.1).to_radians();
+    let east = longitude_delta.sin() * latitude_to.cos();
+    let north = latitude_from.cos() * latitude_to.sin()
+        - latitude_from.sin() * latitude_to.cos() * longitude_delta.cos();
+    Some(east.atan2(north))
+}
+
 fn non_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
@@ -635,5 +713,25 @@ fn optional_lookup(
     match id {
         "" => Ok(None),
         id => lookup(ids, entity, id).map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initial_bearing;
+
+    #[test]
+    fn bearings_point_clockwise_from_north() {
+        let degrees = |from, to| {
+            initial_bearing(from, to)
+                .unwrap()
+                .to_degrees()
+                .rem_euclid(360.0)
+        };
+        assert!((degrees((52.0, 5.0), (52.1, 5.0)) - 0.0).abs() < 0.1);
+        assert!((degrees((52.0, 5.0), (52.0, 5.1)) - 90.0).abs() < 0.1);
+        assert!((degrees((52.0, 5.0), (51.9, 5.0)) - 180.0).abs() < 0.1);
+        assert!((degrees((52.0, 5.0), (52.0, 4.9)) - 270.0).abs() < 0.1);
+        assert_eq!(initial_bearing((52.0, 5.0), (52.0, 5.0)), None);
     }
 }

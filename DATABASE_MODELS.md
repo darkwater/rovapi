@@ -61,7 +61,8 @@ flowchart LR
 | Table | Why |
 | --- | --- |
 | `services`, `service_dates` | `calendar.txt` and `calendar_dates.txt` are expanded into one row per `(date, service_id)` on which the service runs (weekly rules, then added/removed dates applied). Queries ask "which services run on date D" with a primary-key lookup and never reimplement calendar semantics. Feeds with only explicit dates and no weekly calendar work unchanged. |
-| `patterns`, `pattern_stops` | A pattern is a distinct ordered stop list of one route and direction, with `headsign`, `stop_count` and `trip_count`. Gives "which lines serve this stop" and a route's variants without scanning `stop_times`. |
+| `patterns`, `pattern_stops` | A pattern is a distinct ordered stop list of one route and direction, with `headsign`, `stop_count` and `trip_count`. Gives a route's variants without scanning `stop_times`. (Lines at a stop are computed per request from `stop_times`, because they depend on the time window.) |
+| `stops.bearing` | Compass heading of vehicles leaving the stop: the trip-weighted circular mean of the segment to the next stop of each pattern (the arriving segment at a terminus). NULL when the headings disagree (mean resultant length below 0.7) or the stop is never called at. |
 | `trips.pattern_id`, `first_sequence`, `last_sequence`, `first_departure`, `last_arrival` | Derived from `stop_times` after loading: the trip's pattern and the bounds of its calls, so route trip lists and origin/destination need no aggregate over `stop_times`. |
 | `place_search` (FTS5) | Name/code text search over "places": stations and stops without a parent. Platforms are reached through their station. `rowid = stops.id`. |
 | `stop_spatial` (R-tree) | Bounding-box index over stops with coordinates, for nearby/rectangle queries. Apply an exact distance check afterwards; R-tree bounds are single-precision. |
