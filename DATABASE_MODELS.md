@@ -15,8 +15,8 @@ database whose `user_version` differs from `SCHEMA_VERSION` is rebuilt.
 ## Keys and conventions
 
 - Every entity table has an integer surrogate key `id` and a unique GTFS
-  `source_id` (`TEXT`). Relations use the integer ids; the API and the explorer
-  expose `source_id` (and `id` for patterns, which have no GTFS id). Integer ids
+  `source_id` (`TEXT`). Relations use the integer ids; the API exposes
+  `source_id` (and `id` for patterns, which have no GTFS id). Integer ids
   are only stable within one database file, never across imports.
 - Dates are `YYYYMMDD` integers. Tables are `STRICT`; coordinates are WGS84.
 - Time-of-day columns are **service-day seconds**: seconds since the start of the

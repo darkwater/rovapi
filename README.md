@@ -18,7 +18,7 @@ an upstream source of Dutch GTFS data.
 The static GTFS importer and schedule API are implemented; realtime ingestion
 and live views are planned. See [PLAN.md](PLAN.md) for the broader architecture
 and milestones, [DATABASE_MODELS.md](DATABASE_MODELS.md) for the stored schedule
-models, and [EXPLORER_PLAN.md](EXPLORER_PLAN.md) for the native explorer.
+models.
 
 ## Run locally
 
@@ -177,25 +177,6 @@ colours, operator).
 Times are computed per GTFS: relative to noon minus 12 hours in the agency
 timezone on the service date. A trip at `25:11:00` on Saturday leaves at 01:11 on
 Sunday and is returned when asking from Sunday 00:30.
-
-## Native schedule explorer
-
-The workspace includes `rovapi-explorer`, a read-only egui application for
-inspecting an installed schedule database. Start it with:
-
-```sh
-cargo run -p rovapi-explorer
-```
-
-By default it opens the active schedule named in `ROVAPI_DATA_DIR/active.json`
-(`./data/active.json` when the variable is unset). Use
-`--database ./data/schedules/<version>.sqlite` to inspect another version.
-Search and page through routes, inspect route fields, its stop patterns and distinct shapes on a
-Walkers map with OpenStreetMap tiles, then select a trip to see its exact shape
-and ordered stop calls (service-day times, realtime id and product name included). The map keeps its transit overlays when tiles are
-unavailable. An existing database file
-is required; the explorer does not import feeds or acquire the service's
-data-directory writer lock.
 
 ## Rust API models
 
