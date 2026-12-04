@@ -1,0 +1,51 @@
+# Builds the example live map client and publishes it on GitHub Pages.
+# Needs Settings → Pages → Source: "GitHub Actions".
+name: Live map
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - examples/live-map/**
+      - crates/rovapi-models/**
+      - Cargo.lock
+      - .github/workflows/live-map.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: Build
+        working-directory: examples/live-map
+        run: trunk build --release --public-url ./
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: examples/live-map/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
