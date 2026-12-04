@@ -1,69 +1,69 @@
-use std::sync::Arc;
-
-use axum::{
-    Json,
-    extract::{Path, Query, State, rejection::QueryRejection},
+use axum::{Json, extract::State};
+use jiff::Timestamp;
+use rovapi_models::{
+    DEFAULT_LIMIT, MAX_LIMIT, RouteDetails, RouteSummary, RouteTripsPage, RouteTripsQuery,
+    SearchQuery,
 };
-use rovapi_models::{RouteId, RouteSearchQuery, RouteTripsQuery};
 
+use super::{PathParam, QueryParams, limit, list_limit, path, query, run};
 use crate::{
-    AppState,
     error::ApiError,
-    storage::{StoredRoute, StoredTrip},
+    gtfs::service_day,
+    storage::{RouteTripsFilter, decode_route_trips_cursor},
 };
 
-use super::{parse_service_date, validate_limit};
-
-pub(crate) async fn search_routes(
-    State(state): State<Arc<AppState>>,
-    query: Result<Query<RouteSearchQuery>, QueryRejection>,
-) -> Result<Json<Vec<StoredRoute>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    validate_limit(query.limit)?;
-    if query.query.trim().is_empty() {
-        return Err(ApiError::bad_request("query must not be empty"));
-    }
-    let routes = state
-        .schedule()?
-        .search_routes(query.query, query.limit)
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(routes))
+pub(crate) async fn search(
+    State(state): super::State,
+    params: QueryParams<SearchQuery>,
+) -> Result<Json<Vec<RouteSummary>>, ApiError> {
+    let params = query(params)?;
+    let limit = list_limit(params.limit)?;
+    Ok(Json(
+        run(&state, move |store, _| {
+            store.search_routes(&params.q, limit)
+        })
+        .await?,
+    ))
 }
 
-pub(crate) async fn get_route(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<RouteId>,
-) -> Result<Json<StoredRoute>, ApiError> {
-    state
-        .schedule()?
-        .route(source_id)
-        .await
-        .map_err(ApiError::storage)?
+pub(crate) async fn details(
+    State(state): super::State,
+    id: PathParam,
+) -> Result<Json<RouteDetails>, ApiError> {
+    let id = path(id)?;
+    run(&state, move |store, _| store.route_details(&id))
+        .await?
         .map(Json)
         .ok_or_else(|| ApiError::not_found("route does not exist"))
 }
 
-pub(crate) async fn route_trips(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<RouteId>,
-    query: Result<Query<RouteTripsQuery>, QueryRejection>,
-) -> Result<Json<Vec<StoredTrip>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    validate_limit(query.limit)?;
-    let date = parse_service_date(&query.date)?;
-    let reader = state.schedule()?;
-    if reader
-        .route(source_id.clone())
-        .await
-        .map_err(ApiError::storage)?
-        .is_none()
-    {
-        return Err(ApiError::not_found("route does not exist"));
-    }
-    let trips = reader
-        .route_trips(source_id, date, query.limit)
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(trips))
+pub(crate) async fn trips(
+    State(state): super::State,
+    id: PathParam,
+    params: QueryParams<RouteTripsQuery>,
+) -> Result<Json<RouteTripsPage>, ApiError> {
+    let id = path(id)?;
+    let params = query(params)?;
+    let after = params
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            decode_route_trips_cursor(cursor).ok_or_else(|| ApiError::bad_request("invalid cursor"))
+        })
+        .transpose()?;
+    let limit = limit(params.limit, DEFAULT_LIMIT, MAX_LIMIT)?;
+    run(&state, move |store, reader| {
+        let filter = RouteTripsFilter {
+            date: params
+                .date
+                .unwrap_or_else(|| service_day::local_date(Timestamp::now(), reader.timezone())),
+            direction: params.direction,
+            after,
+            limit,
+        };
+        store.route_trips(&id, &filter)
+    })
+    .await?
+    .map(Json)
+    .ok_or_else(|| ApiError::not_found("route does not exist"))
 }

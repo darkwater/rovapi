@@ -10,6 +10,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
+use jiff::civil::date;
 use rovapi::{
     AppState,
     gtfs::ImportLimits,
@@ -18,8 +19,9 @@ use rovapi::{
     storage::SqliteReader,
 };
 use rovapi_models::{
-    ReadyResponse, Route, ScheduleMetadata, ScheduledDeparture, ScheduledStopCall, ShapePoint,
-    Stop, StopGroup, StopGroupDetails, Trip,
+    BoardingRule, DeparturesPage, LocationType, Mode, NearbyStop, ReadyResponse, RouteDetails,
+    RouteTripsPage, ScheduleMetadata, Stop, StopDetails, StopsInRect, Timestamp, TripDetails,
+    TripShape,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -68,112 +70,320 @@ fn fixture_zip(directory: &Path) -> Cursor<Vec<u8>> {
     output
 }
 
-async fn json<T: DeserializeOwned>(app: axum::Router, uri: &str) -> T {
+async fn get(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
     let response = app
+        .clone()
         .oneshot(Request::get(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&body).unwrap()
+    (status, serde_json::from_slice(&body).unwrap())
 }
 
-#[tokio::test]
-async fn imports_activates_and_serves_the_representative_static_feed() {
-    let temporary = TemporaryDirectory::new();
+async fn json<T: DeserializeOwned>(app: &axum::Router, uri: &str) -> T {
+    let (status, body) = get(app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    serde_json::from_value(body).unwrap()
+}
+
+fn at(value: &str) -> Timestamp {
+    value.parse().unwrap()
+}
+
+async fn fixture_app(temporary: &TemporaryDirectory) -> axum::Router {
     let data = DataDirectory::open(&temporary.0).unwrap();
     let version = ScheduleVersion::parse("fixture-v1").unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static_feed");
-
     let (active, summary) = data
         .import_and_activate(&version, fixture_zip(&fixture), ImportLimits::default())
         .unwrap();
-    assert_eq!(summary.stops, 3);
-    assert_eq!(summary.stop_groups, 1);
-    assert_eq!(summary.stop_times, 2);
-    assert_eq!(summary.shape_points, 3);
+    assert_eq!(summary.stops, 6);
+    assert_eq!(summary.stop_times, 5);
+    assert_eq!(summary.patterns, 2);
     assert_eq!(summary.transfers, 1);
     assert_eq!(data.active().unwrap(), Some(active));
-
     let reader = SqliteReader::open(data.database_path(&version))
         .await
         .unwrap();
-    let app = router(AppState::with_schedule(reader));
+    router(AppState::with_schedule(reader))
+}
 
-    let readiness: ReadyResponse = json(app.clone(), "/health/ready").await;
-    assert_eq!(readiness.checks["schedule"], "ok");
+#[tokio::test]
+async fn serves_schedule_metadata_and_readiness() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
 
-    let schedule: ScheduleMetadata = json(app.clone(), "/v1/schedule").await;
+    let schedule: ScheduleMetadata = json(&app, "/schedule").await;
     assert_eq!(schedule.schedule_version.as_deref(), Some("fixture-v1"));
+    assert_eq!(schedule.timezone, "Europe/Amsterdam");
+    assert_eq!(schedule.first_service_date, Some(date(2026, 9, 1)));
+    assert_eq!(schedule.last_service_date, Some(date(2026, 10, 30)));
     assert_eq!(
         schedule.feed.unwrap().source_version.as_deref(),
         Some("fixture-2026-09")
     );
 
-    let rectangle_stops: Vec<Stop> = json(
-        app.clone(),
-        "/v1/stops/in-rect?min_lat=52.08&min_lon=5.10&max_lat=52.10&max_lon=5.12",
+    // The fixture ended long before the tests run.
+    let (status, ready) = get(&app, "/health/ready").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let ready: ReadyResponse = serde_json::from_value(ready).unwrap();
+    assert_eq!(ready.schedule_end_date, Some(date(2026, 10, 30)));
+    assert!(!ready.problems.is_empty());
+}
+
+#[tokio::test]
+async fn station_departures_include_platforms_and_board_details() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+
+    let page: DeparturesPage = json(
+        &app,
+        "/stops/station-ut/departures?from=2026-09-29T07:00:00%2B02:00",
     )
     .await;
-    assert_eq!(rectangle_stops.len(), 3);
-    assert_eq!(rectangle_stops[0].source_id, "platform-a");
-    assert_eq!(rectangle_stops[2].source_id, "station-ut");
+    let first = &page.departures[0];
+    assert_eq!(first.trip.id, "trip-day");
+    assert_eq!(first.stop.id, "platform-a");
+    assert_eq!(first.stop.platform_code.as_deref(), Some("A"));
+    assert_eq!(first.departure, Some(at("2026-09-29T06:00:00Z")));
+    assert_eq!(first.service_date, date(2026, 9, 29));
+    assert_eq!(first.headsign.as_deref(), Some("Noordlaan"));
+    assert_eq!(first.destination.as_ref().unwrap().id, "bus-north");
+    assert_eq!(first.trip.realtime_id.as_deref(), Some("EX:8:100"));
+    assert_eq!(first.trip.short_name.as_deref(), Some("100"));
+    assert_eq!(first.trip.wheelchair_accessible, Some(true));
+    assert_eq!(first.trip.bikes_allowed, Some(false));
+    assert_eq!(first.route.mode, Mode::Bus);
+    assert_eq!(first.route.color.as_deref(), Some("005AA3"));
+    assert!(first.first_stop && !first.last_stop);
+    assert_eq!(first.pickup, BoardingRule::Regular);
+    // The same trip calls at platform B ten minutes later.
+    assert_eq!(page.departures[1].stop.id, "platform-b");
+    assert_eq!(
+        page.departures[1].departure,
+        Some(at("2026-09-29T06:10:00Z"))
+    );
+}
 
-    let groups: Vec<StopGroup> = json(
-        app.clone(),
-        "/v1/stop-groups/in-rect?min_lat=52.08&min_lon=5.10&max_lat=52.10&max_lon=5.12",
+#[tokio::test]
+async fn departures_follow_the_calendar_and_cross_midnight() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+
+    // Monday 28 September is removed by calendar_dates; the next run is
+    // outside the 24-hour window.
+    let removed: DeparturesPage = json(
+        &app,
+        "/stops/platform-a/departures?from=2026-09-28T05:00:00Z",
     )
     .await;
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].id, "group:station-ut");
-    assert_eq!(groups[0].member_count, 3);
-    assert_eq!(groups[0].latitude, Some(52.0893));
-    assert_eq!(groups[0].bounds.as_ref().unwrap().min_lat, 52.0892);
+    assert!(removed.departures.is_empty());
+    assert!(removed.next_cursor.is_none());
 
-    let details: StopGroupDetails = json(app.clone(), "/v1/stop-groups/group:station-ut").await;
-    assert_eq!(details.group.member_count, 3);
-    assert_eq!(details.members.len(), 3);
-    let platform = details
-        .members
+    // Saturday 3 October is added. Its 25:11 trip leaves at 01:11 on Sunday
+    // and must be found when asking from just after midnight.
+    let late: DeparturesPage = json(
+        &app,
+        "/stops/platform-a/departures?from=2026-10-04T00:30:00%2B02:00",
+    )
+    .await;
+    assert_eq!(late.departures[0].trip.id, "trip-late");
+    assert_eq!(late.departures[0].service_date, date(2026, 10, 3));
+    assert_eq!(
+        late.departures[0].departure,
+        Some(at("2026-10-03T23:11:00Z"))
+    );
+}
+
+#[tokio::test]
+async fn departures_filter_terminating_calls_routes_and_destinations() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+    let from = "from=2026-10-03T07:00:00%2B02:00";
+
+    // trip-late ends at platform B, so it is not a departure there.
+    let page: DeparturesPage = json(&app, &format!("/stops/platform-b/departures?{from}")).await;
+    let trips: Vec<_> = page.departures.iter().map(|d| d.trip.id.as_str()).collect();
+    assert_eq!(trips, ["trip-day"]);
+    let page: DeparturesPage = json(
+        &app,
+        &format!("/stops/platform-b/departures?{from}&include_terminating=true"),
+    )
+    .await;
+    assert_eq!(page.departures.len(), 2);
+    assert!(page.departures[1].last_stop);
+
+    // Only trip-day continues to Noordlaan.
+    let page: DeparturesPage = json(
+        &app,
+        &format!("/stops/station-ut/departures?{from}&to=bus-north&limit=5"),
+    )
+    .await;
+    assert_eq!(page.departures.len(), 2);
+    let to = page.departures[0].to.as_ref().unwrap();
+    assert_eq!(to.stop.id, "bus-north");
+    assert_eq!(to.arrival, Some(at("2026-10-03T06:20:00Z")));
+
+    let (status, _) = get(
+        &app,
+        &format!("/stops/station-ut/departures?{from}&routes=nope"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let page: DeparturesPage = json(
+        &app,
+        &format!("/stops/platform-a/departures?{from}&routes=route-8&direction=1"),
+    )
+    .await;
+    assert!(page.departures.is_empty());
+    let (status, _) = get(&app, &format!("/stops/missing/departures?{from}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn departures_paginate_with_a_cursor() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+
+    let mut seen = Vec::new();
+    let mut uri =
+        "/stops/station-ut/departures?from=2026-10-03T07:00:00%2B02:00&limit=1".to_owned();
+    loop {
+        let page: DeparturesPage = json(&app, &uri).await;
+        seen.extend(
+            page.departures
+                .iter()
+                .map(|d| (d.trip.id.to_string(), d.stop.id.to_string())),
+        );
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        uri = format!("/stops/station-ut/departures?cursor={cursor}&limit=1");
+    }
+    assert_eq!(
+        seen,
+        [
+            ("trip-day".to_owned(), "platform-a".to_owned()),
+            ("trip-day".to_owned(), "platform-b".to_owned()),
+            ("trip-late".to_owned(), "platform-a".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stops_expose_hierarchy_lines_search_and_geography() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+
+    let station: StopDetails = json(&app, "/stops/station-ut").await;
+    assert_eq!(station.stop.location_type, LocationType::Station);
+    let children: Vec<_> = station.children.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(children, ["platform-a", "platform-b"]);
+    assert_eq!(station.lines.len(), 2);
+    let noordlaan = station
+        .lines
         .iter()
-        .find(|member| member.location.source_id == "platform-a")
+        .find(|line| line.headsign.as_deref() == Some("Noordlaan"))
         .unwrap();
-    assert_eq!(platform.route_ids, ["route-8"]);
-    assert_eq!(platform.agency_ids, ["example"]);
-    assert_eq!(details.routes.len(), 1);
-    assert_eq!(details.routes[0].source_id, "route-8");
-    assert_eq!(details.agencies.len(), 1);
-    assert_eq!(details.agencies[0].name, "Example Transit");
+    assert_eq!(noordlaan.stop_ids, ["platform-a", "platform-b"]);
+    let science_park = station
+        .lines
+        .iter()
+        .find(|line| line.headsign.as_deref() == Some("Science Park"))
+        .unwrap();
+    assert_eq!(science_park.stop_ids, ["platform-a"]);
 
-    let removed: Vec<ScheduledDeparture> = json(
-        app.clone(),
-        "/v1/stops/platform-a/departures?date=2026-09-28&after=00:00:00",
+    let platform: StopDetails = json(&app, "/stops/platform-b").await;
+    assert_eq!(platform.parent.unwrap().id, "station-ut");
+    assert_eq!(platform.stop.wheelchair_boarding, Some(false));
+    assert_eq!(platform.lines.len(), 1);
+
+    // Platforms are reached through their station; parentless stops are listed.
+    let results: Vec<Stop> = json(&app, "/stops/search?q=utrecht").await;
+    let ids: Vec<_> = results.iter().map(|s| s.id.as_str()).collect();
+    assert!(ids.contains(&"station-ut"));
+    assert!(ids.contains(&"bus-north"));
+    assert!(!ids.contains(&"platform-a"));
+
+    let nearby: Vec<NearbyStop> =
+        json(&app, "/stops/nearby?lat=52.0910&lon=5.1110&radius=300").await;
+    let ids: Vec<_> = nearby.iter().map(|s| s.stop.id.as_str()).collect();
+    // bus-north is only an arrival stop and bus-north-opposite is unused, so
+    // neither is useful to board at.
+    assert_eq!(ids, ["platform-a", "platform-b"]);
+    assert!(nearby[0].distance_metres < nearby[1].distance_metres);
+
+    let rect: StopsInRect = json(
+        &app,
+        "/stops/in-rect?min_lat=-1&min_lon=-1&max_lat=53&max_lon=6&limit=10",
     )
     .await;
-    assert!(removed.is_empty());
-
-    let added: Vec<ScheduledDeparture> = json(
-        app.clone(),
-        "/v1/stops/platform-a/departures?date=2026-10-03&after=25:00:00",
+    assert_eq!(
+        rect.stops.len(),
+        5,
+        "the (0, 0) placeholder has no position"
+    );
+    assert!(!rect.truncated);
+    let rect: StopsInRect = json(
+        &app,
+        "/stops/in-rect?min_lat=52&min_lon=5&max_lat=53&max_lon=6&limit=2",
     )
     .await;
-    assert_eq!(added[0].trip_id, "trip-late");
-    assert_eq!(added[0].scheduled_departure, "25:11:00");
+    assert!(rect.truncated);
+}
 
-    let routes: Vec<Route> = json(app.clone(), "/v1/stops/platform-a/routes").await;
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].source_id, "route-8");
+#[tokio::test]
+async fn routes_expose_patterns_and_dated_trips() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
 
-    let removed_trips: Vec<Trip> =
-        json(app.clone(), "/v1/stops/platform-a/trips?date=2026-09-28").await;
-    assert!(removed_trips.is_empty());
-    let added_trips: Vec<Trip> =
-        json(app.clone(), "/v1/stops/platform-a/trips?date=2026-10-03").await;
-    assert_eq!(added_trips.len(), 1);
-    assert_eq!(added_trips[0].source_id, "trip-late");
+    let route: RouteDetails = json(&app, "/routes/route-8").await;
+    assert_eq!(route.agency.unwrap().name, "Example Transit");
+    assert_eq!(route.patterns.len(), 2);
+    let longest = route.patterns.iter().find(|p| p.stops.len() == 3).unwrap();
+    assert_eq!(longest.headsign.as_deref(), Some("Noordlaan"));
 
-    let stops: Vec<ScheduledStopCall> = json(app.clone(), "/v1/trips/trip-late/stops").await;
-    assert_eq!(stops[1].stop.platform_code.as_deref(), Some("B"));
-    let shape: Vec<ShapePoint> = json(app, "/v1/trips/trip-late/shape").await;
-    assert_eq!(shape.len(), 3);
+    let page: RouteTripsPage = json(&app, "/routes/route-8/trips?date=2026-10-03&limit=1").await;
+    assert_eq!(page.trips[0].trip.id, "trip-day");
+    assert_eq!(page.trips[0].origin.as_ref().unwrap().id, "platform-a");
+    assert_eq!(page.trips[0].destination.as_ref().unwrap().id, "bus-north");
+    assert_eq!(
+        page.trips[0].first_departure,
+        Some(at("2026-10-03T06:00:00Z"))
+    );
+    let cursor = page.next_cursor.unwrap();
+    let page: RouteTripsPage = json(
+        &app,
+        &format!("/routes/route-8/trips?date=2026-10-03&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(page.trips[0].trip.id, "trip-late");
+    assert!(page.next_cursor.is_none());
+
+    let page: RouteTripsPage = json(&app, "/routes/route-8/trips?date=2026-09-28").await;
+    assert!(page.trips.is_empty());
+}
+
+#[tokio::test]
+async fn trips_expose_calls_dates_and_shape() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+
+    let trip: TripDetails = json(&app, "/trips/trip-late?date=2026-10-03").await;
+    assert_eq!(trip.calls.len(), 2);
+    assert_eq!(trip.calls[0].departure_seconds, Some(25 * 3600 + 11 * 60));
+    assert_eq!(trip.calls[0].departure, Some(at("2026-10-03T23:11:00Z")));
+    assert_eq!(trip.calls[1].shape_distance, Some(900.5));
+    assert_eq!(trip.calls[1].stop.platform_code.as_deref(), Some("B"));
+    assert!(trip.service_dates.contains(&date(2026, 10, 3)));
+    assert!(!trip.service_dates.contains(&date(2026, 9, 28)));
+    assert!(!trip.service_dates.contains(&date(2026, 10, 4)));
+
+    let undated: TripDetails = json(&app, "/trips/trip-late").await;
+    assert_eq!(undated.calls[0].departure, None);
+
+    let shape: TripShape = json(&app, "/trips/trip-late/shape").await;
+    assert_eq!(shape.coordinates[0], [5.1104, 52.0894]);
+    assert_eq!(shape.distances.unwrap()[2], 1500.0);
 }

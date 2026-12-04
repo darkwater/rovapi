@@ -1,195 +1,114 @@
-use std::sync::Arc;
-
-use axum::{
-    Json,
-    extract::{Path, Query, State, rejection::QueryRejection},
-};
+use axum::{Json, extract::State};
+use jiff::Timestamp;
 use rovapi_models::{
-    DeparturesQuery, MAX_RECT_STOPS_LIMIT, NearbyStopsQuery, StopId, StopRoutesQuery,
-    StopSearchQuery, StopTripsQuery, StopsInRectQuery,
+    DEFAULT_LIMIT, DeparturesPage, DeparturesQuery, MAX_LIMIT, MAX_NEARBY_RADIUS_METRES,
+    MAX_RECT_LIMIT, NearbyStop, NearbyStopsQuery, RectQuery, SearchQuery, Stop, StopDetails,
+    StopsInRect,
 };
 
+use super::{PathParam, QueryParams, coordinate, limit, list_limit, path, query, run};
 use crate::{
-    AppState,
     error::ApiError,
-    gtfs::GtfsTime,
-    storage::{NearbyStop, ScheduledDeparture, StoredRoute, StoredStop, StoredTrip},
+    storage::{DepartureFilter, decode_departure_cursor},
 };
 
-use super::{parse_service_date, validate_limit};
-
-pub(crate) async fn get_stop(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<StopId>,
-) -> Result<Json<StoredStop>, ApiError> {
-    let reader = state.schedule()?;
-    reader
-        .stop(source_id)
-        .await
-        .map_err(ApiError::storage)?
+pub(crate) async fn details(
+    State(state): super::State,
+    id: PathParam,
+) -> Result<Json<StopDetails>, ApiError> {
+    let id = path(id)?;
+    run(&state, move |store, _| store.stop_details(&id))
+        .await?
         .map(Json)
         .ok_or_else(|| ApiError::not_found("stop does not exist"))
 }
 
-pub(crate) async fn search_stops(
-    State(state): State<Arc<AppState>>,
-    query: Result<Query<StopSearchQuery>, QueryRejection>,
-) -> Result<Json<Vec<StoredStop>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    validate_limit(query.limit)?;
-    let reader = state.schedule()?;
-    let stops = reader
-        .search_stops(query.query, query.limit)
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(stops))
+pub(crate) async fn search(
+    State(state): super::State,
+    params: QueryParams<SearchQuery>,
+) -> Result<Json<Vec<Stop>>, ApiError> {
+    let params = query(params)?;
+    let limit = list_limit(params.limit)?;
+    Ok(Json(
+        run(&state, move |store, _| {
+            store.search_places(&params.q, limit)
+        })
+        .await?,
+    ))
 }
 
-pub(crate) async fn nearby_stops(
-    State(state): State<Arc<AppState>>,
-    query: Result<Query<NearbyStopsQuery>, QueryRejection>,
+pub(crate) async fn nearby(
+    State(state): super::State,
+    params: QueryParams<NearbyStopsQuery>,
 ) -> Result<Json<Vec<NearbyStop>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    validate_limit(query.limit)?;
-    if !query.lat.is_finite()
-        || !query.lon.is_finite()
-        || !(-90.0..=90.0).contains(&query.lat)
-        || !(-180.0..=180.0).contains(&query.lon)
-    {
-        return Err(ApiError::bad_request(
-            "lat and lon must be finite WGS84 coordinates",
-        ));
-    }
-    if !query.radius.is_finite() || !(0.0..=100_000.0).contains(&query.radius) {
-        return Err(ApiError::bad_request(
-            "radius must be between 0 and 100000 metres",
-        ));
-    }
-    let reader = state.schedule()?;
-    let stops = reader
-        .nearby_stops(query.lat, query.lon, query.radius, query.limit)
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(stops))
-}
-
-pub(crate) async fn stops_in_rect(
-    State(state): State<Arc<AppState>>,
-    query: Result<Query<StopsInRectQuery>, QueryRejection>,
-) -> Result<Json<Vec<StoredStop>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    if !(1..=MAX_RECT_STOPS_LIMIT).contains(&query.limit) {
+    let params = query(params)?;
+    let limit = list_limit(params.limit)?;
+    let (latitude, longitude) = coordinate(params.lat, params.lon)?;
+    if !(0.0..=MAX_NEARBY_RADIUS_METRES).contains(&params.radius) {
         return Err(ApiError::bad_request(format!(
-            "limit must be between 1 and {MAX_RECT_STOPS_LIMIT}"
+            "radius must be between 0 and {MAX_NEARBY_RADIUS_METRES} metres"
         )));
     }
-    if !query.min_lat.is_finite()
-        || !query.max_lat.is_finite()
-        || !query.min_lon.is_finite()
-        || !query.max_lon.is_finite()
-        || !(-90.0..=90.0).contains(&query.min_lat)
-        || !(-90.0..=90.0).contains(&query.max_lat)
-        || !(-180.0..=180.0).contains(&query.min_lon)
-        || !(-180.0..=180.0).contains(&query.max_lon)
-    {
-        return Err(ApiError::bad_request(
-            "rectangle bounds must be finite WGS84 coordinates",
-        ));
-    }
-    if query.min_lat > query.max_lat || query.min_lon > query.max_lon {
-        return Err(ApiError::bad_request(
-            "rectangle minimum bounds must not exceed maximum bounds",
-        ));
-    }
-
-    let stops = state
-        .schedule()?
-        .stops_in_rect(
-            query.min_lat,
-            query.min_lon,
-            query.max_lat,
-            query.max_lon,
-            query.limit,
-        )
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(stops))
-}
-
-pub(crate) async fn scheduled_departures(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<StopId>,
-    query: Result<Query<DeparturesQuery>, QueryRejection>,
-) -> Result<Json<Vec<ScheduledDeparture>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    validate_limit(query.limit)?;
-    let date = parse_service_date(&query.date)?;
-    let after: GtfsTime = query
-        .after
-        .parse()
-        .map_err(|_| ApiError::bad_request("after must use HH:MM:SS (hours may exceed 23)"))?;
-
-    let reader = state.schedule()?;
-    if reader
-        .stop(source_id.clone())
-        .await
-        .map_err(ApiError::storage)?
-        .is_none()
-    {
-        return Err(ApiError::not_found("stop does not exist"));
-    }
-    let departures = reader
-        .scheduled_departures(source_id, date, after, query.limit)
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(departures))
-}
-
-pub(crate) async fn stop_routes(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<StopId>,
-    query: Result<Query<StopRoutesQuery>, QueryRejection>,
-) -> Result<Json<Vec<StoredRoute>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    validate_limit(query.limit)?;
-    let reader = existing_stop_reader(&state, &source_id).await?;
     Ok(Json(
-        reader
-            .stop_routes(source_id, query.limit)
-            .await
-            .map_err(ApiError::storage)?,
+        run(&state, move |store, _| {
+            store.nearby_stops(latitude, longitude, params.radius, limit)
+        })
+        .await?,
     ))
 }
 
-pub(crate) async fn stop_trips(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<StopId>,
-    query: Result<Query<StopTripsQuery>, QueryRejection>,
-) -> Result<Json<Vec<StoredTrip>>, ApiError> {
-    let Query(query) = query.map_err(ApiError::query)?;
-    validate_limit(query.limit)?;
-    let date = parse_service_date(&query.date)?;
-    let reader = existing_stop_reader(&state, &source_id).await?;
+pub(crate) async fn in_rect(
+    State(state): super::State,
+    params: QueryParams<RectQuery>,
+) -> Result<Json<StopsInRect>, ApiError> {
+    let params = query(params)?;
+    let limit = limit(Some(params.limit), params.limit, MAX_RECT_LIMIT)?;
+    let min = coordinate(params.min_lat, params.min_lon)?;
+    let max = coordinate(params.max_lat, params.max_lon)?;
+    if min.0 > max.0 || min.1 > max.1 {
+        return Err(ApiError::bad_request(
+            "minimum bounds must not exceed maximum bounds",
+        ));
+    }
     Ok(Json(
-        reader
-            .stop_trips(source_id, date, query.limit)
-            .await
-            .map_err(ApiError::storage)?,
+        run(&state, move |store, _| store.stops_in_rect(min, max, limit)).await?,
     ))
 }
 
-async fn existing_stop_reader(
-    state: &AppState,
-    source_id: &StopId,
-) -> Result<crate::storage::SqliteReader, ApiError> {
-    let reader = state.schedule()?;
-    if reader
-        .stop(source_id.clone())
-        .await
-        .map_err(ApiError::storage)?
-        .is_none()
-    {
-        return Err(ApiError::not_found("stop does not exist"));
-    }
-    Ok(reader)
+pub(crate) async fn departures(
+    State(state): super::State,
+    id: PathParam,
+    params: QueryParams<DeparturesQuery>,
+) -> Result<Json<DeparturesPage>, ApiError> {
+    let id = path(id)?;
+    let params = query(params)?;
+    let (from, after) = match &params.cursor {
+        Some(cursor) => {
+            let (from, trip, sequence) = decode_departure_cursor(cursor)
+                .ok_or_else(|| ApiError::bad_request("invalid cursor"))?;
+            (from, Some((trip, sequence)))
+        }
+        None => (params.from.unwrap_or_else(Timestamp::now), None),
+    };
+    let routes = params.routes.as_deref().map(|routes| {
+        routes
+            .split(',')
+            .map(str::trim)
+            .filter(|route| !route.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let filter = DepartureFilter {
+        from,
+        after,
+        limit: limit(params.limit, DEFAULT_LIMIT, MAX_LIMIT)?,
+        routes,
+        direction: params.direction,
+        to: params.to.map(|stop| stop.into_inner()),
+        include_terminating: params.include_terminating,
+    };
+    run(&state, move |store, _| store.departures(&id, &filter))
+        .await?
+        .map(Json)
+        .map_err(|missing| ApiError::not_found(format!("{} does not exist", missing.0)))
 }

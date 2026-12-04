@@ -6,6 +6,7 @@ description = "Transport-independent wire models for the ROVAPI HTTP API"
 
 [dependencies]
 geo-types = "0.7.20"
+jiff = { version = "0.2", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 
 [dev-dependencies]

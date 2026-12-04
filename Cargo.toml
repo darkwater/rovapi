@@ -9,19 +9,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-axum = "0.7.9"
+axum = "0.8"
 csv = "1.4.0"
 rovapi-models = { path = "crates/rovapi-models" }
-rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.40.2", default-features = false, features = ["array", "bundled", "cache"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["gzip", "rustls"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.143"
 sha2 = "0.10.9"
 tokio = { version = "1.47.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tower-http = { version = "0.6.11", features = ["request-id", "trace", "uuid"] }
+tower-http = { version = "0.6", features = ["catch-panic", "compression-gzip", "cors", "request-id", "timeout", "trace", "uuid"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 zip = { version = "6.0.0", default-features = false, features = ["deflate"] }
+jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 
 [dev-dependencies]
 http-body-util = "0.1.3"

@@ -8,6 +8,10 @@ embedded, bundled SQLite build; no PostgreSQL, Redis, JVM, or other service is
 required. FTS5 powers stop search and an R-tree narrows spatial queries before
 exact distance filtering.
 
+It is meant to power an OVinfo-style app: departure boards for the stops you
+care about, the lines serving them, trips and their routes on a map, and
+(planned) live vehicle positions and delays from NDOV.
+
 ROVAPI is a separate project from OVapi.nl; that service can still be used as
 an upstream source of Dutch GTFS data.
 
@@ -94,57 +98,60 @@ ROVAPI_BIND_ADDRESS=0.0.0.0:8080 ROVAPI_DATA_DIR=./data \
   RUST_LOG=rovapi=debug,tower_http=debug cargo run
 ```
 
-Endpoints currently available:
+## API
 
-- `GET /health/live`
-- `GET /health/ready`
-- `GET /v1/schedule`
-- `GET /v1/stops?query=utrecht&limit=20`
-- `GET /v1/stops/nearby?lat=52.09&lon=5.12&radius=1000&limit=20`
-- `GET /v1/stops/in-rect?min_lat=51.8&min_lon=4.8&max_lat=52.3&max_lon=5.8&limit=25000`
-- `GET /v1/stop-groups/in-rect?min_lat=51.8&min_lon=4.8&max_lat=52.3&max_lon=5.8&limit=25000`
-- `GET /v1/stop-groups/{id}`
-- `GET /v1/stops/{source_id}`
-- `GET /v1/stops/{source_id}/departures?date=2026-09-28&after=25:00:00&limit=20`
-- `GET /v1/stops/{source_id}/routes?limit=20`
-- `GET /v1/stops/{source_id}/trips?date=2026-09-28&limit=20`
-- `GET /v1/routes?query=8&limit=20`
-- `GET /v1/routes/{source_id}`
-- `GET /v1/routes/{source_id}/trips?date=2026-09-28&limit=20`
-- `GET /v1/trips/{source_id}`
-- `GET /v1/trips/{source_id}/stops`
-- `GET /v1/trips/{source_id}/shape`
+The API is unversioned while in development and changes freely. All bodies are
+JSON; errors are `{"error": {"code", "message"}}`. Responses are gzip-compressed
+when the client accepts it, and CORS allows any origin.
 
-Departure queries use the GTFS service date and service-day time. Hours may
-exceed 23, so a `25:11:00` departure belongs to the requested service date even
-though it occurs at 01:11 on the following civil day. Calendar additions and
-removals from `calendar_dates.txt` are applied.
+Identifiers are the feed's own (`stoparea:17843`, `2993986`, `17562`). Stop and
+route IDs are mostly stable between OVapi publications; trip IDs are not, so
+use a trip's `realtime_id` plus service date when one must be remembered.
 
-Route-trip queries use the same service-date calendar rules. Trip stop calls are
-returned in `stop_sequence` order with both readable GTFS times and their raw
-seconds since the start of the service day.
-When `shapes.txt` is present, trip geometry is returned as ordered latitude and
-longitude points with the optional source distance along the shape.
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health/live`, `GET /health/ready` | Liveness; readiness also fails once the schedule has ended |
+| `GET /schedule`, `GET /agencies` | Loaded schedule version, timezone, date range; operators |
+| `GET /stops/search?q=utrecht cs` | Stations and stops without a station, by name or code |
+| `GET /stops/nearby?lat=&lon=&radius=` | Stops (not stations) within 5 km, nearest first, with their lines |
+| `GET /stops/in-rect?min_lat=&min_lon=&max_lat=&max_lon=&limit=` | All locations in a map viewport, with a `truncated` flag |
+| `GET /stops/{id}` | A stop or station with its parent, platforms, and the lines departing there |
+| `GET /stops/{id}/departures` | Departure board; see below |
+| `GET /routes/search?q=12` | Routes by number, name or ID |
+| `GET /routes/{id}` | Route, operator, and its stop patterns per direction |
+| `GET /routes/{id}/trips?date=&direction=&cursor=` | The route's trips on a service date, by first departure |
+| `GET /trips/{id}?date=` | A trip's calls; absolute times when `date` is given |
+| `GET /trips/{id}/shape` | GeoJSON-ordered `[lon, lat]` coordinates and shape distances |
 
-Rectangle stop queries use the spatial index directly, return stops in stable
-ID order, default to 10,000 results, and accept at most 25,000 results. They are
-intended for map viewports and province-scale synchronization; nearby queries
-remain distance-sorted and capped at 100.
+### Stops, stations and lines
 
-Stop-group rectangle queries return the derived, non-overlapping set of map
-markers. Every raw GTFS location belongs to exactly one group, including
-singletons. Valid `parent_station` hierarchies are preserved, then nearby
-locations with the same normalized name are combined to reconcile duplicate
-and partially grouped operator data. Each group includes its representative
-point, member count, and the bounds of all underlying locations so a client can
-begin zooming before loading detailed members.
+A *stop* is where a vehicle calls: one side of a road, or one train platform.
+A *station* (GTFS `location_type` 1, e.g. `stoparea:17843`) groups stops. Train
+platforms are always grouped this way, so ask a station for departures when the
+platform does not matter. `GET /stops/{id}` lists the *lines* that depart there:
+a route, direction and headsign, with the platforms they use. That is the unit
+for "my bus": filter a board with `routes=` and `direction=`.
 
-The schedule endpoint reports the locally activated version and import time. If
-the feed supplies `feed_info.txt`, it also reports the publisher, source version,
-language, and advertised date range.
+### Departures
 
-Readiness returns HTTP 503 until a validated schedule database has been loaded;
-liveness continues to report whether the process itself is running.
+`GET /stops/{id}/departures` accepts a stop or a station and returns the next
+24 hours of departures from `from` (RFC 3339, default now; encode `+` as `%2B`).
+
+- `routes=a,b` and `direction=0|1` keep only those lines.
+- `to={stop or station}` keeps trips that later call there, and adds that call's
+  arrival to each departure. This is the building block for planning a journey
+  by hand.
+- `include_terminating=true` also returns calls where the trip ends.
+- `limit` (default 20, max 200) and `cursor` paginate; pass `next_cursor` back.
+
+Each departure carries absolute `departure` and `arrival` timestamps, the GTFS
+`service_date`, the platform, headsign, final destination, the trip (number,
+product such as "Intercity", realtime ID, accessibility), and the route (mode,
+colours, operator).
+
+Times are computed per GTFS: relative to noon minus 12 hours in the agency
+timezone on the service date. A trip at `25:11:00` on Saturday leaves at 01:11 on
+Sunday and is returned when asking from Sunday 00:30.
 
 ## Native schedule explorer
 
@@ -171,13 +178,10 @@ The workspace contains the transport-independent `rovapi-models` crate. It is
 the source of truth for the server's JSON response bodies and query parameters,
 and provides both `Serialize` and `Deserialize` implementations without
 depending on Axum, Tokio, or a particular HTTP client.
-Geographic models expose `geo-types` points and shape `LineString` conversion;
-as usual for geospatial Rust types, longitude is `x` and latitude is `y`.
-Agency, stop, route, trip, service, and shape identifiers are distinct
-string-backed newtypes, preventing IDs for different entities from being mixed
-while preserving string values in JSON.
-Stop location types use the `LocationType` enum while retaining GTFS numeric
-values `0` through `4` in JSON.
+Times are `jiff::Timestamp`s and service dates `jiff::civil::Date`s. Geographic
+models expose `geo-types` points and shape `LineString` conversion; longitude
+is `x` and latitude is `y`. Agency, stop, route, trip, pattern and shape
+identifiers are distinct string-backed newtypes.
 
 ```toml
 [dependencies]
@@ -185,8 +189,7 @@ rovapi-models = { path = "../rovapi/crates/rovapi-models" }
 ```
 
 ```rust
-let departures: Vec<rovapi_models::ScheduledDeparture> =
-    serde_json::from_slice(response_body)?;
+let page: rovapi_models::DeparturesPage = serde_json::from_slice(response_body)?;
 ```
 
 The server crate also re-exports it as `rovapi::models` for applications which

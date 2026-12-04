@@ -746,7 +746,6 @@ mod tests {
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     use super::*;
-    use crate::storage::ScheduleRepository;
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -848,7 +847,7 @@ mod tests {
         let store = SqliteStore::open_read_only(data.database_path(&version)).unwrap();
         let metadata = store.schedule_metadata().unwrap();
         assert_eq!(metadata.schedule_version.as_deref(), Some("2026-09-28"));
-        assert!(metadata.imported_at_unix.is_some());
+        assert!(metadata.imported_at.is_some());
     }
 
     #[test]

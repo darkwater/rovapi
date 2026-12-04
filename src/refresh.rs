@@ -18,14 +18,12 @@ use crate::{
 
 pub const STATIC_FEED_URL: &str = "https://gtfs.ovapi.nl/nl/gtfs-nl.zip";
 const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
-/// Bump when the importer's output changes without a schema change.
-const IMPORTER_REVISION: u32 = 2;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// Import format label, derived from the storage schema so a schema bump can
 /// never reuse an incompatible installed database.
 fn import_format() -> String {
-    format!("v{SCHEMA_VERSION}g{IMPORTER_REVISION}")
+    format!("v{SCHEMA_VERSION}")
 }
 
 #[derive(Debug)]
@@ -145,7 +143,7 @@ pub async fn refresh_once(
     if data
         .active()?
         .is_some_and(|active| active.version == version)
-        && state.is_ready()
+        && state.has_schedule()
     {
         info!(
             version = version.as_str(),
@@ -217,7 +215,7 @@ pub async fn refresh_once(
             info!(
                 version = version.as_str(),
                 stops = summary.stops,
-                stop_groups = summary.stop_groups,
+                patterns = summary.patterns,
                 routes = summary.routes,
                 trips = summary.trips,
                 stop_times = summary.stop_times,

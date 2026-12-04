@@ -3,16 +3,23 @@
 //! These types describe the JSON bodies and query parameters exposed by the
 //! server. The crate deliberately does not select an HTTP client or async
 //! runtime, so applications can combine it with their preferred transport.
+//!
+//! Times are absolute [`Timestamp`]s (RFC 3339, UTC on the wire). Each
+//! scheduled call also carries its GTFS `service_date`, the operating day it
+//! belongs to; a call shortly after midnight usually belongs to the previous
+//! service date.
 
-use std::{borrow::Borrow, collections::BTreeMap, fmt};
+use std::{borrow::Borrow, fmt};
 
 pub use geo_types::{LineString, Point, Rect};
+pub use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LIMIT: usize = 20;
-pub const MAX_LIMIT: usize = 100;
-pub const DEFAULT_RECT_STOPS_LIMIT: usize = 10_000;
-pub const MAX_RECT_STOPS_LIMIT: usize = 25_000;
+pub const MAX_LIMIT: usize = 200;
+pub const DEFAULT_RECT_LIMIT: usize = 10_000;
+pub const MAX_RECT_LIMIT: usize = 25_000;
+pub const MAX_NEARBY_RADIUS_METRES: f64 = 5_000.0;
 
 pub mod error_code {
     pub const BAD_REQUEST: &str = "bad_request";
@@ -21,14 +28,7 @@ pub mod error_code {
     pub const NOT_FOUND: &str = "not_found";
     pub const SCHEDULE_TIMEOUT: &str = "schedule_timeout";
     pub const SCHEDULE_UNAVAILABLE: &str = "schedule_unavailable";
-}
-
-const fn default_limit() -> usize {
-    DEFAULT_LIMIT
-}
-
-const fn default_rect_stops_limit() -> usize {
-    DEFAULT_RECT_STOPS_LIMIT
+    pub const TIMEOUT: &str = "timeout";
 }
 
 macro_rules! id_type {
@@ -103,78 +103,102 @@ macro_rules! id_type {
 }
 
 id_type!(AgencyId, "agency");
+id_type!(PatternId, "route pattern");
 id_type!(RouteId, "route");
-id_type!(ServiceId, "service");
 id_type!(ShapeId, "shape");
 id_type!(StopId, "stop");
-id_type!(StopGroupId, "derived stop group");
 id_type!(TripId, "trip");
 
-/// GTFS location hierarchy type, encoded as its standard numeric value in JSON.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[repr(u8)]
+/// GTFS location hierarchy type.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LocationType {
+    /// A stop or platform where vehicles call: one side of a road, one track.
     #[default]
-    StopOrPlatform = 0,
-    Station = 1,
-    EntranceOrExit = 2,
-    GenericNode = 3,
-    BoardingArea = 4,
+    Stop,
+    /// A station grouping several stops or platforms.
+    Station,
+    Entrance,
+    GenericNode,
+    BoardingArea,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InvalidLocationType(u8);
-
-impl InvalidLocationType {
-    pub const fn value(self) -> u8 {
-        self.0
+impl LocationType {
+    pub fn from_gtfs(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Stop,
+            1 => Self::Station,
+            2 => Self::Entrance,
+            3 => Self::GenericNode,
+            4 => Self::BoardingArea,
+            _ => return None,
+        })
     }
 }
 
-impl fmt::Display for InvalidLocationType {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "invalid GTFS location_type {}", self.0)
-    }
+/// Vehicle mode, derived from the GTFS (extended) route type.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Tram,
+    Metro,
+    Rail,
+    Bus,
+    Ferry,
+    CableTram,
+    AerialLift,
+    Funicular,
+    Trolleybus,
+    Monorail,
+    Other,
 }
 
-impl std::error::Error for InvalidLocationType {}
-
-impl TryFrom<u8> for LocationType {
-    type Error = InvalidLocationType;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::StopOrPlatform),
-            1 => Ok(Self::Station),
-            2 => Ok(Self::EntranceOrExit),
-            3 => Ok(Self::GenericNode),
-            4 => Ok(Self::BoardingArea),
-            value => Err(InvalidLocationType(value)),
+impl Mode {
+    pub fn from_route_type(route_type: u16) -> Self {
+        match route_type {
+            0 | 900..=999 => Self::Tram,
+            1 | 400..=404 | 406..=499 => Self::Metro,
+            2 | 100..=199 => Self::Rail,
+            3 | 200..=299 | 700..=799 => Self::Bus,
+            4 | 1000..=1299 => Self::Ferry,
+            5 => Self::CableTram,
+            6 | 1300..=1399 => Self::AerialLift,
+            7 | 1400..=1499 => Self::Funicular,
+            11 | 800..=899 => Self::Trolleybus,
+            12 | 405 => Self::Monorail,
+            _ => Self::Other,
         }
     }
 }
 
-impl From<LocationType> for u8 {
-    fn from(value: LocationType) -> Self {
-        value as Self
+/// Whether passengers may board (pickup) or alight (drop-off) at a call.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardingRule {
+    #[default]
+    Regular,
+    None,
+    PhoneAgency,
+    CoordinateWithDriver,
+}
+
+impl BoardingRule {
+    pub fn from_gtfs(value: Option<u8>) -> Self {
+        match value {
+            Some(1) => Self::None,
+            Some(2) => Self::PhoneAgency,
+            Some(3) => Self::CoordinateWithDriver,
+            _ => Self::Regular,
+        }
     }
 }
 
-impl Serialize for LocationType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_u8((*self).into())
-    }
-}
-
-impl<'de> Deserialize<'de> for LocationType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Self::try_from(u8::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+/// Converts the GTFS 0 (unknown) / 1 (yes) / 2 (no) convention.
+pub fn gtfs_tristate(value: Option<u8>) -> Option<bool> {
+    match value {
+        Some(1) => Some(true),
+        Some(2) => Some(false),
+        _ => None,
     }
 }
 
@@ -198,159 +222,234 @@ pub struct LiveResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReadyResponse {
     pub status: String,
-    pub checks: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Stop {
-    pub source_id: StopId,
-    pub code: Option<String>,
-    pub name: String,
-    pub latitude: Option<f64>,
-    pub longitude: Option<f64>,
-    pub location_type: LocationType,
-    pub parent_source_id: Option<StopId>,
-    pub platform_code: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GeoBounds {
-    pub min_lat: f64,
-    pub min_lon: f64,
-    pub max_lat: f64,
-    pub max_lon: f64,
-}
-
-impl GeoBounds {
-    pub fn rect(&self) -> Rect<f64> {
-        Rect::new((self.min_lon, self.min_lat), (self.max_lon, self.max_lat))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StopGroup {
-    pub id: StopGroupId,
-    pub name: String,
-    pub latitude: Option<f64>,
-    pub longitude: Option<f64>,
-    pub bounds: Option<GeoBounds>,
-    pub member_count: usize,
-}
-
-impl StopGroup {
-    pub fn point(&self) -> Option<Point<f64>> {
-        Some(Point::new(self.longitude?, self.latitude?))
-    }
+    pub schedule_version: Option<String>,
+    /// Last service date the loaded schedule covers.
+    pub schedule_end_date: Option<Date>,
+    pub problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Agency {
-    pub source_id: AgencyId,
+    pub id: AgencyId,
     pub name: String,
     pub url: String,
     pub timezone: String,
+    pub phone: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StopGroupMember {
-    pub location: Stop,
-    pub route_ids: Vec<RouteId>,
-    pub agency_ids: Vec<AgencyId>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StopGroupDetails {
-    pub group: StopGroup,
-    pub members: Vec<StopGroupMember>,
-    pub routes: Vec<Route>,
-    pub agencies: Vec<Agency>,
+pub struct Stop {
+    pub id: StopId,
+    pub name: String,
+    pub code: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub location_type: LocationType,
+    pub parent_id: Option<StopId>,
+    pub platform_code: Option<String>,
+    pub wheelchair_boarding: Option<bool>,
 }
 
 impl Stop {
-    /// Returns the WGS84 stop position with longitude as `x` and latitude as `y`.
+    /// Returns the WGS84 position with longitude as `x` and latitude as `y`.
     pub fn point(&self) -> Option<Point<f64>> {
         Some(Point::new(self.longitude?, self.latitude?))
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NearbyStop {
-    pub stop: Stop,
-    pub distance_metres: f64,
+/// The few stop fields needed to label a call.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StopRef {
+    pub id: StopId,
+    pub name: String,
+    pub platform_code: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ScheduledDeparture {
-    pub trip_id: TripId,
-    pub route_id: RouteId,
-    pub route_short_name: Option<String>,
-    pub route_long_name: Option<String>,
-    pub headsign: Option<String>,
-    pub stop_sequence: u32,
-    /// ISO `YYYY-MM-DD` GTFS service date.
-    pub service_date: String,
-    /// GTFS service-day time. The hour can exceed 23.
-    pub scheduled_departure: String,
-    pub scheduled_departure_seconds: u32,
-    pub pickup_type: u8,
-    pub drop_off_type: u8,
-    pub timepoint: u8,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Route {
-    pub source_id: RouteId,
-    pub agency_source_id: Option<AgencyId>,
+pub struct RouteSummary {
+    pub id: RouteId,
+    pub agency_id: Option<AgencyId>,
     pub short_name: Option<String>,
     pub long_name: Option<String>,
+    pub mode: Mode,
     pub route_type: u16,
     pub color: Option<String>,
     pub text_color: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Trip {
-    pub source_id: TripId,
-    pub route_id: RouteId,
-    pub service_id: ServiceId,
-    pub headsign: Option<String>,
-    pub short_name: Option<String>,
+pub struct Route {
+    #[serde(flatten)]
+    pub summary: RouteSummary,
+    pub description: Option<String>,
+    pub url: Option<String>,
+}
+
+/// One line (route + direction) as it serves a stop or station.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StopLine {
+    pub route: RouteSummary,
     pub direction_id: Option<u8>,
-    pub shape_id: Option<ShapeId>,
+    pub headsign: Option<String>,
+    /// The platforms or stops where this line departs; one entry for a plain stop.
+    pub stop_ids: Vec<StopId>,
+    /// Scheduled trips over the whole feed period, as a rough frequency signal.
+    pub trip_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScheduledStopCall {
+pub struct StopDetails {
+    pub stop: Stop,
+    pub parent: Option<Stop>,
+    pub children: Vec<Stop>,
+    /// Lines departing here (or from any platform, for a station).
+    pub lines: Vec<StopLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NearbyStop {
+    pub stop: Stop,
+    pub distance_metres: f64,
+    pub lines: Vec<StopLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopsInRect {
+    pub stops: Vec<Stop>,
+    /// True when more stops matched than `limit`.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TripSummary {
+    pub id: TripId,
+    /// Identifier used by realtime feeds, e.g. `IFF:IC:2835`. Not unique on its own.
+    pub realtime_id: Option<String>,
+    pub headsign: Option<String>,
+    /// Public trip number, e.g. the train number.
+    pub short_name: Option<String>,
+    /// Product name, e.g. "Intercity" or "R-net".
+    pub long_name: Option<String>,
+    pub direction_id: Option<u8>,
+    pub wheelchair_accessible: Option<bool>,
+    pub bikes_allowed: Option<bool>,
+}
+
+/// A scheduled call of a trip at the requested stop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Departure {
+    pub service_date: Date,
+    pub stop: StopRef,
+    pub stop_sequence: u32,
+    pub arrival: Option<Timestamp>,
+    pub departure: Option<Timestamp>,
+    /// Headsign shown at this stop.
+    pub headsign: Option<String>,
+    /// The trip's final stop.
+    pub destination: Option<StopRef>,
+    pub pickup: BoardingRule,
+    pub drop_off: BoardingRule,
+    pub first_stop: bool,
+    pub last_stop: bool,
+    /// The later call at the `to` stop, when the request filtered on one.
+    pub to: Option<DestinationCall>,
+    pub trip: TripSummary,
+    pub route: RouteSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DestinationCall {
+    pub stop: StopRef,
+    pub stop_sequence: u32,
+    pub arrival: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeparturesPage {
+    pub departures: Vec<Departure>,
+    /// Pass as `cursor` to continue after the last departure.
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopCall {
     pub stop: Stop,
     pub stop_sequence: u32,
-    pub scheduled_arrival: Option<String>,
-    pub scheduled_arrival_seconds: Option<u32>,
-    pub scheduled_departure: Option<String>,
-    pub scheduled_departure_seconds: Option<u32>,
+    /// Absolute times; present when the service date is known.
+    pub arrival: Option<Timestamp>,
+    pub departure: Option<Timestamp>,
+    /// Seconds since the start of the service day (noon minus 12 hours). May exceed 86400.
+    pub arrival_seconds: Option<u32>,
+    pub departure_seconds: Option<u32>,
     pub headsign: Option<String>,
-    pub pickup_type: Option<u8>,
-    pub drop_off_type: Option<u8>,
-    pub timepoint: Option<u8>,
+    pub pickup: BoardingRule,
+    pub drop_off: BoardingRule,
+    pub timepoint: bool,
+    /// Distance along the trip shape, in the feed's shape units (metres for OVapi).
+    pub shape_distance: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ShapePoint {
-    pub sequence: u32,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub distance_traveled: Option<f64>,
+pub struct TripDetails {
+    pub trip: TripSummary,
+    pub route: RouteSummary,
+    pub pattern_id: Option<PatternId>,
+    pub shape_id: Option<ShapeId>,
+    pub block_id: Option<String>,
+    /// The service date the times below refer to, if one was requested.
+    pub service_date: Option<Date>,
+    /// Every service date on which this trip runs.
+    pub service_dates: Vec<Date>,
+    pub calls: Vec<StopCall>,
 }
 
-impl ShapePoint {
-    /// Returns this WGS84 shape position with longitude as `x` and latitude as `y`.
-    pub fn point(&self) -> Point<f64> {
-        Point::new(self.longitude, self.latitude)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TripShape {
+    pub shape_id: ShapeId,
+    /// `[longitude, latitude]` pairs in order, as in GeoJSON.
+    pub coordinates: Vec<[f64; 2]>,
+    /// Distance along the shape for each coordinate, when the feed provides it.
+    pub distances: Option<Vec<f64>>,
+}
+
+impl TripShape {
+    pub fn line_string(&self) -> LineString<f64> {
+        self.coordinates.iter().map(|&[x, y]| (x, y)).collect()
     }
 }
 
-/// Converts ordered API shape points into a `geo_types::LineString`.
-pub fn shape_line_string(points: &[ShapePoint]) -> LineString<f64> {
-    points.iter().map(ShapePoint::point).collect()
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pattern {
+    pub id: PatternId,
+    pub direction_id: Option<u8>,
+    pub headsign: Option<String>,
+    pub trip_count: u32,
+    pub stops: Vec<StopRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteDetails {
+    pub route: Route,
+    pub agency: Option<Agency>,
+    /// Distinct stop sequences, most frequent first.
+    pub patterns: Vec<Pattern>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledTrip {
+    pub service_date: Date,
+    pub trip: TripSummary,
+    pub pattern_id: Option<PatternId>,
+    pub origin: Option<StopRef>,
+    pub destination: Option<StopRef>,
+    pub first_departure: Option<Timestamp>,
+    pub last_arrival: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteTripsPage {
+    pub trips: Vec<ScheduledTrip>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -359,8 +458,8 @@ pub struct FeedInfo {
     pub publisher_url: String,
     pub feed_lang: String,
     pub default_lang: Option<String>,
-    pub start_date: Option<String>,
-    pub end_date: Option<String>,
+    pub start_date: Option<Date>,
+    pub end_date: Option<Date>,
     pub source_version: Option<String>,
     pub contact_email: Option<String>,
     pub contact_url: Option<String>,
@@ -369,13 +468,25 @@ pub struct FeedInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleMetadata {
     pub schedule_version: Option<String>,
-    pub imported_at_unix: Option<u64>,
+    pub imported_at: Option<Timestamp>,
+    pub timezone: String,
+    /// First and last service dates with any scheduled trips.
+    pub first_service_date: Option<Date>,
+    pub last_service_date: Option<Date>,
     pub feed: Option<FeedInfo>,
 }
 
+const fn default_limit() -> usize {
+    DEFAULT_LIMIT
+}
+
+const fn default_rect_limit() -> usize {
+    DEFAULT_RECT_LIMIT
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct StopSearchQuery {
-    pub query: String,
+pub struct SearchQuery {
+    pub q: String,
     #[serde(default = "default_limit")]
     pub limit: usize,
 }
@@ -384,6 +495,7 @@ pub struct StopSearchQuery {
 pub struct NearbyStopsQuery {
     pub lat: f64,
     pub lon: f64,
+    /// Metres, at most [`MAX_NEARBY_RADIUS_METRES`].
     pub radius: f64,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -399,25 +511,19 @@ impl NearbyStopsQuery {
             limit,
         }
     }
-
-    /// Returns the query position with longitude as `x` and latitude as `y`.
-    pub fn point(&self) -> Point<f64> {
-        Point::new(self.lon, self.lat)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StopsInRectQuery {
+pub struct RectQuery {
     pub min_lat: f64,
     pub min_lon: f64,
     pub max_lat: f64,
     pub max_lon: f64,
-    #[serde(default = "default_rect_stops_limit")]
+    #[serde(default = "default_rect_limit")]
     pub limit: usize,
 }
 
-impl StopsInRectQuery {
-    /// Creates a stop query from a WGS84 rectangle.
+impl RectQuery {
     pub fn from_rect(rect: Rect<f64>, limit: usize) -> Self {
         Self {
             min_lat: rect.min().y,
@@ -427,46 +533,37 @@ impl StopsInRectQuery {
             limit,
         }
     }
-
-    /// Returns the WGS84 rectangle with longitude as `x` and latitude as `y`.
-    pub fn rect(&self) -> Rect<f64> {
-        Rect::new((self.min_lon, self.min_lat), (self.max_lon, self.max_lat))
-    }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DeparturesQuery {
-    pub date: String,
-    pub after: String,
-    #[serde(default = "default_limit")]
-    pub limit: usize,
+    /// Start of the window; defaults to now. Ignored when `cursor` is given.
+    pub from: Option<Timestamp>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+    /// Comma-separated route IDs to keep.
+    pub routes: Option<String>,
+    pub direction: Option<u8>,
+    /// Only trips that later call at this stop or station.
+    pub to: Option<StopId>,
+    /// Also return calls where the trip terminates (arrival only).
+    #[serde(default)]
+    pub include_terminating: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct StopRoutesQuery {
-    #[serde(default = "default_limit")]
-    pub limit: usize,
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TripQuery {
+    /// Service date for absolute times.
+    pub date: Option<Date>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct StopTripsQuery {
-    pub date: String,
-    #[serde(default = "default_limit")]
-    pub limit: usize,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RouteSearchQuery {
-    pub query: String,
-    #[serde(default = "default_limit")]
-    pub limit: usize,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RouteTripsQuery {
-    pub date: String,
-    #[serde(default = "default_limit")]
-    pub limit: usize,
+    /// Service date; defaults to the current one.
+    pub date: Option<Date>,
+    pub direction: Option<u8>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
 }
 
 #[cfg(test)]
@@ -475,98 +572,58 @@ mod tests {
 
     #[test]
     fn identifiers_are_transparent_strings_on_the_wire() {
-        let id = StopId::new("stop:ut-centraal");
-        assert_eq!(id.as_str(), "stop:ut-centraal");
-
+        let id = StopId::new("stoparea:17843");
         let json = serde_json::to_string(&id).unwrap();
-        assert_eq!(json, r#""stop:ut-centraal""#);
+        assert_eq!(json, r#""stoparea:17843""#);
         assert_eq!(serde_json::from_str::<StopId>(&json).unwrap(), id);
-        assert_eq!(String::from(id), "stop:ut-centraal");
     }
 
     #[test]
-    fn location_types_use_gtfs_numeric_values_on_the_wire() {
-        let json = serde_json::to_string(&LocationType::Station).unwrap();
-        assert_eq!(json, "1");
+    fn enums_use_snake_case_names() {
         assert_eq!(
-            serde_json::from_str::<LocationType>(&json).unwrap(),
-            LocationType::Station
+            serde_json::to_string(&LocationType::BoardingArea).unwrap(),
+            r#""boarding_area""#
         );
-        assert!(serde_json::from_str::<LocationType>("5").is_err());
         assert_eq!(
-            LocationType::try_from(4).unwrap(),
-            LocationType::BoardingArea
+            serde_json::to_string(&BoardingRule::PhoneAgency).unwrap(),
+            r#""phone_agency""#
         );
+        assert_eq!(serde_json::to_string(&Mode::Rail).unwrap(), r#""rail""#);
     }
 
     #[test]
-    fn query_models_apply_the_server_default_limit() {
-        let query: StopSearchQuery = serde_json::from_str(r#"{"query":"centraal"}"#).unwrap();
-        assert_eq!(query.limit, 20);
+    fn modes_cover_basic_and_extended_route_types() {
+        assert_eq!(Mode::from_route_type(2), Mode::Rail);
+        assert_eq!(Mode::from_route_type(109), Mode::Rail);
+        assert_eq!(Mode::from_route_type(700), Mode::Bus);
+        assert_eq!(Mode::from_route_type(900), Mode::Tram);
+        assert_eq!(Mode::from_route_type(1000), Mode::Ferry);
+        assert_eq!(Mode::from_route_type(1700), Mode::Other);
+    }
 
-        let query: StopsInRectQuery =
-            serde_json::from_str(r#"{"min_lat":51.0,"min_lon":4.0,"max_lat":53.0,"max_lon":6.0}"#)
+    #[test]
+    fn timestamps_and_dates_use_iso_formats() {
+        let query: DeparturesQuery =
+            serde_json::from_str(r#"{"from":"2026-10-06T08:00:00+02:00","to":"stoparea:17843"}"#)
                 .unwrap();
-        assert_eq!(query.limit, DEFAULT_RECT_STOPS_LIMIT);
-    }
-
-    #[test]
-    fn response_models_round_trip_json() {
-        let response = ErrorResponse {
-            error: ErrorDetail {
-                code: "not_found".to_owned(),
-                message: "stop does not exist".to_owned(),
-            },
-        };
-        let json = serde_json::to_string(&response).unwrap();
         assert_eq!(
-            serde_json::from_str::<ErrorResponse>(&json).unwrap(),
-            response
+            query.from.unwrap(),
+            "2026-10-06T06:00:00Z".parse::<Timestamp>().unwrap()
         );
+        let query: TripQuery = serde_json::from_str(r#"{"date":"2026-10-06"}"#).unwrap();
+        assert_eq!(query.date, Some(jiff::civil::date(2026, 10, 6)));
     }
 
     #[test]
-    fn geographic_models_use_longitude_as_x_and_latitude_as_y() {
-        let stop = Stop {
-            source_id: "ut".into(),
-            code: None,
-            name: "Utrecht Centraal".to_owned(),
-            latitude: Some(52.0893),
-            longitude: Some(5.1103),
-            location_type: LocationType::StopOrPlatform,
-            parent_source_id: None,
-            platform_code: None,
+    fn shapes_convert_to_a_line_string() {
+        let shape = TripShape {
+            shape_id: "s".into(),
+            coordinates: vec![[5.0, 52.0], [6.0, 53.0]],
+            distances: None,
         };
-        assert_eq!(stop.point(), Some(Point::new(5.1103, 52.0893)));
-
-        let query = NearbyStopsQuery::from_point(Point::new(5.1103, 52.0893), 1_000.0, 20);
-        assert_eq!(query.point(), Point::new(5.1103, 52.0893));
-        assert_eq!((query.lon, query.lat), (5.1103, 52.0893));
-
-        let rect = Rect::new((4.0, 51.0), (6.0, 53.0));
-        let query = StopsInRectQuery::from_rect(rect, DEFAULT_RECT_STOPS_LIMIT);
-        assert_eq!(query.rect(), rect);
-        assert_eq!(query.limit, 10_000);
-    }
-
-    #[test]
-    fn shape_points_convert_to_a_line_string() {
-        let points = [
-            ShapePoint {
-                sequence: 1,
-                latitude: 52.0,
-                longitude: 5.0,
-                distance_traveled: Some(0.0),
-            },
-            ShapePoint {
-                sequence: 2,
-                latitude: 53.0,
-                longitude: 6.0,
-                distance_traveled: Some(100.0),
-            },
-        ];
-
-        let line = shape_line_string(&points);
-        assert_eq!(line, LineString::from(vec![(5.0, 52.0), (6.0, 53.0)]));
+        assert_eq!(
+            shape.line_string(),
+            LineString::from(vec![(5.0, 52.0), (6.0, 53.0)])
+        );
     }
 }

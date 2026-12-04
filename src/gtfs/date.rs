@@ -61,6 +61,10 @@ impl GtfsDate {
         Ok(Self { year, month, day })
     }
 
+    pub fn to_civil(self) -> jiff::civil::Date {
+        jiff::civil::date(self.year as i16, self.month as i8, self.day as i8)
+    }
+
     pub const fn compact(self) -> u32 {
         self.year as u32 * 10_000 + self.month as u32 * 100 + self.day as u32
     }

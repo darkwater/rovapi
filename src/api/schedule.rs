@@ -1,16 +1,17 @@
-use std::sync::Arc;
-
 use axum::{Json, extract::State};
+use rovapi_models::{Agency, ScheduleMetadata};
 
-use crate::{AppState, error::ApiError, storage::StoredScheduleMetadata};
+use super::run;
+use crate::error::ApiError;
 
-pub(crate) async fn get_schedule_metadata(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<StoredScheduleMetadata>, ApiError> {
-    let metadata = state
-        .schedule()?
-        .schedule_metadata()
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(metadata))
+pub(crate) async fn metadata(
+    State(state): super::State,
+) -> Result<Json<ScheduleMetadata>, ApiError> {
+    Ok(Json(
+        run(&state, |store, _| store.schedule_metadata()).await?,
+    ))
+}
+
+pub(crate) async fn agencies(State(state): super::State) -> Result<Json<Vec<Agency>>, ApiError> {
+    Ok(Json(run(&state, |store, _| store.agencies()).await?))
 }

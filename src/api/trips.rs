@@ -1,66 +1,29 @@
-use std::sync::Arc;
+use axum::{Json, extract::State};
+use rovapi_models::{TripDetails, TripQuery, TripShape};
 
-use axum::{
-    Json,
-    extract::{Path, State},
-};
-use rovapi_models::TripId;
+use super::{PathParam, QueryParams, path, query, run};
+use crate::error::ApiError;
 
-use crate::{
-    AppState,
-    error::ApiError,
-    storage::{ScheduledStopCall, StoredShapePoint, StoredTrip},
-};
-
-pub(crate) async fn get_trip(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<TripId>,
-) -> Result<Json<StoredTrip>, ApiError> {
-    state
-        .schedule()?
-        .trip(source_id)
-        .await
-        .map_err(ApiError::storage)?
+pub(crate) async fn details(
+    State(state): super::State,
+    id: PathParam,
+    params: QueryParams<TripQuery>,
+) -> Result<Json<TripDetails>, ApiError> {
+    let id = path(id)?;
+    let params = query(params)?;
+    run(&state, move |store, _| store.trip_details(&id, params.date))
+        .await?
         .map(Json)
         .ok_or_else(|| ApiError::not_found("trip does not exist"))
 }
 
-pub(crate) async fn trip_stops(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<TripId>,
-) -> Result<Json<Vec<ScheduledStopCall>>, ApiError> {
-    let reader = state.schedule()?;
-    if reader
-        .trip(source_id.clone())
-        .await
-        .map_err(ApiError::storage)?
-        .is_none()
-    {
-        return Err(ApiError::not_found("trip does not exist"));
-    }
-    let stops = reader
-        .trip_stops(source_id)
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(stops))
-}
-
-pub(crate) async fn trip_shape(
-    State(state): State<Arc<AppState>>,
-    Path(source_id): Path<TripId>,
-) -> Result<Json<Vec<StoredShapePoint>>, ApiError> {
-    let reader = state.schedule()?;
-    if reader
-        .trip(source_id.clone())
-        .await
-        .map_err(ApiError::storage)?
-        .is_none()
-    {
-        return Err(ApiError::not_found("trip does not exist"));
-    }
-    let shape = reader
-        .trip_shape(source_id)
-        .await
-        .map_err(ApiError::storage)?;
-    Ok(Json(shape))
+pub(crate) async fn shape(
+    State(state): super::State,
+    id: PathParam,
+) -> Result<Json<TripShape>, ApiError> {
+    let id = path(id)?;
+    run(&state, move |store, _| store.trip_shape(&id))
+        .await?
+        .map(Json)
+        .map_err(|missing| ApiError::not_found(format!("{} does not exist", missing.0)))
 }

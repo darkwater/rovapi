@@ -1,6 +1,7 @@
 mod archive;
 mod date;
 mod records;
+pub mod service_day;
 mod time;
 mod validation;
 

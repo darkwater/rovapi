@@ -1,3 +1,6 @@
-trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint
-trip-late,25:10:00,25:11:00,platform-a,1,1
-trip-late,25:20:00,25:20:00,platform-b,2,1
+trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint,shape_dist_traveled
+trip-late,25:10:00,25:11:00,platform-a,1,1,0
+trip-late,25:20:00,25:20:00,platform-b,2,1,900.5
+trip-day,08:00:00,08:00:00,platform-a,1,1,0
+trip-day,08:10:00,08:10:00,platform-b,2,1,900.5
+trip-day,08:20:00,08:20:00,bus-north,3,1,1500

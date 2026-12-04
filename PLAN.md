@@ -1,6 +1,6 @@
 # ROVAPI implementation plan
 
-Last updated: 2026-09-28
+Last updated: 2026-12-04
 
 ## Goal
 
@@ -145,26 +145,19 @@ Axum serves versioned REST endpoints. SSE is the first streaming mechanism
 because it works through ordinary HTTP infrastructure; WebSockets can be added
 when bidirectional subscriptions are justified.
 
-Proposed endpoints:
+Implemented schedule endpoints are listed in the README. Planned realtime
+additions:
 
 ```text
-GET /v1/stops?query=...
-GET /v1/stops/nearby?lat=...&lon=...&radius=...
-GET /v1/stops/{id}
-GET /v1/stops/{id}/departures
-GET /v1/routes/{id}
-GET /v1/routes/{id}/trips
-GET /v1/routes/{id}/vehicles
-GET /v1/trips/{id}
-GET /v1/trips/{id}/stops
-GET /v1/vehicles?bbox=west,south,east,north
-GET /v1/vehicles/{id}
-GET /v1/alerts
-GET /v1/stream/vehicles?bbox=...
-GET /v1/stream/departures?stop_id=...
-GET /health/live
-GET /health/ready
+GET /vehicles?bbox=west,south,east,north
+GET /vehicles/{id}
+GET /alerts
+GET /stream/vehicles?bbox=...
+GET /stream/departures?stop_id=...
 ```
+
+Departures, trips and route trips will gain expected times, cancellations and
+vehicle references in place rather than through separate endpoints.
 
 Responses containing realtime facts include `source`, `observed_at`,
 `received_at`, `realtime`, and a freshness/staleness indication. Lists use
@@ -204,7 +197,7 @@ headers. Geographic vehicle queries require a bounded viewport.
 - [x] Endpoint tests and local run documentation
 - [x] Request ID propagation in responses and trace spans
 - [x] JSON envelopes for unknown routes and unsupported methods
-- [ ] JSON envelopes for extractor and internal failures
+- [x] JSON envelopes for extractor and internal failures
 - [ ] OpenAPI generation
 
 ### M1 — static GTFS
@@ -231,7 +224,20 @@ headers. Geographic vehicle queries require a bounded viewport.
 - [x] Route lookup/search, calendar-filtered route trips, and trip-stop endpoints
 - [x] Representative fixtures and integration tests
 
+### M1.5 — app-shaped schedule API
+
+- [x] Station-level departures over platforms, crossing service-date midnight
+- [x] Absolute timestamps computed in the agency timezone (noon minus 12h)
+- [x] Departure rows with platform, trip number, product, destination, route
+- [x] Lines (route, direction, headsign) per stop; route stop patterns
+- [x] Keyset pagination for departures and route trips
+- [x] `realtime_trip_id`, `shape_dist_traveled`, accessibility imported
+- [x] Materialized service dates; derived trip patterns and first/last calls
+- [x] Retention, failure-aware refresh polling, bounded shutdown
+
 ### M2 — realtime MVP
+
+The first source is NDOV (KV6/KV17) rather than the OVapi GTFS-RT conversion.
 
 - [ ] GTFS-Realtime protobuf decoder
 - [ ] Trip-update and vehicle-position matcher

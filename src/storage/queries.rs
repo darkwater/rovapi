@@ -1,0 +1,1086 @@
+//! Read queries. Each returns API models directly; `Ok(None)` means the
+//! requested entity does not exist.
+
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
+
+use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
+use rovapi_models::{
+    Agency, BoardingRule, Departure, DeparturesPage, DestinationCall, FeedInfo, LocationType, Mode,
+    NearbyStop, Pattern, Route, RouteDetails, RouteSummary, RouteTripsPage, ScheduleMetadata,
+    ScheduledTrip, Stop, StopCall, StopDetails, StopLine, StopRef, StopsInRect, TripDetails,
+    TripShape, TripSummary, gtfs_tristate,
+};
+use rusqlite::{OptionalExtension, Row, named_params, params, types::Value};
+
+use super::{SqliteStore, StorageError};
+use crate::gtfs::service_day;
+
+const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
+/// Departures are looked up this far ahead of the requested start.
+const DEPARTURE_HORIZON: SignedDuration = SignedDuration::from_hours(24);
+
+const STOP_COLUMNS: &str = "s.source_id, s.name, s.code, s.latitude, s.longitude,
+    s.location_type, parent.source_id, s.platform_code, s.wheelchair_boarding";
+const STOP_JOIN: &str = "LEFT JOIN stops AS parent ON parent.id = s.parent_id";
+const ROUTE_COLUMNS: &str = "r.source_id, a.source_id, r.short_name, r.long_name,
+    r.route_type, r.color, r.text_color";
+const ROUTE_JOIN: &str = "LEFT JOIN agencies AS a ON a.id = r.agency_id";
+
+/// A referenced entity that does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotFound(pub &'static str);
+
+pub type Lookup<T> = Result<Result<T, NotFound>, StorageError>;
+
+#[derive(Clone, Debug)]
+pub struct DepartureFilter {
+    pub from: Timestamp,
+    /// Continue after this (trip, stop sequence) among calls at exactly `from`.
+    pub after: Option<(String, u32)>,
+    pub limit: usize,
+    pub routes: Option<Vec<String>>,
+    pub direction: Option<u8>,
+    pub to: Option<String>,
+    pub include_terminating: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteTripsFilter {
+    pub date: Date,
+    pub direction: Option<u8>,
+    /// Continue after this (first departure seconds, trip ID).
+    pub after: Option<(u32, String)>,
+    pub limit: usize,
+}
+
+impl SqliteStore {
+    pub fn schedule_metadata(&self) -> Result<ScheduleMetadata, StorageError> {
+        let date = |key| -> Result<Option<Date>, StorageError> {
+            Ok(self
+                .metadata(key)?
+                .and_then(|value| value.parse().ok())
+                .and_then(service_day::from_compact))
+        };
+        let feed = self
+            .connection
+            .query_row(
+                "SELECT publisher_name, publisher_url, feed_lang, default_lang, start_date,
+                        end_date, source_version, contact_email, contact_url
+                 FROM feed_info",
+                [],
+                |row| {
+                    Ok(FeedInfo {
+                        publisher_name: row.get(0)?,
+                        publisher_url: row.get(1)?,
+                        feed_lang: row.get(2)?,
+                        default_lang: row.get(3)?,
+                        start_date: row
+                            .get::<_, Option<u32>>(4)?
+                            .and_then(service_day::from_compact),
+                        end_date: row
+                            .get::<_, Option<u32>>(5)?
+                            .and_then(service_day::from_compact),
+                        source_version: row.get(6)?,
+                        contact_email: row.get(7)?,
+                        contact_url: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(ScheduleMetadata {
+            schedule_version: self.metadata("schedule_version")?,
+            imported_at: self
+                .metadata("imported_at_unix")?
+                .and_then(|value| value.parse().ok())
+                .and_then(|seconds| Timestamp::from_second(seconds).ok()),
+            timezone: self.metadata("timezone")?.unwrap_or_default(),
+            first_service_date: date("first_service_date")?,
+            last_service_date: date("last_service_date")?,
+            feed,
+        })
+    }
+
+    pub fn agencies(&self) -> Result<Vec<Agency>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT source_id, name, url, timezone, phone FROM agencies ORDER BY name",
+        )?;
+        let rows = statement.query_map([], map_agency)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn stop(&self, source_id: &str) -> Result<Option<Stop>, StorageError> {
+        Ok(self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT {STOP_COLUMNS} FROM stops AS s {STOP_JOIN} WHERE s.source_id = ?1"
+            ))?
+            .query_row([source_id], map_stop)
+            .optional()?)
+    }
+
+    pub fn stop_details(&self, source_id: &str) -> Result<Option<StopDetails>, StorageError> {
+        let Some((id, parent_id)) = self
+            .connection
+            .prepare_cached("SELECT id, parent_id FROM stops WHERE source_id = ?1")?
+            .query_row([source_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let stop = self.stop_by_id(id)?;
+        let parent = parent_id.map(|id| self.stop_by_id(id)).transpose()?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {STOP_COLUMNS} FROM stops AS s {STOP_JOIN}
+             WHERE s.parent_id = ?1
+             ORDER BY s.platform_code IS NULL, length(s.platform_code), s.platform_code, s.source_id"
+        ))?;
+        let children = statement
+            .query_map([id], map_stop)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let lines = self.lines_at(&self.stop_set(id)?)?;
+        Ok(Some(StopDetails {
+            stop,
+            parent,
+            children,
+            lines,
+        }))
+    }
+
+    pub fn search_places(&self, query: &str, limit: usize) -> Result<Vec<Stop>, StorageError> {
+        let Some(query) = fts_prefix_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {STOP_COLUMNS}
+             FROM place_search JOIN stops AS s ON s.id = place_search.rowid {STOP_JOIN}
+             WHERE place_search MATCH ?1
+             ORDER BY bm25(place_search), s.location_type = 1 DESC, length(s.name), s.source_id
+             LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(params![query, limit as i64], map_stop)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Stops (not stations) with departing lines within `radius_metres`, nearest first.
+    pub fn nearby_stops(
+        &self,
+        latitude: f64,
+        longitude: f64,
+        radius_metres: f64,
+        limit: usize,
+    ) -> Result<Vec<NearbyStop>, StorageError> {
+        let latitude_delta = (radius_metres / EARTH_RADIUS_METRES).to_degrees();
+        let longitude_delta = latitude_delta / latitude.to_radians().cos().abs().max(f64::EPSILON);
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT s.id, {STOP_COLUMNS}
+             FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {STOP_JOIN}
+             WHERE sp.min_latitude <= ?2 AND sp.max_latitude >= ?1
+               AND sp.min_longitude <= ?4 AND sp.max_longitude >= ?3
+               AND s.location_type = 0"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                latitude - latitude_delta,
+                latitude + latitude_delta,
+                longitude - longitude_delta,
+                longitude + longitude_delta,
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, map_stop_at(row, 1)?)),
+        )?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (id, stop) = row?;
+            let (Some(stop_latitude), Some(stop_longitude)) = (stop.latitude, stop.longitude)
+            else {
+                continue;
+            };
+            let distance = haversine_metres(latitude, longitude, stop_latitude, stop_longitude);
+            if distance <= radius_metres {
+                candidates.push((distance, id, stop));
+            }
+        }
+        candidates.sort_by(|left, right| left.0.total_cmp(&right.0));
+        // Platforms where nothing departs (arrival-only, unused sections) are noise here.
+        let mut nearby = Vec::with_capacity(limit);
+        for (distance_metres, id, stop) in candidates {
+            if nearby.len() == limit {
+                break;
+            }
+            let lines = self.lines_at(&[id])?;
+            if !lines.is_empty() {
+                nearby.push(NearbyStop {
+                    stop,
+                    distance_metres,
+                    lines,
+                });
+            }
+        }
+        Ok(nearby)
+    }
+
+    pub fn stops_in_rect(
+        &self,
+        (min_latitude, min_longitude): (f64, f64),
+        (max_latitude, max_longitude): (f64, f64),
+        limit: usize,
+    ) -> Result<StopsInRect, StorageError> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {STOP_COLUMNS}
+             FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {STOP_JOIN}
+             WHERE sp.min_latitude <= ?3 AND sp.max_latitude >= ?1
+               AND sp.min_longitude <= ?4 AND sp.max_longitude >= ?2
+             LIMIT ?5"
+        ))?;
+        let rows = statement.query_map(
+            params![
+                min_latitude,
+                min_longitude,
+                max_latitude,
+                max_longitude,
+                limit as i64 + 1
+            ],
+            map_stop,
+        )?;
+        let mut stops = rows.collect::<Result<Vec<_>, _>>()?;
+        let truncated = stops.len() > limit;
+        stops.truncate(limit);
+        Ok(StopsInRect { stops, truncated })
+    }
+
+    pub fn departures(
+        &self,
+        stop_source_id: &str,
+        filter: &DepartureFilter,
+    ) -> Lookup<DeparturesPage> {
+        let Some(stop_id) = self.stop_id(stop_source_id)? else {
+            return Ok(Err(NotFound("stop")));
+        };
+        let stops = self.stop_set(stop_id)?;
+        let to_stops = match &filter.to {
+            None => None,
+            Some(source_id) => match self.stop_id(source_id)? {
+                Some(id) => Some(self.stop_set(id)?),
+                None => return Ok(Err(NotFound("destination stop"))),
+            },
+        };
+        let routes = match &filter.routes {
+            None => None,
+            Some(source_ids) => {
+                let mut ids = Vec::with_capacity(source_ids.len());
+                for source_id in source_ids {
+                    match self.route_id(source_id)? {
+                        Some(id) => ids.push(id),
+                        None => return Ok(Err(NotFound("route"))),
+                    }
+                }
+                Some(ids)
+            }
+        };
+
+        let sql = format!(
+            "SELECT st.trip_id, st.stop_sequence, st.arrival_seconds, st.departure_seconds,
+                    st.stop_headsign, st.pickup_type, st.drop_off_type,
+                    t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
+                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed, t.route_id,
+                    t.first_sequence, t.last_sequence,
+                    s.source_id, s.name, s.platform_code
+             FROM stop_times AS st
+             JOIN trips AS t ON t.id = st.trip_id
+             JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
+             JOIN stops AS s ON s.id = st.stop_id
+             WHERE st.stop_id IN rarray(:stops)
+               AND st.departure_seconds >= :low AND st.departure_seconds < :high
+               AND (st.departure_seconds, t.source_id, st.stop_sequence)
+                   > (:low, :after_trip, :after_sequence)
+               AND (:terminating OR st.stop_sequence < t.last_sequence)
+               AND (COALESCE(st.pickup_type, 0) != 1
+                    OR (:terminating AND st.stop_sequence = t.last_sequence))
+               AND (:direction IS NULL OR t.direction_id = :direction)
+               {routes}
+               {to}
+             ORDER BY st.departure_seconds, t.source_id, st.stop_sequence
+             LIMIT :limit",
+            routes = if routes.is_some() {
+                "AND t.route_id IN rarray(:routes)"
+            } else {
+                ""
+            },
+            to = if to_stops.is_some() {
+                "AND EXISTS (
+                    SELECT 1 FROM stop_times AS later
+                    WHERE later.trip_id = st.trip_id
+                      AND later.stop_sequence > st.stop_sequence
+                      AND later.stop_id IN rarray(:to)
+                      AND COALESCE(later.drop_off_type, 0) != 1)"
+            } else {
+                ""
+            },
+        );
+        let mut statement = self.connection.prepare_cached(&sql)?;
+        let stops_value = id_array(&stops);
+        let routes_value = routes.as_deref().map(id_array);
+        let to_value = to_stops.as_deref().map(id_array);
+
+        let timezone = self.timezone()?;
+        let start_date = service_day::local_date(filter.from, &timezone);
+        let mut rows = Vec::new();
+        for offset in -1..=1_i64 {
+            let Ok(date) = start_date.checked_add(jiff::Span::new().days(offset)) else {
+                continue;
+            };
+            let day_start = service_day::day_start(date, &timezone);
+            let low = filter.from.duration_since(day_start).as_secs();
+            let high = (filter.from + DEPARTURE_HORIZON)
+                .duration_since(day_start)
+                .as_secs();
+            if high <= 0 {
+                continue;
+            }
+            let (after_trip, after_sequence) = match &filter.after {
+                Some((trip, sequence)) if low >= 0 => (trip.as_str(), i64::from(*sequence)),
+                _ => ("", -1),
+            };
+            let compact_date = service_day::compact(date);
+            let low = low.max(0);
+            let limit = filter.limit as i64 + 1;
+            let mut parameters: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                (":date", &compact_date),
+                (":stops", &stops_value),
+                (":low", &low),
+                (":high", &high),
+                (":after_trip", &after_trip),
+                (":after_sequence", &after_sequence),
+                (":terminating", &filter.include_terminating),
+                (":direction", &filter.direction),
+                (":limit", &limit),
+            ];
+            if let Some(value) = &routes_value {
+                parameters.push((":routes", value));
+            }
+            if let Some(value) = &to_value {
+                parameters.push((":to", value));
+            }
+            let mut query = statement.query(parameters.as_slice())?;
+            while let Some(row) = query.next()? {
+                rows.push(DepartureRow::read(row, date, day_start)?);
+            }
+        }
+        rows.sort_by(|left, right| {
+            left.departure_at
+                .cmp(&right.departure_at)
+                .then_with(|| left.trip.id.cmp(&right.trip.id))
+                .then_with(|| left.stop_sequence.cmp(&right.stop_sequence))
+        });
+        let next_cursor = (rows.len() > filter.limit).then(|| {
+            let last = &rows[filter.limit - 1];
+            encode_departure_cursor(last.departure_at, last.trip.id.as_str(), last.stop_sequence)
+        });
+        rows.truncate(filter.limit);
+
+        let mut routes = RouteCache::default();
+        let departures = rows
+            .into_iter()
+            .map(|row| {
+                let to = match &to_stops {
+                    Some(to_stops) => self.destination_call(&row, to_stops, &timezone)?,
+                    None => None,
+                };
+                Ok(Departure {
+                    service_date: row.service_date,
+                    stop: row.stop,
+                    stop_sequence: row.stop_sequence,
+                    arrival: row.arrival_seconds.map(|seconds| {
+                        service_day::timestamp(row.service_date, seconds, &timezone)
+                    }),
+                    departure: Some(row.departure_at),
+                    headsign: row.stop_headsign.or_else(|| row.trip.headsign.clone()),
+                    destination: self.stop_ref_at(row.trip_id, row.last_sequence)?,
+                    pickup: row.pickup,
+                    drop_off: row.drop_off,
+                    first_stop: row.stop_sequence == row.first_sequence,
+                    last_stop: row.stop_sequence == row.last_sequence,
+                    to,
+                    trip: row.trip,
+                    route: routes.get(self, row.route_id)?,
+                })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        Ok(Ok(DeparturesPage {
+            departures,
+            next_cursor,
+        }))
+    }
+
+    fn destination_call(
+        &self,
+        row: &DepartureRow,
+        to_stops: &[i64],
+        timezone: &TimeZone,
+    ) -> Result<Option<DestinationCall>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT st.stop_sequence, st.arrival_seconds, st.departure_seconds,
+                    s.source_id, s.name, s.platform_code
+             FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
+             WHERE st.trip_id = ?1 AND st.stop_sequence > ?2
+               AND st.stop_id IN rarray(?3)
+               AND COALESCE(st.drop_off_type, 0) != 1
+             ORDER BY st.stop_sequence LIMIT 1",
+        )?;
+        Ok(statement
+            .query_row(
+                params![row.trip_id, row.stop_sequence, id_array(to_stops)],
+                |call| {
+                    let arrival: Option<u32> = call.get(1)?;
+                    let departure: Option<u32> = call.get(2)?;
+                    Ok(DestinationCall {
+                        stop_sequence: call.get(0)?,
+                        arrival: arrival.or(departure).map(|seconds| {
+                            service_day::timestamp(row.service_date, seconds, timezone)
+                        }),
+                        stop: map_stop_ref(call, 3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn search_routes(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<RouteSummary>, StorageError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {ROUTE_COLUMNS} FROM routes AS r {ROUTE_JOIN}
+             WHERE r.source_id = ?1
+                OR instr(lower(COALESCE(r.short_name, '')), lower(?1)) > 0
+                OR instr(lower(COALESCE(r.long_name, '')), lower(?1)) > 0
+             ORDER BY lower(r.short_name) = lower(?1) DESC,
+                      length(r.short_name), r.short_name, r.long_name, r.source_id
+             LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(params![query, limit as i64], map_route_summary)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn route_details(&self, source_id: &str) -> Result<Option<RouteDetails>, StorageError> {
+        let Some((id, route, agency)) = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT r.id, {ROUTE_COLUMNS}, r.description, r.url,
+                        a.source_id, a.name, a.url, a.timezone, a.phone
+                 FROM routes AS r {ROUTE_JOIN} WHERE r.source_id = ?1"
+            ))?
+            .query_row([source_id], |row| {
+                let route = Route {
+                    summary: map_route_summary_at(row, 1)?,
+                    description: row.get(8)?,
+                    url: row.get(9)?,
+                };
+                let agency = match row.get::<_, Option<String>>(10)? {
+                    Some(_) => Some(map_agency_at(row, 10)?),
+                    None => None,
+                };
+                Ok((row.get::<_, i64>(0)?, route, agency))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, direction_id, headsign, trip_count FROM patterns
+             WHERE route_id = ?1 ORDER BY trip_count DESC, id",
+        )?;
+        let patterns = statement
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<u8>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, u32>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stop_statement = self.connection.prepare_cached(
+            "SELECT s.source_id, s.name, s.platform_code
+             FROM pattern_stops AS ps JOIN stops AS s ON s.id = ps.stop_id
+             WHERE ps.pattern_id = ?1 ORDER BY ps.position",
+        )?;
+        let patterns = patterns
+            .into_iter()
+            .map(|(id, direction_id, headsign, trip_count)| {
+                let stops = stop_statement
+                    .query_map([id], |row| map_stop_ref(row, 0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Pattern {
+                    id: id.to_string().into(),
+                    direction_id,
+                    headsign,
+                    trip_count,
+                    stops,
+                })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        Ok(Some(RouteDetails {
+            route,
+            agency,
+            patterns,
+        }))
+    }
+
+    pub fn route_trips(
+        &self,
+        source_id: &str,
+        filter: &RouteTripsFilter,
+    ) -> Result<Option<RouteTripsPage>, StorageError> {
+        let Some(route_id) = self.route_id(source_id)? else {
+            return Ok(None);
+        };
+        let timezone = self.timezone()?;
+        let (after_seconds, after_trip) = match &filter.after {
+            Some((seconds, trip)) => (i64::from(*seconds), trip.as_str()),
+            None => (-1, ""),
+        };
+        let mut statement = self.connection.prepare_cached(
+            "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
+                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed, t.pattern_id,
+                    t.first_sequence, t.last_sequence, t.first_departure, t.last_arrival
+             FROM trips AS t
+             JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
+             WHERE t.route_id = :route
+               AND (:direction IS NULL OR t.direction_id = :direction)
+               AND (t.first_departure, t.source_id) > (:after_seconds, :after_trip)
+             ORDER BY t.first_departure, t.source_id
+             LIMIT :limit",
+        )?;
+        let rows = statement
+            .query_map(
+                named_params! {
+                    ":date": service_day::compact(filter.date),
+                    ":route": route_id,
+                    ":direction": filter.direction,
+                    ":after_seconds": after_seconds,
+                    ":after_trip": after_trip,
+                    ":limit": filter.limit as i64 + 1,
+                },
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        map_trip_summary(row, 1)?,
+                        row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, Option<u32>>(10)?,
+                        row.get::<_, Option<u32>>(11)?,
+                        row.get::<_, Option<u32>>(12)?,
+                        row.get::<_, Option<u32>>(13)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = (rows.len() > filter.limit).then(|| {
+            let last = &rows[filter.limit - 1];
+            format!("{}_{}", last.5.unwrap_or(0), last.1.id)
+        });
+        let trips = rows
+            .into_iter()
+            .take(filter.limit)
+            .map(
+                |(
+                    id,
+                    trip,
+                    pattern,
+                    first_sequence,
+                    last_sequence,
+                    first_departure,
+                    last_arrival,
+                )| {
+                    let at = |seconds: Option<u32>| {
+                        seconds
+                            .map(|seconds| service_day::timestamp(filter.date, seconds, &timezone))
+                    };
+                    Ok(ScheduledTrip {
+                        service_date: filter.date,
+                        trip,
+                        pattern_id: pattern.map(|id| id.to_string().into()),
+                        origin: first_sequence
+                            .map(|sequence| self.stop_ref_at(id, sequence))
+                            .transpose()?
+                            .flatten(),
+                        destination: last_sequence
+                            .map(|sequence| self.stop_ref_at(id, sequence))
+                            .transpose()?
+                            .flatten(),
+                        first_departure: at(first_departure),
+                        last_arrival: at(last_arrival),
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        Ok(Some(RouteTripsPage { trips, next_cursor }))
+    }
+
+    pub fn trip_details(
+        &self,
+        source_id: &str,
+        date: Option<Date>,
+    ) -> Result<Option<TripDetails>, StorageError> {
+        let Some((id, trip, route_id, pattern_id, shape_id, block_id, service_id)) = self
+            .connection
+            .prepare_cached(
+                "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
+                        t.direction_id, t.wheelchair_accessible, t.bikes_allowed,
+                        t.route_id, t.pattern_id, sh.source_id, t.block_id, t.service_id
+                 FROM trips AS t LEFT JOIN shapes AS sh ON sh.id = t.shape_id
+                 WHERE t.source_id = ?1",
+            )?
+            .query_row([source_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    map_trip_summary(row, 1)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, i64>(13)?,
+                ))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let timezone = self.timezone()?;
+        let service_dates = self
+            .connection
+            .prepare_cached("SELECT date FROM service_dates WHERE service_id = ?1 ORDER BY date")?
+            .query_map([service_id], |row| row.get::<_, u32>(0))?
+            .filter_map(|date| date.map(service_day::from_compact).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {STOP_COLUMNS}, st.stop_sequence, st.arrival_seconds, st.departure_seconds,
+                    st.stop_headsign, st.pickup_type, st.drop_off_type, st.timepoint,
+                    st.shape_dist_traveled
+             FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id {STOP_JOIN}
+             WHERE st.trip_id = ?1 ORDER BY st.stop_sequence"
+        ))?;
+        let at = |seconds: Option<u32>| {
+            date.zip(seconds)
+                .map(|(date, seconds)| service_day::timestamp(date, seconds, &timezone))
+        };
+        let calls = statement
+            .query_map([id], |row| {
+                let arrival_seconds: Option<u32> = row.get(10)?;
+                let departure_seconds: Option<u32> = row.get(11)?;
+                Ok(StopCall {
+                    stop: map_stop(row)?,
+                    stop_sequence: row.get(9)?,
+                    arrival: at(arrival_seconds),
+                    departure: at(departure_seconds),
+                    arrival_seconds,
+                    departure_seconds,
+                    headsign: row.get(12)?,
+                    pickup: BoardingRule::from_gtfs(row.get(13)?),
+                    drop_off: BoardingRule::from_gtfs(row.get(14)?),
+                    timepoint: row.get::<_, Option<u8>>(15)? != Some(0),
+                    shape_distance: row.get(16)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(TripDetails {
+            trip,
+            route: RouteCache::default().get(self, route_id)?,
+            pattern_id: pattern_id.map(|id| id.to_string().into()),
+            shape_id: shape_id.map(Into::into),
+            block_id,
+            service_date: date,
+            service_dates,
+            calls,
+        }))
+    }
+
+    pub fn trip_shape(&self, source_id: &str) -> Lookup<TripShape> {
+        let Some(shape) = self
+            .connection
+            .prepare_cached(
+                "SELECT t.shape_id, sh.source_id FROM trips AS t
+                 LEFT JOIN shapes AS sh ON sh.id = t.shape_id WHERE t.source_id = ?1",
+            )?
+            .query_row([source_id], |row| {
+                Ok(row
+                    .get::<_, Option<i64>>(0)?
+                    .zip(row.get::<_, Option<String>>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(Err(NotFound("trip")));
+        };
+        let Some((shape_id, shape_source_id)) = shape else {
+            return Ok(Err(NotFound("trip shape")));
+        };
+        let mut statement = self.connection.prepare_cached(
+            "SELECT longitude, latitude, distance_traveled FROM shape_points
+             WHERE shape_id = ?1 ORDER BY sequence",
+        )?;
+        let mut coordinates = Vec::new();
+        let mut distances = Vec::new();
+        let mut query = statement.query([shape_id])?;
+        while let Some(row) = query.next()? {
+            coordinates.push([row.get(0)?, row.get(1)?]);
+            distances.push(row.get::<_, Option<f64>>(2)?);
+        }
+        let distances = distances.into_iter().collect::<Option<Vec<_>>>();
+        Ok(Ok(TripShape {
+            shape_id: shape_source_id.into(),
+            coordinates,
+            distances,
+        }))
+    }
+
+    fn stop_id(&self, source_id: &str) -> Result<Option<i64>, StorageError> {
+        Ok(self
+            .connection
+            .prepare_cached("SELECT id FROM stops WHERE source_id = ?1")?
+            .query_row([source_id], |row| row.get(0))
+            .optional()?)
+    }
+
+    fn route_id(&self, source_id: &str) -> Result<Option<i64>, StorageError> {
+        Ok(self
+            .connection
+            .prepare_cached("SELECT id FROM routes WHERE source_id = ?1")?
+            .query_row([source_id], |row| row.get(0))
+            .optional()?)
+    }
+
+    fn stop_by_id(&self, id: i64) -> Result<Stop, StorageError> {
+        Ok(self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT {STOP_COLUMNS} FROM stops AS s {STOP_JOIN} WHERE s.id = ?1"
+            ))?
+            .query_row([id], map_stop)?)
+    }
+
+    /// A stop plus its child platforms, for a station.
+    fn stop_set(&self, id: i64) -> Result<Vec<i64>, StorageError> {
+        let mut ids = vec![id];
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT id FROM stops WHERE parent_id = ?1")?;
+        for child in statement.query_map([id], |row| row.get(0))? {
+            ids.push(child?);
+        }
+        Ok(ids)
+    }
+
+    fn stop_ref_at(
+        &self,
+        trip_id: i64,
+        stop_sequence: u32,
+    ) -> Result<Option<StopRef>, StorageError> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT s.source_id, s.name, s.platform_code
+                 FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
+                 WHERE st.trip_id = ?1 AND st.stop_sequence = ?2",
+            )?
+            .query_row(params![trip_id, stop_sequence], |row| map_stop_ref(row, 0))
+            .optional()?)
+    }
+
+    /// Lines departing from any of `stops`, grouped by route, direction and headsign.
+    fn lines_at(&self, stops: &[i64]) -> Result<Vec<StopLine>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT p.route_id, p.direction_id, p.headsign, s.source_id, p.trip_count
+             FROM pattern_stops AS ps
+             JOIN patterns AS p ON p.id = ps.pattern_id
+             JOIN stops AS s ON s.id = ps.stop_id
+             WHERE ps.stop_id IN rarray(?1) AND ps.position < p.stop_count - 1",
+        )?;
+        type LineKey = (i64, Option<u8>, Option<String>);
+        let mut grouped: HashMap<LineKey, (BTreeSet<String>, u32)> = HashMap::new();
+        let mut rows = statement.query([id_array(stops)])?;
+        while let Some(row) = rows.next()? {
+            let entry = grouped
+                .entry((row.get(0)?, row.get(1)?, row.get(2)?))
+                .or_default();
+            entry.0.insert(row.get(3)?);
+            entry.1 += row.get::<_, u32>(4)?;
+        }
+        let mut routes = RouteCache::default();
+        let mut lines = grouped
+            .into_iter()
+            .map(
+                |((route_id, direction_id, headsign), (stop_ids, trip_count))| {
+                    Ok(StopLine {
+                        route: routes.get(self, route_id)?,
+                        direction_id,
+                        headsign,
+                        stop_ids: stop_ids.into_iter().map(Into::into).collect(),
+                        trip_count,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        lines.sort_by(|left, right| {
+            mode_rank(left.route.mode)
+                .cmp(&mode_rank(right.route.mode))
+                .then_with(|| {
+                    natural_cmp(
+                        left.route.short_name.as_deref().unwrap_or(""),
+                        right.route.short_name.as_deref().unwrap_or(""),
+                    )
+                })
+                .then_with(|| left.route.id.cmp(&right.route.id))
+                .then_with(|| left.direction_id.cmp(&right.direction_id))
+                .then_with(|| right.trip_count.cmp(&left.trip_count))
+        });
+        Ok(lines)
+    }
+}
+
+struct DepartureRow {
+    trip_id: i64,
+    stop_sequence: u32,
+    arrival_seconds: Option<u32>,
+    departure_at: Timestamp,
+    stop_headsign: Option<String>,
+    pickup: BoardingRule,
+    drop_off: BoardingRule,
+    trip: TripSummary,
+    route_id: i64,
+    first_sequence: u32,
+    last_sequence: u32,
+    stop: StopRef,
+    service_date: Date,
+}
+
+impl DepartureRow {
+    fn read(row: &Row<'_>, service_date: Date, day_start: Timestamp) -> rusqlite::Result<Self> {
+        let departure_seconds: u32 = row.get(3)?;
+        Ok(Self {
+            trip_id: row.get(0)?,
+            stop_sequence: row.get(1)?,
+            arrival_seconds: row.get(2)?,
+            departure_at: day_start + SignedDuration::from_secs(i64::from(departure_seconds)),
+            stop_headsign: row.get(4)?,
+            pickup: BoardingRule::from_gtfs(row.get(5)?),
+            drop_off: BoardingRule::from_gtfs(row.get(6)?),
+            trip: map_trip_summary(row, 7)?,
+            route_id: row.get(15)?,
+            first_sequence: row.get(16)?,
+            last_sequence: row.get(17)?,
+            stop: map_stop_ref(row, 18)?,
+            service_date,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RouteCache(HashMap<i64, RouteSummary>);
+
+impl RouteCache {
+    fn get(&mut self, store: &SqliteStore, id: i64) -> Result<RouteSummary, StorageError> {
+        if let Some(route) = self.0.get(&id) {
+            return Ok(route.clone());
+        }
+        let route = store
+            .connection
+            .prepare_cached(&format!(
+                "SELECT {ROUTE_COLUMNS} FROM routes AS r {ROUTE_JOIN} WHERE r.id = ?1"
+            ))?
+            .query_row([id], map_route_summary)?;
+        self.0.insert(id, route.clone());
+        Ok(route)
+    }
+}
+
+/// Cursor for the departure after (instant, trip, sequence).
+pub fn encode_departure_cursor(at: Timestamp, trip: &str, sequence: u32) -> String {
+    format!("{}_{sequence}_{trip}", at.as_second())
+}
+
+pub fn decode_departure_cursor(cursor: &str) -> Option<(Timestamp, String, u32)> {
+    let (seconds, rest) = cursor.split_once('_')?;
+    let (sequence, trip) = rest.split_once('_')?;
+    Some((
+        Timestamp::from_second(seconds.parse().ok()?).ok()?,
+        trip.to_owned(),
+        sequence.parse().ok()?,
+    ))
+}
+
+pub fn decode_route_trips_cursor(cursor: &str) -> Option<(u32, String)> {
+    let (seconds, trip) = cursor.split_once('_')?;
+    Some((seconds.parse().ok()?, trip.to_owned()))
+}
+
+fn id_array(ids: &[i64]) -> Rc<Vec<Value>> {
+    Rc::new(ids.iter().copied().map(Value::Integer).collect())
+}
+
+fn map_stop(row: &Row<'_>) -> rusqlite::Result<Stop> {
+    map_stop_at(row, 0)
+}
+
+fn map_stop_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Stop> {
+    let location_type: u8 = row.get(offset + 5)?;
+    Ok(Stop {
+        id: row.get::<_, String>(offset)?.into(),
+        name: row.get(offset + 1)?,
+        code: row.get(offset + 2)?,
+        latitude: row.get(offset + 3)?,
+        longitude: row.get(offset + 4)?,
+        location_type: LocationType::from_gtfs(location_type).unwrap_or_default(),
+        parent_id: row.get::<_, Option<String>>(offset + 6)?.map(Into::into),
+        platform_code: row.get(offset + 7)?,
+        wheelchair_boarding: gtfs_tristate(row.get(offset + 8)?),
+    })
+}
+
+fn map_stop_ref(row: &Row<'_>, offset: usize) -> rusqlite::Result<StopRef> {
+    Ok(StopRef {
+        id: row.get::<_, String>(offset)?.into(),
+        name: row.get(offset + 1)?,
+        platform_code: row.get(offset + 2)?,
+    })
+}
+
+fn map_route_summary(row: &Row<'_>) -> rusqlite::Result<RouteSummary> {
+    map_route_summary_at(row, 0)
+}
+
+fn map_route_summary_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<RouteSummary> {
+    let route_type: u16 = row.get(offset + 4)?;
+    Ok(RouteSummary {
+        id: row.get::<_, String>(offset)?.into(),
+        agency_id: row.get::<_, Option<String>>(offset + 1)?.map(Into::into),
+        short_name: row.get(offset + 2)?,
+        long_name: row.get(offset + 3)?,
+        mode: Mode::from_route_type(route_type),
+        route_type,
+        color: row.get(offset + 5)?,
+        text_color: row.get(offset + 6)?,
+    })
+}
+
+fn map_trip_summary(row: &Row<'_>, offset: usize) -> rusqlite::Result<TripSummary> {
+    Ok(TripSummary {
+        id: row.get::<_, String>(offset)?.into(),
+        realtime_id: row.get(offset + 1)?,
+        headsign: row.get(offset + 2)?,
+        short_name: row.get(offset + 3)?,
+        long_name: row.get(offset + 4)?,
+        direction_id: row.get(offset + 5)?,
+        wheelchair_accessible: gtfs_tristate(row.get(offset + 6)?),
+        bikes_allowed: gtfs_tristate(row.get(offset + 7)?),
+    })
+}
+
+fn map_agency(row: &Row<'_>) -> rusqlite::Result<Agency> {
+    map_agency_at(row, 0)
+}
+
+fn map_agency_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Agency> {
+    Ok(Agency {
+        id: row.get::<_, String>(offset)?.into(),
+        name: row.get(offset + 1)?,
+        url: row.get(offset + 2)?,
+        timezone: row.get(offset + 3)?,
+        phone: row.get(offset + 4)?,
+    })
+}
+
+fn mode_rank(mode: Mode) -> u8 {
+    match mode {
+        Mode::Rail => 0,
+        Mode::Metro => 1,
+        Mode::Tram => 2,
+        Mode::Bus | Mode::Trolleybus => 3,
+        Mode::Ferry => 4,
+        _ => 5,
+    }
+}
+
+/// Orders "2" before "10" and "N12" after "N2".
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    fn split(value: &str) -> (&str, Option<u64>, &str) {
+        let start = value
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(value.len());
+        let digits_end = value[start..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(value.len(), |end| start + end);
+        (
+            &value[..start],
+            value[start..digits_end].parse().ok(),
+            &value[digits_end..],
+        )
+    }
+    let (left_prefix, left_number, left_rest) = split(left);
+    let (right_prefix, right_number, right_rest) = split(right);
+    left_prefix
+        .cmp(right_prefix)
+        .then_with(|| left_number.cmp(&right_number))
+        .then_with(|| left_rest.cmp(right_rest))
+}
+
+fn fts_prefix_query(query: &str) -> Option<String> {
+    let terms: Vec<_> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(|term| format!("\"{term}\"*"))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+fn haversine_metres(from_lat: f64, from_lon: f64, to_lat: f64, to_lon: f64) -> f64 {
+    let latitude_delta = (to_lat - from_lat).to_radians();
+    let longitude_delta = (to_lon - from_lon).to_radians();
+    let a = (latitude_delta / 2.0).sin().powi(2)
+        + from_lat.to_radians().cos()
+            * to_lat.to_radians().cos()
+            * (longitude_delta / 2.0).sin().powi(2);
+    2.0 * EARTH_RADIUS_METRES * a.sqrt().asin()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order_compares_embedded_numbers() {
+        let mut names = vec!["10", "2", "N12", "N2", "1a", "1"];
+        names.sort_by(|left, right| natural_cmp(left, right));
+        assert_eq!(names, ["1", "1a", "2", "10", "N2", "N12"]);
+    }
+
+    #[test]
+    fn search_terms_are_quoted_prefixes() {
+        assert_eq!(
+            fts_prefix_query("Utrecht, C\"S").as_deref(),
+            Some(r#""Utrecht"* "C"* "S"*"#)
+        );
+        assert_eq!(fts_prefix_query(" -- "), None);
+    }
+
+    #[test]
+    fn departure_cursors_round_trip_trip_ids_with_separators() {
+        let at = Timestamp::from_second(1_791_025_661).unwrap();
+        let cursor = encode_departure_cursor(at, "trip_1_x", 7);
+        assert_eq!(
+            decode_departure_cursor(&cursor),
+            Some((at, "trip_1_x".to_owned(), 7))
+        );
+    }
+}

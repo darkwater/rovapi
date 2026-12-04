@@ -61,7 +61,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 feed_info = summary.feed_info,
                 agencies = summary.agencies,
                 stops = summary.stops,
-                stop_groups = summary.stop_groups,
+                patterns = summary.patterns,
                 routes = summary.routes,
                 calendars = summary.calendars,
                 calendar_dates = summary.calendar_dates,
@@ -103,7 +103,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 info!(
                     version = active.version.as_str(),
                     stops = summary.stops,
-                    stop_groups = summary.stop_groups,
+                    patterns = summary.patterns,
                     routes = summary.routes,
                     trips = summary.trips,
                     stop_times = summary.stop_times,
@@ -132,7 +132,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     info!(
                         version = active.version.as_str(),
                         stops = summary.stops,
-                        stop_groups = summary.stop_groups,
+                        patterns = summary.patterns,
                         routes = summary.routes,
                         trips = summary.trips,
                         stop_times = summary.stop_times,
@@ -186,7 +186,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 return Ok(());
             };
             let reader = SqliteReader::open(data_directory.database_path(&active.version)).await?;
-            let metadata = reader.schedule_metadata().await?;
+            let metadata = reader.run(|store| store.schedule_metadata()).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({

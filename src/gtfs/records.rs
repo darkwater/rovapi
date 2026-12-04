@@ -13,6 +13,8 @@ pub struct Agency {
     pub agency_name: String,
     pub agency_url: String,
     pub agency_timezone: String,
+    #[serde(default)]
+    pub agency_phone: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -32,6 +34,8 @@ pub struct Stop {
     pub parent_station: String,
     #[serde(default)]
     pub platform_code: String,
+    #[serde(default)]
+    pub wheelchair_boarding: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -43,7 +47,11 @@ pub struct Route {
     pub route_short_name: String,
     #[serde(default)]
     pub route_long_name: String,
+    #[serde(default)]
+    pub route_desc: String,
     pub route_type: u16,
+    #[serde(default)]
+    pub route_url: String,
     #[serde(default)]
     pub route_color: String,
     #[serde(default)]
@@ -55,14 +63,26 @@ pub struct Trip {
     pub route_id: String,
     pub service_id: String,
     pub trip_id: String,
+    /// OVapi extension: the identifier GTFS-Realtime and KV6 messages use.
+    #[serde(default)]
+    pub realtime_trip_id: String,
     #[serde(default)]
     pub trip_headsign: String,
     #[serde(default)]
     pub trip_short_name: String,
+    /// OVapi extension: product name such as "Intercity" or "R-net".
+    #[serde(default)]
+    pub trip_long_name: String,
     #[serde(default)]
     pub direction_id: Option<u8>,
     #[serde(default)]
+    pub block_id: String,
+    #[serde(default)]
     pub shape_id: String,
+    #[serde(default)]
+    pub wheelchair_accessible: Option<u8>,
+    #[serde(default)]
+    pub bikes_allowed: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -82,6 +102,8 @@ pub struct StopTime {
     pub drop_off_type: Option<u8>,
     #[serde(default)]
     pub timepoint: Option<u8>,
+    #[serde(default)]
+    pub shape_dist_traveled: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
