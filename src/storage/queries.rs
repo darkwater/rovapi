@@ -883,6 +883,23 @@ impl SqliteStore {
         Ok(found)
     }
 
+    /// For trains that change number on the way: `(train number, first stop
+    /// sequence, last stop sequence)` per part. Empty for other trips.
+    pub fn train_numbers(
+        &self,
+        trip_source_id: &str,
+    ) -> Result<Vec<(u32, u32, u32)>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT n.train_number, n.first_sequence, n.last_sequence
+             FROM train_numbers AS n JOIN trips AS t ON t.id = n.trip_id
+             WHERE t.source_id = ?1 ORDER BY n.first_sequence",
+        )?;
+        let rows = statement.query_map([trip_source_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// A trip's calls with the stop codes one operator uses for them, in
     /// order: `(stop sequence, codes)`.
     pub fn trip_call_codes(

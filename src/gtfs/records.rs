@@ -195,3 +195,13 @@ pub struct StopCode {
     pub data_owner: String,
     pub user_stop_code: String,
 }
+
+/// ROVAPI extension (`train_numbers.txt`): for trains that change number on
+/// the way, which train number applies to which stops.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct TrainNumber {
+    pub trip_id: String,
+    pub train_number: u32,
+    pub first_stop_sequence: u32,
+    pub last_stop_sequence: u32,
+}

@@ -109,6 +109,7 @@ impl Importer<'_> {
         self.stop_times(archive)?;
         self.transfers(archive)?;
         self.stop_codes(archive)?;
+        self.train_numbers(archive)?;
         self.phase("loaded GTFS files");
         self.derive_trip_patterns()?;
         self.phase("derived trip patterns");
@@ -465,6 +466,27 @@ impl Importer<'_> {
                 code.data_owner,
                 code.user_stop_code,
                 lookup(stops, "stop", &code.stop_id)?,
+            ])?;
+            Ok::<_, StorageError>(())
+        })?;
+        Ok(())
+    }
+
+    fn train_numbers<R: Read + Seek>(
+        &mut self,
+        archive: &mut GtfsArchive<R>,
+    ) -> Result<(), StorageError> {
+        let mut statement = self.transaction.prepare(
+            "INSERT INTO train_numbers(trip_id, train_number, first_sequence, last_sequence)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        let trips = &self.trips;
+        archive.visit_train_numbers(|number| {
+            statement.execute(params![
+                lookup(trips, "trip", &number.trip_id)?,
+                number.train_number,
+                number.first_stop_sequence,
+                number.last_stop_sequence,
             ])?;
             Ok::<_, StorageError>(())
         })?;

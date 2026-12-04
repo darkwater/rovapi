@@ -9,7 +9,7 @@ use rovapi_models::{
 
 use super::{
     PathParam, QueryParams, coordinate, limit, list_limit, path, query, run,
-    vehicles::{ScheduledCall, call_codes, call_realtime, stop_alerts},
+    vehicles::{ScheduledCall, call_codes, call_realtime, stop_alerts, train_numbers},
 };
 use crate::{
     error::ApiError,
@@ -169,7 +169,24 @@ pub(crate) async fn departures(
             .collect(),
     )
     .await?;
+    let numbers = train_numbers(
+        &state,
+        page.departures
+            .iter()
+            .map(|departure| {
+                (
+                    departure.trip.id.to_string(),
+                    departure.trip.realtime_id.clone(),
+                )
+            })
+            .collect(),
+    )
+    .await?;
+    merge_train_parts(&mut page.departures, &numbers);
     for departure in &mut page.departures {
+        let parts = numbers
+            .get(departure.trip.id.as_str())
+            .map(|parts| (parts.as_slice(), departure.stop_sequence));
         let placement = codes
             .get(departure.trip.id.as_str())
             .map(|calls| (calls, departure.stop_sequence));
@@ -182,9 +199,78 @@ pub(crate) async fn departures(
                 arrival: departure.arrival,
                 departure: departure.departure,
                 placement,
+                train_numbers: parts,
             },
         );
     }
     page.alerts = stop_alerts(&state, stop).await?;
     Ok(Json(page))
+}
+
+/// The train number of a rail departure at its stop, accounting for trains
+/// that change number on the way; `None` for other modes.
+fn train_number(
+    departure: &rovapi_models::Departure,
+    numbers: &std::collections::HashMap<String, Vec<(u32, u32, u32)>>,
+) -> Option<u32> {
+    let own: u32 = departure
+        .trip
+        .realtime_id
+        .as_deref()?
+        .strip_prefix("IFF:")?
+        .parse()
+        .ok()?;
+    let sequence = departure.stop_sequence;
+    Some(
+        numbers
+            .get(departure.trip.id.as_str())
+            .and_then(|parts| {
+                parts
+                    .iter()
+                    .rfind(|(_, first, last)| (*first..=*last).contains(&sequence))
+            })
+            .map_or(own, |(number, _, _)| *number),
+    )
+}
+
+/// Trains that couple or split appear in the rail timetable once per part,
+/// so the joint section would be listed twice. Rows with the same train
+/// number, platform and departure time are one train: keep the first and
+/// name both destinations ("Maastricht / Heerlen").
+fn merge_train_parts(
+    departures: &mut Vec<rovapi_models::Departure>,
+    numbers: &std::collections::HashMap<String, Vec<(u32, u32, u32)>>,
+) {
+    let mut kept: Vec<rovapi_models::Departure> = Vec::with_capacity(departures.len());
+    for departure in departures.drain(..) {
+        let key = train_number(&departure, numbers)
+            .map(|number| (number, departure.stop.id.clone(), departure.departure));
+        let twin = key.as_ref().and_then(|key| {
+            kept.iter_mut().find(|other| {
+                train_number(other, numbers)
+                    .map(|number| (number, other.stop.id.clone(), other.departure))
+                    .as_ref()
+                    == Some(key)
+            })
+        });
+        match twin {
+            Some(twin) => {
+                if let Some(headsign) = &departure.headsign
+                    && !twin
+                        .headsign
+                        .as_deref()
+                        .unwrap_or("")
+                        .split(" / ")
+                        .any(|existing| existing == headsign)
+                {
+                    twin.headsign = Some(match &twin.headsign {
+                        Some(existing) => format!("{existing} / {headsign}"),
+                        None => headsign.clone(),
+                    });
+                }
+            }
+            None => kept.push(departure),
+        }
+    }
+    *departures = kept;
 }

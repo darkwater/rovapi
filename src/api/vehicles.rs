@@ -26,6 +26,9 @@ use crate::{
 /// A trip's calls with the operator's stop codes: `(stop sequence, codes)`.
 pub(crate) type CallCodes = Vec<(u32, Vec<String>)>;
 
+/// A train's number per stop range: `(train number, first sequence, last sequence)`.
+pub(crate) type TrainParts = [(u32, u32, u32)];
+
 /// Realtime data for a scheduled call of the run `realtime_id` on
 /// `service_date`, if that run has been reported. With the trip's calls and
 /// this call's stop sequence, it also says where the vehicle is relative to
@@ -40,13 +43,27 @@ pub(crate) struct ScheduledCall<'a> {
     pub departure: Option<Timestamp>,
     /// The trip's calls with operator stop codes, and this call's sequence.
     pub placement: Option<(&'a CallCodes, u32)>,
+    /// For trains that change number on the way: the numbers per stop range,
+    /// and this call's sequence.
+    pub train_numbers: Option<(&'a TrainParts, u32)>,
 }
 
 pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option<CallRealtime> {
     let realtime = state.realtime.as_ref()?;
     let realtime_id = call.realtime_id?;
     if let Some(number) = realtime_id.strip_prefix("IFF:") {
-        return train_realtime(realtime, number.parse().ok()?, &call);
+        let mut number: u32 = number.parse().ok()?;
+        if let Some((parts, sequence)) = call.train_numbers {
+            // The last part wins where parts overlap at the change station:
+            // that is the number departing from there.
+            if let Some((part, _, _)) = parts
+                .iter()
+                .rfind(|(_, first, last)| (*first..=*last).contains(&sequence))
+            {
+                number = *part;
+            }
+        }
+        return train_realtime(realtime, number, &call);
     }
     let ScheduledCall {
         service_date,
@@ -362,6 +379,42 @@ pub(crate) async fn all_alerts(State(state): super::State) -> Result<Json<Vec<Al
     Ok(Json(
         run(&state, move |store, _| alerts(store, realtime)).await?,
     ))
+}
+
+/// Train number ranges of trains that change number on the way, keyed by
+/// trip ID. Only trains (`IFF:` realtime IDs) are looked up.
+pub(crate) async fn train_numbers(
+    state: &AppState,
+    trips: Vec<(String, Option<String>)>,
+) -> Result<std::collections::HashMap<String, Vec<(u32, u32, u32)>>, ApiError> {
+    if state.realtime.is_none() {
+        return Ok(Default::default());
+    }
+    let wanted: Vec<String> = trips
+        .into_iter()
+        .filter(|(_, realtime_id)| {
+            realtime_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("IFF:"))
+        })
+        .map(|(trip, _)| trip)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Default::default());
+    }
+    run(state, move |store, _| {
+        let mut found = std::collections::HashMap::new();
+        for trip in wanted {
+            let parts = store.train_numbers(&trip)?;
+            if !parts.is_empty() {
+                found.insert(trip, parts);
+            }
+        }
+        Ok(found)
+    })
+    .await
 }
 
 /// Fetches the call codes of reported trips, keyed by trip ID.

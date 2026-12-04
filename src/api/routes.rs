@@ -79,6 +79,7 @@ pub(crate) async fn trips(
                     arrival: trip.last_arrival,
                     departure: trip.first_departure,
                     placement: None,
+                    train_numbers: None,
                 },
             );
         }

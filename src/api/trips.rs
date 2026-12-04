@@ -3,7 +3,7 @@ use rovapi_models::{TripDetails, TripQuery, TripShape};
 
 use super::{
     PathParam, QueryParams, path, query, run,
-    vehicles::{ScheduledCall, call_codes, call_realtime},
+    vehicles::{ScheduledCall, call_codes, call_realtime, train_numbers},
 };
 use crate::error::ApiError;
 
@@ -28,6 +28,12 @@ pub(crate) async fn details(
         )
         .await?;
         let calls = codes.get(trip.trip.id.as_str());
+        let parts = train_numbers(
+            &state,
+            vec![(trip.trip.id.to_string(), trip.trip.realtime_id.clone())],
+        )
+        .await?;
+        let parts = parts.get(trip.trip.id.as_str());
         for call in &mut trip.calls {
             call.realtime = call_realtime(
                 &state,
@@ -38,6 +44,7 @@ pub(crate) async fn details(
                     arrival: call.arrival,
                     departure: call.departure,
                     placement: calls.map(|calls| (calls, call.stop_sequence)),
+                    train_numbers: parts.map(|parts| (parts.as_slice(), call.stop_sequence)),
                 },
             );
         }

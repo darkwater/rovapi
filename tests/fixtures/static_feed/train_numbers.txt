@@ -1,0 +1,3 @@
+trip_id,train_number,first_stop_sequence,last_stop_sequence
+train-3052,3052,1,1
+train-3052,3552,2,2

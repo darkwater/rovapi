@@ -170,6 +170,7 @@ pub struct FeedBuilder {
     shapes: Table,
     calendar_dates: Table,
     stop_codes: Table,
+    train_numbers: Table,
     quays: HashMap<String, (String, StopRow)>,
     stop_places: HashMap<String, StopRow>,
     assignments: HashMap<(String, String), String>,
@@ -318,6 +319,15 @@ impl FeedBuilder {
             stop_codes: table(
                 "stop_codes.txt",
                 &["stop_id", "data_owner", "user_stop_code"],
+            )?,
+            train_numbers: table(
+                "train_numbers.txt",
+                &[
+                    "trip_id",
+                    "train_number",
+                    "first_stop_sequence",
+                    "last_stop_sequence",
+                ],
             )?,
             directory,
             quays,
@@ -699,6 +709,28 @@ impl FeedBuilder {
             self.summary.trips += 1;
             self.summary.rail_services += 1;
 
+            // Trains that change number on the way (e.g. 3182 continuing as
+            // 3582): which number applies to which stops. The ranges in IFF
+            // count all calls; translate them to stop sequences.
+            if service.train_numbers.len() > 1 {
+                for (number, range) in &service.train_numbers {
+                    let sequences: Vec<usize> = stops
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, index)| range.contains(index))
+                        .map(|(sequence, _)| sequence + 1)
+                        .collect();
+                    if let (Some(first), Some(last)) = (sequences.first(), sequences.last()) {
+                        self.train_numbers.row([
+                            trip_id.as_str(),
+                            &number.to_string(),
+                            &first.to_string(),
+                            &last.to_string(),
+                        ])?;
+                    }
+                }
+            }
+
             for (sequence, &index) in stops.iter().enumerate() {
                 let call = &service.calls[index];
                 let track = call
@@ -950,6 +982,7 @@ impl FeedBuilder {
             self.shapes,
             self.calendar_dates,
             self.stop_codes,
+            self.train_numbers,
             stops,
             feed_info,
         ];

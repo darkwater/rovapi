@@ -113,7 +113,7 @@ async fn fixture_app_with(
         .import_and_activate(&version, fixture_zip(&fixture), ImportLimits::default())
         .unwrap();
     assert_eq!(summary.stops, 10);
-    assert_eq!(summary.stop_times, 9);
+    assert_eq!(summary.stop_times, 11);
     assert_eq!(summary.patterns, 3);
     assert_eq!(summary.transfers, 1);
     assert_eq!(data.active().unwrap(), Some(active));
@@ -784,16 +784,24 @@ async fn trains_get_platforms_delays_and_skipped_stops_from_infoplus() {
             cancelled,
             extra: false,
         };
-    realtime.apply_train_runs([TrainRun {
-        train_number: 3052,
-        date: saturday,
-        cancelled: false,
-        stops: vec![
-            stop("ut", Some("2026-10-03T14:13:00Z"), None, false),
-            stop("asd", None, Some("2026-10-03T14:36:00Z"), true),
-        ],
-        timestamp: at("2026-10-03T14:05:00Z"),
-    }]);
+    // The train continues as 3552 after Utrecht (see train_numbers.txt);
+    // NS reports the Amsterdam stop under that number.
+    realtime.apply_train_runs([
+        TrainRun {
+            train_number: 3052,
+            date: saturday,
+            cancelled: false,
+            stops: vec![stop("ut", Some("2026-10-03T14:13:00Z"), None, false)],
+            timestamp: at("2026-10-03T14:05:00Z"),
+        },
+        TrainRun {
+            train_number: 3552,
+            date: saturday,
+            cancelled: false,
+            stops: vec![stop("asd", None, Some("2026-10-03T14:36:00Z"), true)],
+            timestamp: at("2026-10-03T14:05:00Z"),
+        },
+    ]);
     let app = fixture_app_with(&temporary, Some(realtime)).await;
 
     let page: DeparturesPage = json(
@@ -803,6 +811,15 @@ async fn trains_get_platforms_delays_and_skipped_stops_from_infoplus() {
     .await;
     let train = &page.departures[0];
     assert_eq!(train.trip.short_name.as_deref(), Some("3052"));
+    // Both parts of the train leave together: one row, both destinations.
+    assert_ne!(
+        page.departures.get(1).map(|d| d.departure),
+        Some(train.departure)
+    );
+    assert_eq!(
+        train.headsign.as_deref(),
+        Some("Amsterdam Centraal / Zaandam")
+    );
     assert_eq!(train.stop.platform_code.as_deref(), Some("5"));
     let live = train.realtime.as_ref().unwrap();
     assert_eq!(live.delay_seconds, Some(240));

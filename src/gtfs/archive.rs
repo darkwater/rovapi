@@ -9,7 +9,7 @@ use zip::ZipArchive;
 
 use super::{
     Agency, Calendar, CalendarDate, FeedInfo, Route, ShapePoint, Stop, StopCode, StopTime,
-    Transfer, Trip,
+    TrainNumber, Transfer, Trip,
 };
 
 const REQUIRED_FILES: &[&str] = &[
@@ -159,6 +159,17 @@ impl<R: Read + Seek> GtfsArchive<R> {
         E: From<GtfsError>,
     {
         self.visit_optional_file("stop_codes.txt", visitor)
+    }
+
+    /// ROVAPI extension: train numbers per stop range of a trip.
+    pub fn visit_train_numbers<E>(
+        &mut self,
+        visitor: impl FnMut(TrainNumber) -> Result<(), E>,
+    ) -> Result<u64, E>
+    where
+        E: From<GtfsError>,
+    {
+        self.visit_optional_file("train_numbers.txt", visitor)
     }
 
     pub fn visit_feed_info<E>(

@@ -182,6 +182,16 @@ CREATE TABLE stop_times (
     PRIMARY KEY (trip_id, stop_sequence)
 ) STRICT, WITHOUT ROWID;
 
+-- Trains that change number on the way: the number per range of stops.
+CREATE TABLE train_numbers (
+    trip_id         INTEGER NOT NULL REFERENCES trips(id),
+    train_number    INTEGER NOT NULL,
+    first_sequence  INTEGER NOT NULL,
+    last_sequence   INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX train_numbers_by_trip ON train_numbers(trip_id);
+
 CREATE TABLE transfers (
     from_stop_id      INTEGER REFERENCES stops(id),
     to_stop_id        INTEGER REFERENCES stops(id),
