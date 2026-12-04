@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation,
+    infoplus::{TrainDeparture, TrainPosition, TrainRun},
     kv15::{Kv15Change, MessageKey, StopMessage},
 };
 
@@ -149,6 +150,12 @@ struct Inner {
     vehicles: HashMap<VehicleKey, VehicleStatus>,
     sources: HashMap<String, SourceStatus>,
     messages: HashMap<MessageKey, StopMessage>,
+    /// NS InfoPlus departures by (train or run number, date, station code).
+    train_departures: HashMap<(u32, Date, String), TrainDeparture>,
+    /// NS InfoPlus runs by (train number, date).
+    train_runs: HashMap<(u32, Date), TrainRun>,
+    /// Latest position per train number.
+    train_positions: HashMap<u32, TrainPosition>,
 }
 
 /// What survives a restart: state that is only sent when it changes.
@@ -195,6 +202,92 @@ impl RealtimeState {
         for event in events {
             inner.apply_kv6(event);
         }
+    }
+
+    pub fn apply_train_departures(&self, departures: impl IntoIterator<Item = TrainDeparture>) {
+        let mut inner = self.write();
+        for departure in departures {
+            let mut numbers = vec![departure.run_id, departure.train_number];
+            numbers.dedup();
+            for number in numbers {
+                let key = (number, departure.date, departure.station.clone());
+                if inner
+                    .train_departures
+                    .get(&key)
+                    .is_none_or(|known| known.timestamp <= departure.timestamp)
+                {
+                    inner.train_departures.insert(key, departure.clone());
+                }
+            }
+        }
+    }
+
+    pub fn apply_train_runs(&self, runs: impl IntoIterator<Item = TrainRun>) {
+        let mut inner = self.write();
+        for run in runs {
+            let key = (run.train_number, run.date);
+            if inner
+                .train_runs
+                .get(&key)
+                .is_none_or(|known| known.timestamp <= run.timestamp)
+            {
+                inner.train_runs.insert(key, run);
+            }
+        }
+    }
+
+    pub fn apply_train_positions(&self, positions: impl IntoIterator<Item = TrainPosition>) {
+        let mut inner = self.write();
+        for position in positions {
+            if inner
+                .train_positions
+                .get(&position.train_number)
+                .is_none_or(|known| known.timestamp <= position.timestamp)
+            {
+                inner
+                    .train_positions
+                    .insert(position.train_number, position);
+            }
+        }
+    }
+
+    /// A train's departure from a station (lowercase IFF station code).
+    pub fn train_departure(
+        &self,
+        number: u32,
+        date: Date,
+        station: &str,
+    ) -> Option<TrainDeparture> {
+        self.read()
+            .train_departures
+            .get(&(number, date, station.to_owned()))
+            .cloned()
+    }
+
+    pub fn train_run(&self, number: u32, date: Date) -> Option<TrainRun> {
+        self.read().train_runs.get(&(number, date)).cloned()
+    }
+
+    pub fn train_position(&self, number: u32) -> Option<TrainPosition> {
+        self.read().train_positions.get(&number).cloned()
+    }
+
+    /// Trains with a position inside the rectangle.
+    pub fn train_positions_in_rect(
+        &self,
+        (min_latitude, min_longitude): (f64, f64),
+        (max_latitude, max_longitude): (f64, f64),
+    ) -> Vec<TrainPosition> {
+        self.read()
+            .train_positions
+            .values()
+            .filter(|train| {
+                let (latitude, longitude) = train.position;
+                (min_latitude..=max_latitude).contains(&latitude)
+                    && (min_longitude..=max_longitude).contains(&longitude)
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn apply_kv15(&self, changes: impl IntoIterator<Item = Kv15Change>) {
@@ -333,7 +426,10 @@ impl RealtimeState {
 
     pub fn counts(&self) -> (usize, usize) {
         let inner = self.read();
-        (inner.journeys.len(), inner.vehicles.len())
+        (
+            inner.journeys.len() + inner.train_runs.len(),
+            inner.vehicles.len() + inner.train_positions.len(),
+        )
     }
 
     /// Forgets vehicles and journeys that have been silent for long.
@@ -350,6 +446,15 @@ impl RealtimeState {
             };
             now.duration_since(journey.observed_at) < keep
         });
+        inner.train_departures.retain(|_, departure| {
+            now.duration_since(departure.timestamp) < FORGET_CHANGED_JOURNEY_AFTER
+        });
+        inner
+            .train_runs
+            .retain(|_, run| now.duration_since(run.timestamp) < FORGET_CHANGED_JOURNEY_AFTER);
+        inner
+            .train_positions
+            .retain(|_, train| now.duration_since(train.timestamp) < FORGET_VEHICLE_AFTER);
         inner.messages.retain(|_, message| match message.ends_at {
             Some(end) => end > now,
             None => message

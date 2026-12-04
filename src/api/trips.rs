@@ -3,7 +3,7 @@ use rovapi_models::{TripDetails, TripQuery, TripShape};
 
 use super::{
     PathParam, QueryParams, path, query, run,
-    vehicles::{call_codes, call_realtime},
+    vehicles::{ScheduledCall, call_codes, call_realtime},
 };
 use crate::error::ApiError;
 
@@ -31,11 +31,14 @@ pub(crate) async fn details(
         for call in &mut trip.calls {
             call.realtime = call_realtime(
                 &state,
-                trip.trip.realtime_id.as_deref(),
-                date,
-                call.arrival,
-                call.departure,
-                calls.map(|calls| (calls, call.stop_sequence)),
+                ScheduledCall {
+                    realtime_id: trip.trip.realtime_id.as_deref(),
+                    service_date: date,
+                    stop_id: Some(call.stop.id.as_str()),
+                    arrival: call.arrival,
+                    departure: call.departure,
+                    placement: calls.map(|calls| (calls, call.stop_sequence)),
+                },
             );
         }
     }

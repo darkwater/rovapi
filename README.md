@@ -214,7 +214,17 @@ stops. Operators refer to stops by their own codes, which the stop register
 maps to our stops. A BISON journey (`operator:line:journey` on an operating day) is the GTFS
 trip with that `realtime_id` on the same service date, which matches over 98%
 of reporting vehicles with a current schedule. Bus, tram and metro operators
-are covered; trains (NS InfoPlus) are not yet.
+are covered this way.
+
+Trains come from a second stream, NS InfoPlus
+(`tcp://pubsub.besteffort.ndovloket.nl:7664`, `ROVAPI_INFOPLUS_ENDPOINT`,
+`off` to disable): departures per station (DVS), whole runs (RIT) and train
+positions. A train is matched by train number and date. For trains the
+`realtime` object adds the actual `platform` (and `platform_changed`), the
+train's `composition` (rolling-stock units with their number of carriages),
+NS's change notices and travel tips, and marks stations the train no longer
+calls at as skipped. Train positions appear among the vehicles as
+`NS:{train number}`.
 
 Departures, route trips and dated trip calls carry a `realtime` object when the
 run has been reported: delay, expected arrival and departure, cancellation,

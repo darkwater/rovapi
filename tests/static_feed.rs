@@ -112,9 +112,9 @@ async fn fixture_app_with(
     let (active, summary) = data
         .import_and_activate(&version, fixture_zip(&fixture), ImportLimits::default())
         .unwrap();
-    assert_eq!(summary.stops, 6);
-    assert_eq!(summary.stop_times, 7);
-    assert_eq!(summary.patterns, 2);
+    assert_eq!(summary.stops, 10);
+    assert_eq!(summary.stop_times, 9);
+    assert_eq!(summary.patterns, 3);
     assert_eq!(summary.transfers, 1);
     assert_eq!(data.active().unwrap(), Some(active));
     let reader = SqliteReader::open(data.database_path(&version))
@@ -436,9 +436,9 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
     let ids: Vec<_> = nearby.iter().map(|s| s.stop.stop.id.as_str()).collect();
     // bus-north is only an arrival stop and bus-north-opposite is unused, so
     // neither is useful to board at.
-    assert_eq!(ids, ["platform-b", "platform-a"]);
+    assert_eq!(ids, ["platform-b", "NL:S:ut:5", "platform-a"]);
     assert!(nearby[0].distance_metres < nearby[1].distance_metres);
-    assert_eq!(nearby[1].stop.lines.as_ref().unwrap().len(), 2);
+    assert_eq!(nearby[2].stop.lines.as_ref().unwrap().len(), 2);
 
     let rect: StopsInRect = json(
         &app,
@@ -447,7 +447,7 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
     .await;
     assert_eq!(
         rect.stops.len(),
-        5,
+        9,
         "the (0, 0) placeholder has no position"
     );
     assert!(!rect.truncated);
@@ -734,4 +734,94 @@ async fn calls_are_placed_skipped_and_alerted_from_stop_codes() {
     assert!(platform.alerts.is_empty());
     let all: Vec<Alert> = json(&app, "/alerts").await;
     assert_eq!(all.len(), 1);
+}
+
+#[tokio::test]
+async fn trains_get_platforms_delays_and_skipped_stops_from_infoplus() {
+    use rovapi::realtime::infoplus::{TrainChange, TrainDeparture, TrainRun, TrainStop, TrainUnit};
+    let temporary = TemporaryDirectory::new();
+    let realtime = Arc::new(RealtimeState::new());
+    let saturday = date(2026, 10, 3);
+    realtime.apply_train_departures([TrainDeparture {
+        train_number: 3052,
+        run_id: 3052,
+        date: saturday,
+        station: "ut".to_owned(),
+        planned_departure: Some(at("2026-10-03T14:09:00Z")),
+        actual_departure: Some(at("2026-10-03T14:13:00Z")),
+        delay_seconds: Some(240),
+        planned_track: Some("5".to_owned()),
+        actual_track: Some("7".to_owned()),
+        planned_destination: Some("Amsterdam Centraal".to_owned()),
+        actual_destination: Some("Amsterdam Centraal".to_owned()),
+        train_type: Some("IC".to_owned()),
+        operator: Some("NS".to_owned()),
+        cancelled: false,
+        do_not_board: false,
+        changes: vec![TrainChange {
+            code: 20,
+            text: Some("Gewijzigd vertrekspoor".to_owned()),
+        }],
+        tips: Vec::new(),
+        units: vec![TrainUnit {
+            kind: "VIRM".to_owned(),
+            designation: Some("6".to_owned()),
+            length_m: Some(162),
+            number: Some("8616".to_owned()),
+            destination: Some("Amsterdam Centraal".to_owned()),
+        }],
+        timestamp: at("2026-10-03T14:05:00Z"),
+    }]);
+    let stop =
+        |station: &str, departure: Option<&str>, arrival: Option<&str>, cancelled| TrainStop {
+            station: station.to_owned(),
+            planned_arrival: arrival.map(at),
+            actual_arrival: arrival.map(at),
+            planned_departure: departure.map(at),
+            actual_departure: departure.map(at),
+            planned_track: None,
+            actual_track: None,
+            cancelled,
+            extra: false,
+        };
+    realtime.apply_train_runs([TrainRun {
+        train_number: 3052,
+        date: saturday,
+        cancelled: false,
+        stops: vec![
+            stop("ut", Some("2026-10-03T14:13:00Z"), None, false),
+            stop("asd", None, Some("2026-10-03T14:36:00Z"), true),
+        ],
+        timestamp: at("2026-10-03T14:05:00Z"),
+    }]);
+    let app = fixture_app_with(&temporary, Some(realtime)).await;
+
+    let page: DeparturesPage = json(
+        &app,
+        "/stops/NL:S:ut/departures?from=2026-10-03T16:00:00%2B02:00",
+    )
+    .await;
+    let train = &page.departures[0];
+    assert_eq!(train.trip.short_name.as_deref(), Some("3052"));
+    assert_eq!(train.stop.platform_code.as_deref(), Some("5"));
+    let live = train.realtime.as_ref().unwrap();
+    assert_eq!(live.delay_seconds, Some(240));
+    assert_eq!(live.expected_departure, Some(at("2026-10-03T14:13:00Z")));
+    assert_eq!(live.platform.as_deref(), Some("7"));
+    assert!(live.platform_changed);
+    assert_eq!(live.composition[0].kind, "VIRM");
+    assert_eq!(live.messages, ["Gewijzigd vertrekspoor"]);
+
+    let trip: TripDetails = json(&app, "/trips/train-3052?date=2026-10-03").await;
+    let arrival = trip.calls[1].realtime.as_ref().unwrap();
+    assert_eq!(arrival.status, Some(CallStatus::Skipped));
+    assert_eq!(arrival.expected_arrival, None);
+
+    // Another day of the same train has no realtime data.
+    let page: DeparturesPage = json(
+        &app,
+        "/stops/NL:S:ut/departures?from=2026-10-05T16:00:00%2B02:00",
+    )
+    .await;
+    assert!(page.departures[0].realtime.is_none());
 }

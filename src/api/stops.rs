@@ -9,7 +9,7 @@ use rovapi_models::{
 
 use super::{
     PathParam, QueryParams, coordinate, limit, list_limit, path, query, run,
-    vehicles::{call_codes, call_realtime, stop_alerts},
+    vehicles::{ScheduledCall, call_codes, call_realtime, stop_alerts},
 };
 use crate::{
     error::ApiError,
@@ -175,11 +175,14 @@ pub(crate) async fn departures(
             .map(|calls| (calls, departure.stop_sequence));
         departure.realtime = call_realtime(
             &state,
-            departure.trip.realtime_id.as_deref(),
-            departure.service_date,
-            departure.arrival,
-            departure.departure,
-            placement,
+            ScheduledCall {
+                realtime_id: departure.trip.realtime_id.as_deref(),
+                service_date: departure.service_date,
+                stop_id: Some(departure.stop.id.as_str()),
+                arrival: departure.arrival,
+                departure: departure.departure,
+                placement,
+            },
         );
     }
     page.alerts = stop_alerts(&state, stop).await?;

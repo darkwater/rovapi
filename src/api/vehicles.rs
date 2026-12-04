@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use axum::{Json, extract::State};
 use jiff::{Timestamp, civil::Date};
 use rovapi_models::{
-    Alert, CallRealtime, CallStatus, RealtimeSource, RealtimeStatus, RectQuery, StopId,
+    Alert, CallRealtime, CallStatus, RealtimeSource, RealtimeStatus, RectQuery, StopId, TrainUnit,
     TripProgress, Vehicle, VehicleActivity, VehicleTrip,
 };
 
@@ -30,18 +30,32 @@ pub(crate) type CallCodes = Vec<(u32, Vec<String>)>;
 /// `service_date`, if that run has been reported. With the trip's calls and
 /// this call's stop sequence, it also says where the vehicle is relative to
 /// the call.
-pub(crate) fn call_realtime(
-    state: &AppState,
-    realtime_id: Option<&str>,
-    service_date: Date,
-    scheduled_arrival: Option<Timestamp>,
-    scheduled_departure: Option<Timestamp>,
-    placement: Option<(&CallCodes, u32)>,
-) -> Option<CallRealtime> {
-    let journey = state
-        .realtime
-        .as_ref()?
-        .journey_by_realtime_id(realtime_id?, service_date)?;
+/// One scheduled call to merge realtime data into.
+pub(crate) struct ScheduledCall<'a> {
+    pub realtime_id: Option<&'a str>,
+    pub service_date: Date,
+    /// The stop, for trains to find the station; `None` for a whole trip.
+    pub stop_id: Option<&'a str>,
+    pub arrival: Option<Timestamp>,
+    pub departure: Option<Timestamp>,
+    /// The trip's calls with operator stop codes, and this call's sequence.
+    pub placement: Option<(&'a CallCodes, u32)>,
+}
+
+pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option<CallRealtime> {
+    let realtime = state.realtime.as_ref()?;
+    let realtime_id = call.realtime_id?;
+    if let Some(number) = realtime_id.strip_prefix("IFF:") {
+        return train_realtime(realtime, number.parse().ok()?, &call);
+    }
+    let ScheduledCall {
+        service_date,
+        arrival: scheduled_arrival,
+        departure: scheduled_departure,
+        placement,
+        ..
+    } = call;
+    let journey = realtime.journey_by_realtime_id(realtime_id, service_date)?;
     let visits = placement.map(|(calls, sequence)| (visits(calls), sequence));
     let this_call = visits.as_ref().and_then(|(visits, sequence)| {
         visits
@@ -79,7 +93,147 @@ pub(crate) fn call_realtime(
         observed_at: journey.observed_at,
         status,
         messages,
+        platform: None,
+        platform_changed: false,
+        composition: Vec::new(),
     })
+}
+
+/// Realtime data for a train call from NS InfoPlus: the departure at that
+/// station (DVS) and the whole run (RIT).
+fn train_realtime(
+    realtime: &RealtimeState,
+    number: u32,
+    call: &ScheduledCall<'_>,
+) -> Option<CallRealtime> {
+    let station = call.stop_id.and_then(rail_station);
+    let departure =
+        station.and_then(|station| realtime.train_departure(number, call.service_date, station));
+    let run = realtime.train_run(number, call.service_date);
+    let stop = station.and_then(|station| {
+        run.as_ref()?
+            .stops
+            .iter()
+            .find(|stop| stop.station == station)
+            .cloned()
+    });
+    if departure.is_none() && run.is_none() {
+        return None;
+    }
+    let now = Timestamp::now();
+    let delay_seconds = departure
+        .as_ref()
+        .and_then(|departure| departure.delay_seconds)
+        .or_else(|| {
+            let stop = stop.as_ref()?;
+            let (planned, actual) = stop
+                .planned_departure
+                .zip(stop.actual_departure)
+                .or(stop.planned_arrival.zip(stop.actual_arrival))?;
+            i32::try_from(actual.duration_since(planned).as_secs()).ok()
+        });
+    let shift = |time: Option<Timestamp>| {
+        Some(time? + jiff::SignedDuration::from_secs(i64::from(delay_seconds?)))
+    };
+    let skipped = stop.as_ref().is_some_and(|stop| stop.cancelled);
+    let expected_departure = departure
+        .as_ref()
+        .and_then(|departure| departure.actual_departure)
+        .or_else(|| stop.as_ref().and_then(|stop| stop.actual_departure))
+        .or_else(|| shift(call.departure));
+    let expected_arrival = stop
+        .as_ref()
+        .and_then(|stop| stop.actual_arrival)
+        .or_else(|| shift(call.arrival));
+    let (planned_track, actual_track) = match (&departure, &stop) {
+        (Some(departure), _) => (
+            departure.planned_track.clone(),
+            departure.actual_track.clone(),
+        ),
+        (None, Some(stop)) => (stop.planned_track.clone(), stop.actual_track.clone()),
+        (None, None) => (None, None),
+    };
+    let progress = match &run {
+        Some(run)
+            if run
+                .stops
+                .last()
+                .and_then(|stop| stop.actual_arrival)
+                .is_some_and(|at| at < now) =>
+        {
+            TripProgress::Finished
+        }
+        Some(run)
+            if run
+                .stops
+                .first()
+                .and_then(|stop| stop.actual_departure.or(stop.planned_departure))
+                .is_some_and(|at| at < now) =>
+        {
+            TripProgress::Underway
+        }
+        _ => TripProgress::NotStarted,
+    };
+    let mut messages: Vec<String> = Vec::new();
+    if let Some(departure) = &departure {
+        for text in departure
+            .changes
+            .iter()
+            .filter_map(|change| change.text.clone())
+            .chain(departure.tips.iter().cloned())
+        {
+            if !messages.contains(&text) {
+                messages.push(text);
+            }
+        }
+    }
+    let observed_at = departure
+        .as_ref()
+        .map(|departure| departure.timestamp)
+        .into_iter()
+        .chain(run.as_ref().map(|run| run.timestamp))
+        .max()?;
+    Some(CallRealtime {
+        delay_seconds,
+        expected_arrival: (!skipped).then_some(expected_arrival).flatten(),
+        expected_departure: (!skipped).then_some(expected_departure).flatten(),
+        cancelled: departure
+            .as_ref()
+            .is_some_and(|departure| departure.cancelled)
+            || run.as_ref().is_some_and(|run| run.cancelled),
+        progress,
+        vehicle_id: realtime
+            .train_position(number)
+            .map(|_| format!("NS:{number}").into()),
+        observed_at,
+        status: skipped.then_some(CallStatus::Skipped),
+        messages,
+        platform_changed: actual_track.is_some() && actual_track != planned_track,
+        platform: actual_track.or(planned_track),
+        composition: departure
+            .map(|departure| {
+                departure
+                    .units
+                    .into_iter()
+                    .map(|unit| TrainUnit {
+                        kind: unit.kind,
+                        designation: unit.designation,
+                        length_metres: unit.length_m,
+                        destination: unit.destination,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// The lowercase IFF station code of a rail stop ID: `NL:S:ut:5` or
+/// `IFF:hgv:1` → `ut`, `hgv`.
+fn rail_station(stop_id: &str) -> Option<&str> {
+    let rest = stop_id
+        .strip_prefix("NL:S:")
+        .or_else(|| stop_id.strip_prefix("IFF:"))?;
+    rest.split(':').next().filter(|code| !code.is_empty())
 }
 
 /// Each call with the `(stop code, visit number)` pairs that identify it in
@@ -261,10 +415,16 @@ pub(crate) async fn in_rect(
             "minimum bounds must not exceed maximum bounds",
         ));
     }
-    let mut vehicles = realtime(&state)?.vehicles_in_rect(min, max);
+    let realtime = realtime(&state)?;
+    let mut vehicles = realtime.vehicles_in_rect(min, max);
     vehicles.sort_by(|left, right| left.0.cmp(&right.0));
     vehicles.truncate(params.limit);
-    Ok(Json(describe(&state, vehicles).await?))
+    let mut trains = realtime.train_positions_in_rect(min, max);
+    trains.sort_by_key(|train| train.train_number);
+    trains.truncate(params.limit.saturating_sub(vehicles.len()));
+    let mut described = describe(&state, vehicles).await?;
+    described.extend(describe_trains(&state, trains).await?);
+    Ok(Json(described))
 }
 
 pub(crate) async fn details(
@@ -274,6 +434,16 @@ pub(crate) async fn details(
     let id = path(id)?;
     let key = VehicleKey::parse(&id)
         .ok_or_else(|| ApiError::bad_request("vehicle IDs look like GVB:2090"))?;
+    if key.data_owner == TRAIN_OPERATOR {
+        let train = realtime(&state)?
+            .train_position(key.number)
+            .ok_or_else(|| ApiError::not_found("train has not reported recently"))?;
+        return describe_trains(&state, vec![train])
+            .await?
+            .pop()
+            .map(Json)
+            .ok_or_else(|| ApiError::not_found("train has not reported recently"));
+    }
     let vehicle = realtime(&state)?
         .vehicle(&key)
         .ok_or_else(|| ApiError::not_found("vehicle has not reported recently"))?;
@@ -308,6 +478,97 @@ pub(crate) async fn status(State(state): super::State) -> Json<RealtimeStatus> {
             })
             .collect(),
     })
+}
+
+/// Train positions are listed as vehicles of this pseudo-operator, numbered by
+/// train number (`NS:4350`).
+const TRAIN_OPERATOR: &str = "NS";
+
+/// Joins train positions with their scheduled trips: the train number on
+/// today's or, for trains running past midnight, yesterday's service date.
+async fn describe_trains(
+    state: &AppState,
+    trains: Vec<crate::realtime::infoplus::TrainPosition>,
+) -> Result<Vec<Vehicle>, ApiError> {
+    let Some(realtime) = state.realtime.clone() else {
+        return Ok(Vec::new());
+    };
+    let today = jiff::Zoned::now()
+        .with_time_zone(jiff::tz::TimeZone::get("Europe/Amsterdam").map_err(|_| {
+            ApiError::unavailable("realtime_unavailable", "timezone data is missing")
+        })?)
+        .date();
+    let dates = [today, today.yesterday().unwrap_or(today)];
+    let runs: Vec<(String, Date)> = trains
+        .iter()
+        .flat_map(|train| dates.map(|date| (format!("IFF:{}", train.train_number), date)))
+        .collect();
+    let mut trips = if runs.is_empty() || state.schedule().is_err() {
+        Default::default()
+    } else {
+        run(state, move |store, _| store.trips_by_realtime_id(&runs)).await?
+    };
+    let now = Timestamp::now();
+    Ok(trains
+        .into_iter()
+        .map(|train| {
+            let realtime_id = format!("IFF:{}", train.train_number);
+            let scheduled = dates.iter().find_map(|date| {
+                trips
+                    .remove(&(realtime_id.clone(), *date))
+                    .map(|found| (*date, found))
+            });
+            let service_date = scheduled.as_ref().map_or(today, |(date, _)| *date);
+            // The delay at the last station the train has left.
+            let delay_seconds = realtime
+                .train_run(train.train_number, service_date)
+                .and_then(|run| {
+                    run.stops
+                        .iter()
+                        .rev()
+                        .find_map(|stop| {
+                            let actual = stop.actual_departure?;
+                            (actual <= now).then_some((stop.planned_departure?, actual))
+                        })
+                        .and_then(|(planned, actual)| {
+                            i32::try_from(actual.duration_since(planned).as_secs()).ok()
+                        })
+                });
+            let moving = train.speed_kmh.is_some_and(|speed| speed > 2.0);
+            Vehicle {
+                id: format!("{TRAIN_OPERATOR}:{}", train.train_number).into(),
+                operator: TRAIN_OPERATOR.to_owned(),
+                number: train.train_number,
+                latitude: Some(train.position.0),
+                longitude: Some(train.position.1),
+                bearing: train.heading,
+                delay_seconds,
+                activity: if moving {
+                    VehicleActivity::InTransit
+                } else {
+                    VehicleActivity::Waiting
+                },
+                observed_at: train.timestamp,
+                stale: now.duration_since(train.timestamp) > STALE_AFTER,
+                trip: Some(match scheduled {
+                    Some((date, (trip, route, destination))) => VehicleTrip {
+                        realtime_id,
+                        service_date: date,
+                        trip: Some(trip),
+                        route: Some(route),
+                        destination,
+                    },
+                    None => VehicleTrip {
+                        realtime_id,
+                        service_date,
+                        trip: None,
+                        route: None,
+                        destination: None,
+                    },
+                }),
+            }
+        })
+        .collect())
 }
 
 /// Joins vehicles with their scheduled trips. Works without a schedule too.

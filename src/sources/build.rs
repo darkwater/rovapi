@@ -10,7 +10,8 @@
 //!   (`NL:S:ut:5`), or below `IFF:{code}` for stations outside the register;
 //! - NeTEx lines, journeys and shapes keep their NeTEx ids, made unique per
 //!   file where a dataset's publications overlap;
-//! - trains are `IFF:{service}`; their realtime id is `IFF:{mode}:{number}`.
+//! - trains are `IFF:{service}`; their realtime id is `IFF:{train number}`,
+//!   which NS InfoPlus messages refer to (with the operating date).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -661,7 +662,7 @@ impl FeedBuilder {
                 route_id.as_str(),
                 service_id.as_str(),
                 trip_id.as_str(),
-                &format!("IFF:{mode}:{number}"),
+                &format!("IFF:{number}"),
                 headsign,
                 &number.to_string(),
                 mode_name,

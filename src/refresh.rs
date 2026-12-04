@@ -142,7 +142,11 @@ pub async fn refresh_once(
             })
             .await?;
             if let Err(error) = built {
-                remember_failed_build(&data, &version);
+                // Only invalid data fails the same way every time; a full
+                // disk or a lost connection deserves another attempt.
+                if error.is_invalid_data() {
+                    remember_failed_build(&data, &version);
+                }
                 return Err(error);
             }
             SqliteReader::open(data.database_path(&version)).await?
@@ -176,6 +180,8 @@ fn build_and_install(
         .root()
         .join("schedules")
         .join(format!(".{}.gtfs.building", version.as_str()));
+    // Removed however the build ends, including by a panic.
+    let _cleanup = RemoveOnDrop(vec![work.clone(), feed.clone()]);
     let _ = std::fs::remove_dir_all(&work);
     let today = jiff::Zoned::now()
         .with_time_zone(
@@ -183,7 +189,7 @@ fn build_and_install(
                 .map_err(|error| RefreshError::Sources(error.to_string()))?,
         )
         .date();
-    let result = pipeline::build_feed(inputs, &work, &feed, version.as_str(), today)
+    pipeline::build_feed(inputs, &work, &feed, version.as_str(), today)
         .map_err(|error| RefreshError::Sources(error.to_string()))
         .and_then(|summary| {
             info!(?summary, "built GTFS feed from NDOV sources");
@@ -198,10 +204,38 @@ fn build_and_install(
                 "schedule imported"
             );
             Ok(())
-        });
-    let _ = std::fs::remove_dir_all(&work);
-    let _ = std::fs::remove_file(&feed);
-    result
+        })
+}
+
+/// Deletes files or directories when dropped.
+struct RemoveOnDrop(Vec<std::path::PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_dir_all(path);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl RefreshError {
+    /// Whether the sources themselves are unusable, so that retrying the
+    /// same sources would fail again.
+    fn is_invalid_data(&self) -> bool {
+        let invalid = |error: &StorageError| {
+            matches!(
+                error,
+                StorageError::Validation(_)
+                    | StorageError::Gtfs(crate::gtfs::GtfsError::Csv { .. })
+                    | StorageError::InvalidReference { .. }
+            )
+        };
+        match self {
+            Self::Schedule(ScheduleError::Storage(error)) | Self::Storage(error) => invalid(error),
+            _ => false,
+        }
+    }
 }
 
 fn failed_build_path(data: &DataDirectory) -> std::path::PathBuf {

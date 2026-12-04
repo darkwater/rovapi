@@ -17,6 +17,10 @@ pub struct Config {
     /// BISON ZeroMQ endpoint for realtime data (`ROVAPI_BISON_ENDPOINT`),
     /// the free best-effort stream by default; `off` disables realtime.
     pub bison_endpoint: Option<String>,
+    /// NS InfoPlus ZeroMQ endpoint for train realtime data
+    /// (`ROVAPI_INFOPLUS_ENDPOINT`), the best-effort stream by default; `off`
+    /// disables it.
+    pub infoplus_endpoint: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -61,6 +65,11 @@ impl Config {
                 Ok(value) => Some(value),
                 Err(_) => Some(crate::realtime::bison::BEST_EFFORT_ENDPOINT.to_owned()),
             },
+            infoplus_endpoint: match env::var("ROVAPI_INFOPLUS_ENDPOINT") {
+                Ok(value) if value == "off" => None,
+                Ok(value) => Some(value),
+                Err(_) => Some(crate::realtime::bison::INFOPLUS_BEST_EFFORT_ENDPOINT.to_owned()),
+            },
         })
     }
 
@@ -88,6 +97,7 @@ impl Default for Config {
             refresh_interval: Duration::from_secs(DEFAULT_REFRESH_INTERVAL_MINUTES * 60),
             keep_schedules: DEFAULT_KEEP_SCHEDULES as usize,
             bison_endpoint: None,
+            infoplus_endpoint: None,
         }
     }
 }

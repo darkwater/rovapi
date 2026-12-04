@@ -7,6 +7,7 @@
 //! service date equal to the BISON operating day.
 
 pub mod bison;
+pub mod infoplus;
 pub mod kv15;
 pub mod kv17;
 pub mod kv6;
@@ -113,33 +114,56 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Feeds the BISON stream at `endpoint` into `state` until the process ends.
-/// State that is only sent when it changes (KV15 messages, KV17 mutations)
-/// is restored from and saved to `checkpoint` every minute.
-pub async fn run(
-    endpoint: String,
-    state: std::sync::Arc<state::RealtimeState>,
-    checkpoint: std::path::PathBuf,
-) {
+/// Feeds the NS InfoPlus stream at `endpoint` (train departures, runs and
+/// positions) into `state` until the process ends.
+pub async fn run_infoplus(endpoint: String, state: std::sync::Arc<state::RealtimeState>) {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(256);
+    let collector = tokio::spawn(bison::run(endpoint, sender));
+    while let Some(message) = receiver.recv().await {
+        let dossier = message.envelope.rsplit('/').next().unwrap_or("");
+        state.note_message("NS", Timestamp::now());
+        let result = if dossier.starts_with("InfoPlusDVS") {
+            infoplus::parse_departures(&message.body)
+                .map(|parsed| state.apply_train_departures(parsed))
+        } else if dossier.starts_with("InfoPlusRIT") {
+            infoplus::parse_runs(&message.body).map(|parsed| state.apply_train_runs(parsed))
+        } else if dossier.starts_with("NStreinposities") {
+            infoplus::parse_positions(&message.body)
+                .map(|parsed| state.apply_train_positions(parsed))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            tracing::debug!(envelope = %message.envelope, %error, "skipping InfoPlus message");
+        }
+    }
+    collector.abort();
+}
+
+/// Restores the checkpoint, then every minute forgets stale state and saves
+/// the state that is only sent when it changes (KV15 messages, KV17 changes).
+pub async fn maintain(state: std::sync::Arc<state::RealtimeState>, checkpoint: std::path::PathBuf) {
     if let Err(error) = state.load_checkpoint(&checkpoint, Timestamp::now()) {
         tracing::warn!(%error, "could not restore the realtime checkpoint");
     }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        state.prune(Timestamp::now());
+        if let Err(error) = state.save_checkpoint(&checkpoint) {
+            tracing::warn!(%error, "could not save the realtime checkpoint");
+        }
+    }
+}
+
+/// Feeds the BISON stream at `endpoint` (KV6, KV15, KV17) into `state` until
+/// the process ends.
+pub async fn run(endpoint: String, state: std::sync::Arc<state::RealtimeState>) {
     let (sender, mut receiver) = tokio::sync::mpsc::channel(1024);
     let collector = tokio::spawn(bison::run(endpoint, sender));
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-    loop {
-        tokio::select! {
-            message = receiver.recv() => {
-                let Some(message) = message else { break };
-                ingest(&state, &message);
-            }
-            _ = tick.tick() => {
-                state.prune(Timestamp::now());
-                if let Err(error) = state.save_checkpoint(&checkpoint) {
-                    tracing::warn!(%error, "could not save the realtime checkpoint");
-                }
-            }
-        }
+    while let Some(message) = receiver.recv().await {
+        ingest(&state, &message);
     }
     collector.abort();
 }

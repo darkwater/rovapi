@@ -245,7 +245,9 @@ The first source is NDOV (KV6/KV17) rather than the OVapi GTFS-RT conversion.
 - [x] Matching to scheduled trips by realtime ID and operating day
 - [x] Expected/cancelled times on departures, trips and route trips
 - [x] Vehicle bbox and single-vehicle endpoints; feed status and readiness
-- [ ] NS InfoPlus (DVS departures, RIT trips, train positions)
+- [x] NS InfoPlus (DVS departures, RIT trips, train positions)
+- [ ] Trains whose number changes en route (IFF keeps the first number per trip)
+- [ ] Changed destinations and times from KV17 (`CHANGEDESTINATION`, `CHANGEPASSTIMES`)
 - [x] KV15 stop messages as alerts
 - [x] Map operator stop codes to stops (CHB) to place vehicles and skip stops
 - [x] Checkpoint KV15/KV17 state across restarts

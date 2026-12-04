@@ -1,2 +1,3 @@
 route_id,agency_id,route_short_name,route_long_name,route_type,route_color,route_text_color
 route-8,example,8,Teststation - Science Park,3,005AA3,FFFFFF
+rail-ic,example,Intercity,Utrecht Centraal – Amsterdam Centraal,2,,

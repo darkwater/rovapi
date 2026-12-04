@@ -401,6 +401,24 @@ pub struct CallRealtime {
     pub status: Option<CallStatus>,
     /// Explanations from the operator for changes to this trip or call.
     pub messages: Vec<String>,
+    /// The platform the train actually uses, when known (trains only).
+    pub platform: Option<String>,
+    /// Whether that differs from the scheduled platform.
+    pub platform_changed: bool,
+    /// The train's rolling stock, in departure order (trains only).
+    pub composition: Vec<TrainUnit>,
+}
+
+/// One rolling-stock unit of a train.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrainUnit {
+    /// Type, e.g. `SLT` or `VIRM`.
+    pub kind: String,
+    /// Usually the number of carriages, e.g. `6`.
+    pub designation: Option<String>,
+    pub length_metres: Option<u32>,
+    /// Where this unit goes, when the train splits.
+    pub destination: Option<String>,
 }
 
 /// A message from an operator to travellers at one or more stops (KV15).

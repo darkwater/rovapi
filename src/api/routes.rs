@@ -5,7 +5,10 @@ use rovapi_models::{
     SearchQuery,
 };
 
-use super::{PathParam, QueryParams, limit, list_limit, path, query, run, vehicles::call_realtime};
+use super::{
+    PathParam, QueryParams, limit, list_limit, path, query, run,
+    vehicles::{ScheduledCall, call_realtime},
+};
 use crate::{
     error::ApiError,
     gtfs::service_day,
@@ -69,11 +72,14 @@ pub(crate) async fn trips(
         for trip in &mut page.trips {
             trip.realtime = call_realtime(
                 &state,
-                trip.trip.realtime_id.as_deref(),
-                trip.service_date,
-                trip.last_arrival,
-                trip.first_departure,
-                None,
+                ScheduledCall {
+                    realtime_id: trip.trip.realtime_id.as_deref(),
+                    service_date: trip.service_date,
+                    stop_id: None,
+                    arrival: trip.last_arrival,
+                    departure: trip.first_departure,
+                    placement: None,
+                },
             );
         }
         Json(page)

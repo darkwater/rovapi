@@ -239,23 +239,33 @@ async fn run() -> Result<(), Box<dyn Error>> {
             AppState::new()
         }
     };
-    let realtime_task = match &config.bison_endpoint {
-        Some(endpoint) => {
-            let realtime = Arc::new(rovapi::realtime::state::RealtimeState::new());
-            state = state.with_realtime(Arc::clone(&realtime));
+    let mut realtime_tasks = Vec::new();
+    if config.bison_endpoint.is_some() || config.infoplus_endpoint.is_some() {
+        let realtime = Arc::new(rovapi::realtime::state::RealtimeState::new());
+        state = state.with_realtime(Arc::clone(&realtime));
+        let checkpoint = config.data_directory.join("state").join("realtime.json");
+        if let Some(parent) = checkpoint.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        realtime_tasks.push(tokio::spawn(rovapi::realtime::maintain(
+            Arc::clone(&realtime),
+            checkpoint,
+        )));
+        if let Some(endpoint) = &config.bison_endpoint {
             info!(%endpoint, "subscribing to BISON realtime data");
-            let checkpoint = config.data_directory.join("state").join("realtime.json");
-            if let Some(parent) = checkpoint.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            Some(tokio::spawn(rovapi::realtime::run(
+            realtime_tasks.push(tokio::spawn(rovapi::realtime::run(
+                endpoint.clone(),
+                Arc::clone(&realtime),
+            )));
+        }
+        if let Some(endpoint) = &config.infoplus_endpoint {
+            info!(%endpoint, "subscribing to NS InfoPlus realtime data");
+            realtime_tasks.push(tokio::spawn(rovapi::realtime::run_infoplus(
                 endpoint.clone(),
                 realtime,
-                checkpoint,
-            )))
+            )));
         }
-        None => None,
-    };
+    }
     let listener = TcpListener::bind(config.bind_address).await?;
     info!(address = %config.bind_address, "listening");
 
@@ -284,7 +294,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     refresh_task.abort();
-    if let Some(task) = realtime_task {
+    for task in realtime_tasks {
         task.abort();
     }
     result?;
