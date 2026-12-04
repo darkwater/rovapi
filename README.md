@@ -139,10 +139,11 @@ route in the feed period. A line is the unit for "my bus": filter a board with
 query does with `lines=true`, which caps it at 2,000 stops.
 
 Stops have a `bearing`: the compass heading (degrees clockwise from north) of
-vehicles leaving them, derived from the next stop of every route that calls
-there. The two stops on either side of a road differ by roughly 180°, which
-together with the headsigns tells them apart. Stations, and stops where
-vehicles leave in different directions, have none.
+vehicles at the stop, measured along the route shapes passing it. The two stops
+on either side of a road differ by roughly 180° (93% of same-name pairs within
+60 m in the Dutch feed are more than 150° apart). Stations, stops served in
+opposite directions, and stops whose routes have no shape (mostly rail
+replacement buses) have none.
 
 ### Departures
 

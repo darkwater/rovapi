@@ -1,7 +1,7 @@
 stop_id,stop_code,stop_name,stop_lat,stop_lon,location_type,parent_station,platform_code,wheelchair_boarding
-station-ut,UT,Utrecht Teststation,52.0893,5.1103,1,,,
-platform-a,UTA,Utrecht Teststation,52.0894,5.1104,0,station-ut,A,1
-platform-b,UTB,Utrecht Teststation,52.0892,5.1102,0,station-ut,B,2
+station-ut,UT,Utrecht Teststation,52.0895,5.1101,1,,,
+platform-a,UTA,Utrecht Teststation,52.0890,5.1101,0,station-ut,A,1
+platform-b,UTB,Utrecht Teststation,52.0900,5.1101,0,station-ut,B,2
 bus-north,,Utrecht Noordlaan,52.0910,5.1110,0,,,
-bus-north-opposite,,Utrecht Noordlaan,52.0911,5.1112,0,,,
+bus-north-opposite,,Utrecht Noordlaan,52.0912,5.1107,0,,,
 unknown-position,,Placeholder,0,0,0,,,

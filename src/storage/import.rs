@@ -6,7 +6,10 @@ use std::{
 
 use rusqlite::{Transaction, params};
 
-use super::{SqliteStore, StorageError};
+use super::{
+    SqliteStore, StorageError,
+    bearing::{Bearings, Shape},
+};
 use crate::gtfs::{GtfsArchive, GtfsDate, service_day, validate};
 
 /// Rows imported per GTFS file, plus derived counts.
@@ -25,9 +28,6 @@ pub struct ImportSummary {
     pub stop_times: u64,
     pub patterns: u64,
 }
-
-/// How closely the headings at a stop must agree for it to get a bearing.
-const MIN_BEARING_AGREEMENT: f64 = 0.7;
 
 /// Indexes that are cheaper to build once after the bulk load.
 const POST_LOAD_INDEXES: &str = "
@@ -465,29 +465,25 @@ impl Importer<'_> {
     /// Groups trips into patterns (route, direction, ordered stops) and records
     /// each trip's first and last call.
     fn derive_trip_patterns(&mut self) -> Result<(), StorageError> {
-        struct PatternAccumulator {
-            id: i64,
-            trip_count: u32,
-            headsigns: HashMap<Option<String>, u32>,
-        }
         struct TripCalls {
             first_sequence: i64,
             last_sequence: i64,
             first_departure: Option<i64>,
             last_arrival: Option<i64>,
             stops: Vec<i64>,
+            shape_distances: Vec<Option<f64>>,
         }
 
-        let mut patterns: HashMap<(i64, Option<i64>, Vec<i64>), PatternAccumulator> =
-            HashMap::new();
+        let mut patterns = PatternMap::new();
         let mut trip_updates = Vec::with_capacity(self.trips.len());
 
-        let mut trip_statement = self
-            .transaction
-            .prepare("SELECT id, route_id, direction_id, headsign FROM trips ORDER BY id")?;
+        let mut trip_statement = self.transaction.prepare(
+            "SELECT id, route_id, direction_id, headsign, shape_id FROM trips ORDER BY id",
+        )?;
         let mut trips = trip_statement.query([])?;
         let mut call_statement = self.transaction.prepare(
-            "SELECT trip_id, stop_sequence, stop_id, arrival_seconds, departure_seconds
+            "SELECT trip_id, stop_sequence, stop_id, arrival_seconds, departure_seconds,
+                    shape_dist_traveled
              FROM stop_times ORDER BY trip_id, stop_sequence",
         )?;
         let mut calls = call_statement.query([])?;
@@ -498,6 +494,7 @@ impl Importer<'_> {
             let route_id: i64 = trip.get(1)?;
             let direction_id: Option<i64> = trip.get(2)?;
             let headsign: Option<String> = trip.get(3)?;
+            let shape_id: Option<i64> = trip.get(4)?;
 
             let mut current: Option<TripCalls> = None;
             while let Some(call) = pending_call.filter(|call| call.trip_id == trip_id) {
@@ -507,10 +504,12 @@ impl Importer<'_> {
                     first_departure: call.departure.or(call.arrival),
                     last_arrival: None,
                     stops: Vec::new(),
+                    shape_distances: Vec::new(),
                 });
                 calls_so_far.last_sequence = call.sequence;
                 calls_so_far.last_arrival = call.arrival.or(call.departure);
                 calls_so_far.stops.push(call.stop_id);
+                calls_so_far.shape_distances.push(call.shape_distance);
                 pending_call = calls.next()?.map(read_call).transpose()?;
             }
             let Some(trip_calls) = current else {
@@ -524,8 +523,12 @@ impl Importer<'_> {
                     id: next_id,
                     trip_count: 0,
                     headsigns: HashMap::new(),
+                    geometry: None,
                 });
             pattern.trip_count += 1;
+            if pattern.geometry.is_none() {
+                pattern.geometry = shape_id.map(|shape| (shape, trip_calls.shape_distances));
+            }
             *pattern.headsigns.entry(headsign).or_default() += 1;
             trip_updates.push((
                 trip_id,
@@ -567,11 +570,7 @@ impl Importer<'_> {
             }
         }
         self.summary.patterns = patterns.len() as u64;
-        self.derive_stop_bearings(
-            patterns
-                .iter()
-                .map(|((_, _, stops), pattern)| (stops.as_slice(), pattern.trip_count)),
-        )?;
+        self.derive_stop_bearings(&patterns)?;
 
         let mut update_statement = self.transaction.prepare(
             "UPDATE trips SET pattern_id = ?2, first_sequence = ?3, last_sequence = ?4,
@@ -586,13 +585,9 @@ impl Importer<'_> {
         Ok(())
     }
 
-    /// Sets each stop's bearing to the trip-weighted mean heading of the
-    /// segments leaving it (the arriving one, at a terminus). Stops whose
-    /// headings disagree, such as terminal loops, get none.
-    fn derive_stop_bearings<'p>(
-        &self,
-        patterns: impl Iterator<Item = (&'p [i64], u32)>,
-    ) -> Result<(), StorageError> {
+    /// Sets each stop's bearing from the shapes of the patterns calling
+    /// there; see [`super::bearing`]. Shapes are streamed one at a time.
+    fn derive_stop_bearings(&self, patterns: &PatternMap) -> Result<(), StorageError> {
         let mut positions = HashMap::new();
         let mut statement = self
             .transaction
@@ -603,41 +598,64 @@ impl Importer<'_> {
         }
         drop(rows);
 
-        // Sum of weighted unit vectors (east, north) and of weights per stop.
-        let mut headings: HashMap<i64, (f64, f64, f64)> = HashMap::new();
-        for (stops, trip_count) in patterns {
-            for (index, &stop) in stops.iter().enumerate() {
-                let segment = match (index.checked_sub(1), stops.get(index + 1)) {
-                    (_, Some(&next)) => (stop, next),
-                    (Some(previous), None) => (stops[previous], stop),
-                    (None, None) => continue,
-                };
-                let (Some(&from), Some(&to)) =
-                    (positions.get(&segment.0), positions.get(&segment.1))
-                else {
-                    continue;
-                };
-                let Some(bearing) = initial_bearing(from, to) else {
-                    continue;
-                };
-                let weight = f64::from(trip_count);
-                let entry = headings.entry(stop).or_default();
-                entry.0 += weight * bearing.sin();
-                entry.1 += weight * bearing.cos();
-                entry.2 += weight;
+        // Per shape: the patterns using it, as (stops, shape distances, trips).
+        type ShapeUsers<'p> = Vec<(&'p [i64], &'p [Option<f64>], u32)>;
+        let mut by_shape: HashMap<i64, ShapeUsers> = HashMap::new();
+        for ((_, _, stops), pattern) in patterns {
+            if let Some((shape, distances)) = &pattern.geometry {
+                by_shape
+                    .entry(*shape)
+                    .or_default()
+                    .push((stops, distances, pattern.trip_count));
             }
         }
+
+        let mut bearings = Bearings::default();
+        let mut apply = |shape_id: i64, points: &[(f64, f64, Option<f64>)]| {
+            let (Some(users), Some(shape)) = (by_shape.get(&shape_id), Shape::new(points)) else {
+                return;
+            };
+            for (stops, distances, trip_count) in users {
+                let stop_positions: Vec<_> = stops
+                    .iter()
+                    .map(|stop| positions.get(stop).copied())
+                    .collect();
+                let headings = shape.stop_headings(&stop_positions, distances);
+                for (stop, heading) in stops.iter().zip(headings) {
+                    if let Some(heading) = heading {
+                        bearings.add(*stop, heading, f64::from(*trip_count));
+                    }
+                }
+            }
+        };
+        let mut statement = self.transaction.prepare(
+            "SELECT shape_id, latitude, longitude, distance_traveled
+             FROM shape_points ORDER BY shape_id, sequence",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut current: Option<i64> = None;
+        let mut points = Vec::new();
+        while let Some(row) = rows.next()? {
+            let shape_id: i64 = row.get(0)?;
+            if current != Some(shape_id) {
+                if let Some(previous) = current {
+                    apply(previous, &points);
+                }
+                current = Some(shape_id);
+                points.clear();
+            }
+            points.push((row.get(1)?, row.get(2)?, row.get(3)?));
+        }
+        if let Some(previous) = current {
+            apply(previous, &points);
+        }
+        drop(rows);
 
         let mut update = self
             .transaction
             .prepare("UPDATE stops SET bearing = ?2 WHERE id = ?1")?;
-        for (stop, (east, north, weight)) in headings {
-            // Mean resultant length: 1 when all agree, 0 when they cancel out.
-            if east.hypot(north) / weight < MIN_BEARING_AGREEMENT {
-                continue;
-            }
-            let degrees = east.atan2(north).to_degrees().rem_euclid(360.0);
-            update.execute(params![stop, (degrees * 10.0).round() / 10.0])?;
+        for (stop, degrees) in bearings.finish() {
+            update.execute(params![stop, degrees])?;
         }
         Ok(())
     }
@@ -659,6 +677,17 @@ impl Importer<'_> {
     }
 }
 
+struct PatternAccumulator {
+    id: i64,
+    trip_count: u32,
+    headsigns: HashMap<Option<String>, u32>,
+    /// Shape and stop shape distances of the first trip with a shape.
+    geometry: Option<(i64, Vec<Option<f64>>)>,
+}
+
+/// Patterns keyed by (route, direction, ordered stops).
+type PatternMap = HashMap<(i64, Option<i64>, Vec<i64>), PatternAccumulator>;
+
 #[derive(Clone, Copy)]
 struct Call {
     trip_id: i64,
@@ -666,6 +695,7 @@ struct Call {
     stop_id: i64,
     arrival: Option<i64>,
     departure: Option<i64>,
+    shape_distance: Option<f64>,
 }
 
 fn read_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<Call> {
@@ -675,21 +705,8 @@ fn read_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<Call> {
         stop_id: row.get(2)?,
         arrival: row.get(3)?,
         departure: row.get(4)?,
+        shape_distance: row.get(5)?,
     })
-}
-
-/// Compass heading in radians from `from` to `to` (latitude, longitude), or
-/// `None` for coincident points.
-fn initial_bearing(from: (f64, f64), to: (f64, f64)) -> Option<f64> {
-    if from == to {
-        return None;
-    }
-    let (latitude_from, latitude_to) = (from.0.to_radians(), to.0.to_radians());
-    let longitude_delta = (to.1 - from.1).to_radians();
-    let east = longitude_delta.sin() * latitude_to.cos();
-    let north = latitude_from.cos() * latitude_to.sin()
-        - latitude_from.sin() * latitude_to.cos() * longitude_delta.cos();
-    Some(east.atan2(north))
 }
 
 fn non_empty(value: &str) -> Option<&str> {
@@ -713,25 +730,5 @@ fn optional_lookup(
     match id {
         "" => Ok(None),
         id => lookup(ids, entity, id).map(Some),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::initial_bearing;
-
-    #[test]
-    fn bearings_point_clockwise_from_north() {
-        let degrees = |from, to| {
-            initial_bearing(from, to)
-                .unwrap()
-                .to_degrees()
-                .rem_euclid(360.0)
-        };
-        assert!((degrees((52.0, 5.0), (52.1, 5.0)) - 0.0).abs() < 0.1);
-        assert!((degrees((52.0, 5.0), (52.0, 5.1)) - 90.0).abs() < 0.1);
-        assert!((degrees((52.0, 5.0), (51.9, 5.0)) - 180.0).abs() < 0.1);
-        assert!((degrees((52.0, 5.0), (52.0, 4.9)) - 270.0).abs() < 0.1);
-        assert_eq!(initial_bearing((52.0, 5.0), (52.0, 5.0)), None);
     }
 }

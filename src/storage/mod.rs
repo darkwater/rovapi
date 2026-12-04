@@ -5,6 +5,7 @@
 //! the import and the read queries; [`SqliteReader`] is the async pool the HTTP
 //! handlers use.
 
+mod bearing;
 mod import;
 mod pool;
 mod queries;

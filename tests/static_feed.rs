@@ -381,13 +381,18 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
     assert_eq!(platform.parent.unwrap().id, "station-ut");
     assert_eq!(platform.stop.wheelchair_boarding, Some(false));
     assert_eq!(platform.lines.len(), 1);
-    // Vehicles leave platform B northwards but also arrive there from the
-    // north-east, so it has no single heading; platform A always faces
-    // south-west towards B.
-    assert_eq!(platform.stop.bearing, None);
+    // Bearings follow the shape: the road runs north past both platforms,
+    // including for trips that terminate at B, then bends north-east.
+    let north = |bearing: f64| bearing.min(360.0 - bearing);
+    assert!(north(platform.stop.bearing.unwrap()) < 1.0);
     let platform: StopDetails = json(&app, &format!("/stops/platform-a?{window}")).await;
-    let bearing = platform.stop.bearing.unwrap();
-    assert!((200.0..230.0).contains(&bearing), "{bearing}");
+    assert!(north(platform.stop.bearing.unwrap()) < 1.0);
+    let noordlaan: StopDetails = json(&app, &format!("/stops/bus-north?{window}")).await;
+    let bearing = noordlaan.stop.bearing.unwrap();
+    assert!((25.0..40.0).contains(&bearing), "{bearing}");
+    // Nothing calls at the opposite stop.
+    let opposite: StopDetails = json(&app, &format!("/stops/bus-north-opposite?{window}")).await;
+    assert_eq!(opposite.stop.bearing, None);
 
     // Platforms are reached through their station; parentless stops are listed.
     let results: Vec<StopWithLines> =
@@ -407,9 +412,9 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
     let ids: Vec<_> = nearby.iter().map(|s| s.stop.stop.id.as_str()).collect();
     // bus-north is only an arrival stop and bus-north-opposite is unused, so
     // neither is useful to board at.
-    assert_eq!(ids, ["platform-a", "platform-b"]);
+    assert_eq!(ids, ["platform-b", "platform-a"]);
     assert!(nearby[0].distance_metres < nearby[1].distance_metres);
-    assert_eq!(nearby[0].stop.lines.as_ref().unwrap().len(), 2);
+    assert_eq!(nearby[1].stop.lines.as_ref().unwrap().len(), 2);
 
     let rect: StopsInRect = json(
         &app,
@@ -485,7 +490,7 @@ async fn trips_expose_calls_dates_and_shape() {
     assert_eq!(trip.calls.len(), 2);
     assert_eq!(trip.calls[0].departure_seconds, Some(25 * 3600 + 11 * 60));
     assert_eq!(trip.calls[0].departure, Some(at("2026-10-03T23:11:00Z")));
-    assert_eq!(trip.calls[1].shape_distance, Some(900.5));
+    assert_eq!(trip.calls[1].shape_distance, Some(166.8));
     assert_eq!(trip.calls[1].stop.platform_code.as_deref(), Some("B"));
     assert!(trip.service_dates.contains(&date(2026, 10, 3)));
     assert!(!trip.service_dates.contains(&date(2026, 9, 28)));
@@ -495,6 +500,6 @@ async fn trips_expose_calls_dates_and_shape() {
     assert_eq!(undated.calls[0].departure, None);
 
     let shape: TripShape = json(&app, "/trips/trip-late/shape").await;
-    assert_eq!(shape.coordinates[0], [5.1104, 52.0894]);
-    assert_eq!(shape.distances.unwrap()[2], 1500.0);
+    assert_eq!(shape.coordinates[0], [5.1100, 52.0885]);
+    assert_eq!(shape.distances.unwrap()[2], 287.7);
 }
