@@ -5,7 +5,7 @@ use rovapi_models::{
     SearchQuery,
 };
 
-use super::{PathParam, QueryParams, limit, list_limit, path, query, run};
+use super::{PathParam, QueryParams, limit, list_limit, path, query, run, vehicles::call_realtime};
 use crate::{
     error::ApiError,
     gtfs::service_day,
@@ -64,6 +64,17 @@ pub(crate) async fn trips(
         store.route_trips(&id, &filter)
     })
     .await?
-    .map(Json)
     .ok_or_else(|| ApiError::not_found("route does not exist"))
+    .map(|mut page| {
+        for trip in &mut page.trips {
+            trip.realtime = call_realtime(
+                &state,
+                trip.trip.realtime_id.as_deref(),
+                trip.service_date,
+                trip.last_arrival,
+                trip.first_departure,
+            );
+        }
+        Json(page)
+    })
 }

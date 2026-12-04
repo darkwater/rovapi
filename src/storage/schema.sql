@@ -44,6 +44,9 @@ CREATE TABLE stops (
     -- Derived: compass heading (degrees clockwise from north) of vehicles
     -- leaving this stop, or NULL when they leave in several directions.
     bearing              REAL,
+    -- Derived: scheduled departures over the feed period, including those
+    -- of a station's platforms. Ranks search results.
+    departure_count      INTEGER NOT NULL DEFAULT 0,
     CHECK ((latitude IS NULL) = (longitude IS NULL))
 ) STRICT;
 

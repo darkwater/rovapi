@@ -14,6 +14,9 @@ pub struct Config {
     /// Installed schedule databases to retain, including the active one
     /// (`ROVAPI_KEEP_SCHEDULES`).
     pub keep_schedules: usize,
+    /// BISON ZeroMQ endpoint for realtime data (`ROVAPI_BISON_ENDPOINT`),
+    /// the free best-effort stream by default; `off` disables realtime.
+    pub bison_endpoint: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -53,6 +56,11 @@ impl Config {
             data_directory,
             refresh_interval: Duration::from_secs(minutes * 60),
             keep_schedules: Self::keep_schedules_from_env()?,
+            bison_endpoint: match env::var("ROVAPI_BISON_ENDPOINT") {
+                Ok(value) if value == "off" => None,
+                Ok(value) => Some(value),
+                Err(_) => Some(crate::realtime::bison::BEST_EFFORT_ENDPOINT.to_owned()),
+            },
         })
     }
 
@@ -79,6 +87,7 @@ impl Default for Config {
             data_directory: PathBuf::from(DEFAULT_DATA_DIRECTORY),
             refresh_interval: Duration::from_secs(DEFAULT_REFRESH_INTERVAL_MINUTES * 60),
             keep_schedules: DEFAULT_KEEP_SCHEDULES as usize,
+            bison_endpoint: None,
         }
     }
 }

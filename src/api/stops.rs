@@ -7,7 +7,10 @@ use rovapi_models::{
     StopWithLines, StopsInRect,
 };
 
-use super::{PathParam, QueryParams, coordinate, limit, list_limit, path, query, run};
+use super::{
+    PathParam, QueryParams, coordinate, limit, list_limit, path, query, run,
+    vehicles::call_realtime,
+};
 use crate::{
     error::ApiError,
     storage::{DepartureFilter, DepartureWindow, LinesWindow, decode_departure_cursor},
@@ -146,8 +149,17 @@ pub(crate) async fn departures(
         to: params.to.map(|stop| stop.into_inner()),
         include_terminating: params.include_terminating,
     };
-    run(&state, move |store, _| store.departures(&id, &filter))
+    let mut page = run(&state, move |store, _| store.departures(&id, &filter))
         .await?
-        .map(Json)
-        .map_err(|missing| ApiError::not_found(format!("{} does not exist", missing.0)))
+        .map_err(|missing| ApiError::not_found(format!("{} does not exist", missing.0)))?;
+    for departure in &mut page.departures {
+        departure.realtime = call_realtime(
+            &state,
+            departure.trip.realtime_id.as_deref(),
+            departure.service_date,
+            departure.arrival,
+            departure.departure,
+        );
+    }
+    Ok(Json(page))
 }

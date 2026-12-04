@@ -239,11 +239,16 @@ headers. Geographic vehicle queries require a bounded viewport.
 
 The first source is NDOV (KV6/KV17) rather than the OVapi GTFS-RT conversion.
 
-- [ ] GTFS-Realtime protobuf decoder
-- [ ] Trip-update and vehicle-position matcher
-- [ ] Freshness-aware in-process state behind repository traits
-- [ ] Actual/expected/cancelled departure projection
-- [ ] Vehicle bbox and live trip endpoints
+- [x] BISON ZeroMQ subscriber following the loket's connection rules
+- [x] KV6 and KV17 parsers; RD to WGS84
+- [x] In-process journey and vehicle state, rejecting out-of-order reports
+- [x] Matching to scheduled trips by realtime ID and operating day
+- [x] Expected/cancelled times on departures, trips and route trips
+- [x] Vehicle bbox and single-vehicle endpoints; feed status and readiness
+- [ ] NS InfoPlus (DVS departures, RIT trips, train positions)
+- [ ] KV15 stop messages as alerts
+- [ ] Map KV6 user stop codes to GTFS stops (KV1) to know which stops are passed
+- [ ] Better predictions (KV78Turbo, or the vehicle's progress along its shape)
 - [ ] Raw snapshot capture and deterministic replay tests
 - [ ] Optional periodic realtime checkpoint and restart recovery
 

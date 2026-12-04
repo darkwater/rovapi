@@ -52,6 +52,14 @@ impl ApiError {
         }
     }
 
+    pub fn unavailable(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            message: message.into(),
+        }
+    }
+
     pub fn schedule_unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,

@@ -113,6 +113,7 @@ id_type!(RouteId, "route");
 id_type!(ShapeId, "shape");
 id_type!(StopId, "stop");
 id_type!(TripId, "trip");
+id_type!(VehicleId, "vehicle (`{operator}:{number}`)");
 
 /// GTFS location hierarchy type.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -357,6 +358,33 @@ pub struct TripSummary {
     pub bikes_allowed: Option<bool>,
 }
 
+/// Where a trip run is in its life cycle, according to realtime data.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TripProgress {
+    /// A vehicle is assigned but has not left the first stop.
+    NotStarted,
+    Underway,
+    Finished,
+}
+
+/// Realtime information for a scheduled call (or trip), when the trip run
+/// has been reported. Absent means no realtime data, not "on time".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CallRealtime {
+    /// Seconds behind schedule at the last report; negative when early.
+    pub delay_seconds: Option<i32>,
+    /// Expected times. A vehicle running early is assumed to wait, so it is
+    /// never expected to depart before the scheduled time.
+    pub expected_arrival: Option<Timestamp>,
+    pub expected_departure: Option<Timestamp>,
+    pub cancelled: bool,
+    pub progress: TripProgress,
+    pub vehicle_id: Option<VehicleId>,
+    /// Time of the last report about this trip run.
+    pub observed_at: Timestamp,
+}
+
 /// A scheduled call of a trip at the requested stop.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Departure {
@@ -377,6 +405,7 @@ pub struct Departure {
     pub to: Option<DestinationCall>,
     pub trip: TripSummary,
     pub route: RouteSummary,
+    pub realtime: Option<CallRealtime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -409,6 +438,8 @@ pub struct StopCall {
     pub timepoint: bool,
     /// Distance along the trip shape, in the feed's shape units (metres for OVapi).
     pub shape_distance: Option<f64>,
+    /// Present when `date` was given and the trip run has been reported.
+    pub realtime: Option<CallRealtime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -466,12 +497,77 @@ pub struct ScheduledTrip {
     pub destination: Option<StopRef>,
     pub first_departure: Option<Timestamp>,
     pub last_arrival: Option<Timestamp>,
+    /// Expected first departure and last arrival, when reported.
+    pub realtime: Option<CallRealtime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RouteTripsPage {
     pub trips: Vec<ScheduledTrip>,
     pub next_cursor: Option<String>,
+}
+
+/// What a vehicle last reported doing.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VehicleActivity {
+    /// Assigned to a trip, not yet departed.
+    Waiting,
+    AtStop,
+    InTransit,
+    OffRoute,
+    /// Finished its last trip.
+    Idle,
+}
+
+/// A vehicle's current trip run, matched to the schedule where possible.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VehicleTrip {
+    /// The run's realtime ID, e.g. `GVB:19:31484`.
+    pub realtime_id: String,
+    pub service_date: Date,
+    /// Absent for runs that are not in the schedule, such as reinforcements.
+    pub trip: Option<TripSummary>,
+    pub route: Option<RouteSummary>,
+    pub destination: Option<StopRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Vehicle {
+    pub id: VehicleId,
+    pub operator: String,
+    pub number: u32,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    /// Heading of travel in degrees clockwise from north, from recent movement.
+    pub bearing: Option<f64>,
+    pub delay_seconds: Option<i32>,
+    pub activity: VehicleActivity,
+    pub observed_at: Timestamp,
+    /// No report for a few minutes; the position may be outdated.
+    pub stale: bool,
+    pub trip: Option<VehicleTrip>,
+}
+
+impl Vehicle {
+    pub fn point(&self) -> Option<Point<f64>> {
+        Some(Point::new(self.longitude?, self.latitude?))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeSource {
+    pub operator: String,
+    pub last_received_at: Option<Timestamp>,
+    pub messages: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeStatus {
+    pub enabled: bool,
+    pub tracked_trips: usize,
+    pub tracked_vehicles: usize,
+    pub sources: Vec<RealtimeSource>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

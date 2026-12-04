@@ -214,7 +214,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         other => other?,
     };
-    let state = match active {
+    let mut state = match active {
         Some(active) => {
             let database = data_directory.database_path(&active.version);
             info!(version = active.version.as_str(), path = %database.display(), "loading schedule");
@@ -238,6 +238,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
             info!(path = %config.data_directory.display(), "no active schedule found");
             AppState::new()
         }
+    };
+    let realtime_task = match &config.bison_endpoint {
+        Some(endpoint) => {
+            let realtime = Arc::new(rovapi::realtime::state::RealtimeState::new());
+            state = state.with_realtime(Arc::clone(&realtime));
+            info!(%endpoint, "subscribing to BISON realtime data");
+            Some(tokio::spawn(rovapi::realtime::run(
+                endpoint.clone(),
+                realtime,
+            )))
+        }
+        None => None,
     };
     let listener = TcpListener::bind(config.bind_address).await?;
     info!(address = %config.bind_address, "listening");
@@ -267,6 +279,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     refresh_task.abort();
+    if let Some(task) = realtime_task {
+        task.abort();
+    }
     result?;
 
     Ok(())

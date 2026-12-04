@@ -22,9 +22,10 @@ use tower_http::{
 use tracing::Level;
 
 use crate::{
-    api::{routes, schedule, stops, trips},
+    api::{routes, schedule, stops, trips, vehicles},
     error::{method_not_allowed, not_found},
     health::{live, ready},
+    realtime::state::RealtimeState,
     storage::SqliteReader,
 };
 
@@ -34,6 +35,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct AppState {
     pub(crate) started_at: Instant,
     schedule: Arc<RwLock<Option<SqliteReader>>>,
+    pub(crate) realtime: Option<Arc<RealtimeState>>,
 }
 
 impl AppState {
@@ -41,7 +43,14 @@ impl AppState {
         Self {
             started_at: Instant::now(),
             schedule: Arc::new(RwLock::new(None)),
+            realtime: None,
         }
+    }
+
+    /// Attaches realtime state, which the API then merges into responses.
+    pub fn with_realtime(mut self, realtime: Arc<RealtimeState>) -> Self {
+        self.realtime = Some(realtime);
+        self
     }
 
     pub fn with_schedule(schedule: SqliteReader) -> Self {
@@ -95,6 +104,9 @@ pub fn router(state: AppState) -> Router {
         .route("/routes/{id}/trips", get(routes::trips))
         .route("/trips/{id}", get(trips::details))
         .route("/trips/{id}/shape", get(trips::shape))
+        .route("/vehicles/in-rect", get(vehicles::in_rect))
+        .route("/vehicles/{id}", get(vehicles::details))
+        .route("/realtime", get(vehicles::status))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(Arc::new(state))

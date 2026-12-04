@@ -4,6 +4,8 @@ use rovapi_models::{LiveResponse, ReadyResponse};
 
 use crate::{api, gtfs::service_day};
 
+const REALTIME_SILENCE: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
+
 pub(crate) async fn live(State(state): api::State) -> Json<LiveResponse> {
     Json(LiveResponse {
         status: "ok".to_owned(),
@@ -57,6 +59,21 @@ pub(crate) async fn ready(State(state): api::State) -> (StatusCode, Json<ReadyRe
         }
         Some(_) => {}
         None => problems.push("schedule has no service dates".to_owned()),
+    }
+    // A silent realtime feed degrades the service but does not make it unready.
+    if let Some(realtime) = &state.realtime {
+        let newest = realtime
+            .sources()
+            .into_iter()
+            .filter_map(|(_, source)| source.last_received_at)
+            .max();
+        match newest {
+            None => problems.push("no realtime data received yet".to_owned()),
+            Some(at) if Timestamp::now().duration_since(at) > REALTIME_SILENCE => {
+                problems.push(format!("no realtime data since {at}"));
+            }
+            Some(_) => {}
+        }
     }
     let status = if code == StatusCode::OK {
         "ready"

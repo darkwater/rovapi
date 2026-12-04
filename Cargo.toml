@@ -22,6 +22,9 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 zip = { version = "6.0.0", default-features = false, features = ["deflate"] }
 jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
+quick-xml = "0.38"
+flate2 = "1"
+zeromq = { version = "0.4", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
 
 [dev-dependencies]
 http-body-util = "0.1.3"

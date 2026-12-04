@@ -5,6 +5,7 @@ pub(crate) mod routes;
 pub(crate) mod schedule;
 pub(crate) mod stops;
 pub(crate) mod trips;
+pub(crate) mod vehicles;
 
 use std::sync::Arc;
 

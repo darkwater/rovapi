@@ -122,6 +122,9 @@ use a trip's `realtime_id` plus service date when one must be remembered.
 | `GET /routes/{id}/trips?date=&direction=&cursor=` | The route's trips on an operating day, by first departure |
 | `GET /trips/{id}?date=` | A trip's calls; absolute times when `date` is given |
 | `GET /trips/{id}/shape` | GeoJSON-ordered `[lon, lat]` coordinates and shape distances |
+| `GET /vehicles/in-rect?min_lat=&min_lon=&max_lat=&max_lon=` | Live vehicles in a map viewport, with their trip and route |
+| `GET /vehicles/{operator}:{number}` | One live vehicle |
+| `GET /realtime` | Realtime feed status per operator |
 
 ### Stops, stations and lines
 
@@ -177,6 +180,27 @@ colours, operator).
 Times are computed per GTFS: relative to noon minus 12 hours in the agency
 timezone on the service date. A trip at `25:11:00` on Saturday leaves at 01:11 on
 Sunday and is returned when asking from Sunday 00:30.
+
+### Realtime
+
+The server subscribes to the NDOV loket's BISON stream over ZeroMQ: by default
+the free best-effort feed at `tcp://pubsub.besteffort.ndovloket.nl:7658`
+(CC0, fair use: one connection, which the server keeps). Set
+`ROVAPI_BISON_ENDPOINT` to another endpoint, or to `off` to disable realtime.
+It reconnects after five minutes without data, as the loket asks.
+
+KV6 reports vehicle positions and punctuality; KV17 cancels and restores trip
+runs. A BISON journey (`operator:line:journey` on an operating day) is the GTFS
+trip with that `realtime_id` on the same service date, which matches over 98%
+of reporting vehicles with a current schedule. Bus, tram and metro operators
+are covered; trains (NS InfoPlus) are not yet.
+
+Departures, route trips and dated trip calls carry a `realtime` object when the
+run has been reported: delay, expected arrival and departure, cancellation,
+progress and vehicle. The delay is assumed to persist, except that a vehicle
+running early is expected to wait at stops rather than depart early. No
+`realtime` means no report, not "on time". State is kept in memory only and is
+rebuilt within seconds after a restart.
 
 ## Rust API models
 

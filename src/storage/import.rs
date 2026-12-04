@@ -112,6 +112,18 @@ impl Importer<'_> {
         self.phase("derived trip patterns");
         self.transaction.execute_batch(POST_LOAD_INDEXES)?;
         self.phase("built indexes");
+        self.transaction.execute_batch(
+            "UPDATE stops SET departure_count = (
+                 SELECT count(*) FROM stop_times AS st
+                 WHERE st.stop_id = stops.id AND st.departure_seconds IS NOT NULL
+             );
+             UPDATE stops SET departure_count = departure_count + (
+                 SELECT COALESCE(sum(child.departure_count), 0) FROM stops AS child
+                 WHERE child.parent_id = stops.id
+             )
+             WHERE location_type = 1;",
+        )?;
+        self.phase("counted departures");
         self.metadata()?;
         Ok(())
     }

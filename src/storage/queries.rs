@@ -30,6 +30,9 @@ const ROUTE_COLUMNS: &str = "r.source_id, a.source_id, r.short_name, r.long_name
     r.route_type, r.color, r.text_color";
 const ROUTE_JOIN: &str = "LEFT JOIN agencies AS a ON a.id = r.agency_id";
 
+/// A scheduled trip run: the trip, its route and its final stop.
+pub type ScheduledRun = (TripSummary, RouteSummary, Option<StopRef>);
+
 /// A referenced entity that does not exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotFound(pub &'static str);
@@ -192,7 +195,8 @@ impl SqliteStore {
             "SELECT s.id, {STOP_COLUMNS}
              FROM place_search JOIN stops AS s ON s.id = place_search.rowid {STOP_JOIN}
              WHERE place_search MATCH ?1
-             ORDER BY bm25(place_search), s.location_type = 1 DESC, length(s.name), s.source_id
+             ORDER BY s.departure_count = 0, bm25(place_search), s.departure_count DESC,
+                      length(s.name), s.source_id
              LIMIT ?2"
         ))?;
         let stops = statement
@@ -445,6 +449,7 @@ impl SqliteStore {
                     to,
                     trip: row.trip,
                     route: routes.get(self, row.route_id)?,
+                    realtime: None,
                 })
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
@@ -669,6 +674,7 @@ impl SqliteStore {
                             .flatten(),
                         first_departure,
                         last_arrival,
+                        realtime: None,
                     })
                 },
             )
@@ -740,6 +746,7 @@ impl SqliteStore {
                     drop_off: BoardingRule::from_gtfs(row.get(15)?),
                     timepoint: row.get::<_, Option<u8>>(16)? != Some(0),
                     shape_distance: row.get(17)?,
+                    realtime: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -791,6 +798,50 @@ impl SqliteStore {
             coordinates,
             distances,
         }))
+    }
+
+    /// Scheduled trips for realtime trip runs, keyed by (realtime ID, service
+    /// date): the trip, its route and its final stop. Runs not in the
+    /// schedule are absent.
+    pub fn trips_by_realtime_id(
+        &self,
+        runs: &[(String, Date)],
+    ) -> Result<HashMap<(String, Date), ScheduledRun>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
+                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed,
+                    t.route_id, t.last_sequence
+             FROM trips AS t
+             JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = t.service_id
+             WHERE t.realtime_id = ?1
+             LIMIT 1",
+        )?;
+        let mut routes = RouteCache::default();
+        let mut found = HashMap::with_capacity(runs.len());
+        for (realtime_id, date) in runs {
+            let Some((id, trip, route_id, last_sequence)) = statement
+                .query_row(params![realtime_id, service_day::compact(*date)], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        map_trip_summary(row, 1)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, Option<u32>>(10)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let destination = last_sequence
+                .map(|sequence| self.stop_ref_at(id, sequence))
+                .transpose()?
+                .flatten();
+            found.insert(
+                (realtime_id.clone(), *date),
+                (trip, routes.get(self, route_id)?, destination),
+            );
+        }
+        Ok(found)
     }
 
     fn stop_id(&self, source_id: &str) -> Result<Option<i64>, StorageError> {

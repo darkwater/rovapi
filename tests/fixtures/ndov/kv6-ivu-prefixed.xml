@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<tmi8:VV_TM_PUSH xmlns:tmi8="http://bison.connekt.nl/tmi8/kv6/msg" xmlns:tmi8c="http://bison.connekt.nl/tmi8/kv6/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://bison.connekt.nl/tmi8/kv6/msg kv6.8120-msg.xsd">
+    <tmi8:SubscriberID></tmi8:SubscriberID>
+    <tmi8:Version>BISON 8.1.3</tmi8:Version>
+    <tmi8:DossierName>KV6posinfo</tmi8:DossierName>
+    <tmi8:Timestamp>2026-12-04T11:27:30.028+01:00</tmi8:Timestamp>
+    <tmi8:KV6posinfo>
+        <tmi8:ONROUTE>
+            <tmi8:dataownercode>CXX</tmi8:dataownercode>
+            <tmi8:lineplanningnumber>U021</tmi8:lineplanningnumber>
+            <tmi8:operatingday>2026-12-04</tmi8:operatingday>
+            <tmi8:journeynumber>51</tmi8:journeynumber>
+            <tmi8:reinforcementnumber>0</tmi8:reinforcementnumber>
+            <tmi8:userstopcode>50105990</tmi8:userstopcode>
+            <tmi8:passagesequencenumber>0</tmi8:passagesequencenumber>
+            <tmi8:timestamp>2026-12-04T11:27:28.000+01:00</tmi8:timestamp>
+            <tmi8:source>VEHICLE</tmi8:source>
+            <tmi8:vehiclenumber>6022</tmi8:vehiclenumber>
+            <tmi8:punctuality>-14</tmi8:punctuality>
+            <tmi8:distancesincelastuserstop>1385</tmi8:distancesincelastuserstop>
+            <tmi8:rd-x>138246</tmi8:rd-x>
+            <tmi8:rd-y>453529</tmi8:rd-y>
+        </tmi8:ONROUTE>
+        <tmi8:ONROUTE>
+            <tmi8:dataownercode>CXX</tmi8:dataownercode>
+            <tmi8:lineplanningnumber>U020</tmi8:lineplanningnumber>
+            <tmi8:operatingday>2026-12-04</tmi8:operatingday>
+            <tmi8:journeynumber>47</tmi8:journeynumber>
+            <tmi8:reinforcementnumber>0</tmi8:reinforcementnumber>
+            <tmi8:userstopcode>50000001</tmi8:userstopcode>
+            <tmi8:passagesequencenumber>0</tmi8:passagesequencenumber>
+            <tmi8:timestamp>2026-12-04T11:27:28.000+01:00</tmi8:timestamp>
+            <tmi8:source>VEHICLE</tmi8:source>
+            <tmi8:vehiclenumber>6018</tmi8:vehiclenumber>
+            <tmi8:punctuality>12</tmi8:punctuality>
+            <tmi8:distancesincelastuserstop>311</tmi8:distancesincelastuserstop>
+            <tmi8:rd-x>135980</tmi8:rd-x>
+            <tmi8:rd-y>455944</tmi8:rd-y>
+        </tmi8:ONROUTE>
+        <tmi8:ONROUTE>
+            <tmi8:dataownercode>CXX</tmi8:dataownercode>
+            <tmi8:lineplanningnumber>U020</tmi8:lineplanningnumber>
+            <tmi8:operatingday>2026-12-04</tmi8:operatingday>
+            <tmi8:journeynumber>40</tmi8:journeynumber>
+            <tmi8:reinforcementnumber>0</tmi8:reinforcementnumber>
+            <tmi8:userstopcode>50002100</tmi8:userstopcode>
+            <tmi8:passagesequencenumber>0</tmi8:passagesequencenumber>
+            <tmi8:timestamp>2026-12-04T11:27:29.000+01:00</tmi8:timestamp>
+            <tmi8:source>VEHICLE</tmi8:source>
+            <tmi8:vehiclenumber>6025</tmi8:vehiclenumber>
+            <tmi8:punctuality>71</tmi8:punctuality>
+            <tmi8:distancesincelastuserstop>743</tmi8:distancesincelastuserstop>
+            <tmi8:rd-x>135147</tmi8:rd-x>
+            <tmi8:rd-y>455191</tmi8:rd-y>
+        </tmi8:ONROUTE>
+    </tmi8:KV6posinfo>
+</tmi8:VV_TM_PUSH>

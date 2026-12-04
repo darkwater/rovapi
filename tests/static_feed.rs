@@ -11,9 +11,12 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use jiff::civil::date;
+use std::sync::Arc;
+
 use rovapi::{
     AppState,
     gtfs::ImportLimits,
+    realtime::{JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation, state::RealtimeState},
     router,
     schedule::{DataDirectory, ScheduleVersion},
     storage::SqliteReader,
@@ -21,7 +24,7 @@ use rovapi::{
 use rovapi_models::{
     BoardingRule, DeparturesPage, LocationType, Mode, NearbyStop, ReadyResponse, RouteDetails,
     RouteTripsPage, ScheduleMetadata, StopDetails, StopWithLines, StopsInRect, Timestamp,
-    TripDetails, TripShape,
+    TripDetails, TripProgress, TripShape, Vehicle, VehicleActivity,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -92,6 +95,13 @@ fn at(value: &str) -> Timestamp {
 }
 
 async fn fixture_app(temporary: &TemporaryDirectory) -> axum::Router {
+    fixture_app_with(temporary, None).await
+}
+
+async fn fixture_app_with(
+    temporary: &TemporaryDirectory,
+    realtime: Option<Arc<RealtimeState>>,
+) -> axum::Router {
     let data = DataDirectory::open(&temporary.0).unwrap();
     let version = ScheduleVersion::parse("fixture-v1").unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static_feed");
@@ -106,7 +116,11 @@ async fn fixture_app(temporary: &TemporaryDirectory) -> axum::Router {
     let reader = SqliteReader::open(data.database_path(&version))
         .await
         .unwrap();
-    router(AppState::with_schedule(reader))
+    let state = AppState::with_schedule(reader);
+    router(match realtime {
+        Some(realtime) => state.with_realtime(realtime),
+        None => state,
+    })
 }
 
 #[tokio::test]
@@ -401,6 +415,8 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
     assert!(ids.contains(&"station-ut"));
     assert!(ids.contains(&"bus-north"));
     assert!(!ids.contains(&"platform-a"));
+    // Stops without any service rank after those with service.
+    assert_eq!(ids.last(), Some(&"bus-north-opposite"));
     let station = results.iter().find(|s| s.stop.id == "station-ut").unwrap();
     assert_eq!(station.lines.as_ref().unwrap().len(), 2);
 
@@ -502,4 +518,112 @@ async fn trips_expose_calls_dates_and_shape() {
     let shape: TripShape = json(&app, "/trips/trip-late/shape").await;
     assert_eq!(shape.coordinates[0], [5.1100, 52.0885]);
     assert_eq!(shape.distances.unwrap()[2], 287.7);
+}
+
+fn run(journey: u32, day: jiff::civil::Date) -> JourneyKey {
+    JourneyKey {
+        data_owner: "EX".to_owned(),
+        line_planning_number: "8".to_owned(),
+        operating_day: day,
+        journey_number: journey,
+    }
+}
+
+#[tokio::test]
+async fn realtime_reports_merge_into_departures_trips_and_vehicles() {
+    let temporary = TemporaryDirectory::new();
+    let realtime = Arc::new(RealtimeState::new());
+    let saturday = date(2026, 10, 3);
+    // trip-day (EX:8:100) left platform A two minutes late; trip-late
+    // (EX:8:901) is cancelled.
+    realtime.apply_kv6([Kv6Event {
+        kind: Kv6Kind::Departure,
+        journey: run(100, saturday),
+        reinforcement: 0,
+        timestamp: at("2026-10-03T06:02:10Z"),
+        user_stop_code: Some("A".to_owned()),
+        passage_sequence: Some(0),
+        vehicle_number: Some(4321),
+        punctuality: Some(120),
+        position: Some((52.0890, 5.1101)),
+        distance_since_last_stop: None,
+    }]);
+    realtime.apply_kv17([Kv17Mutation {
+        journey: run(901, saturday),
+        reinforcement: 0,
+        timestamp: at("2026-10-03T05:00:00Z"),
+        change: JourneyChange::Cancel,
+        user_stop_code: None,
+    }]);
+    let app = fixture_app_with(&temporary, Some(realtime)).await;
+
+    let page: DeparturesPage = json(
+        &app,
+        "/stops/station-ut/departures?from=2026-10-03T07:00:00%2B02:00&limit=5",
+    )
+    .await;
+    let at_b = page
+        .departures
+        .iter()
+        .find(|d| d.trip.id == "trip-day" && d.stop.id == "platform-b")
+        .unwrap();
+    let live = at_b.realtime.as_ref().unwrap();
+    assert_eq!(live.delay_seconds, Some(120));
+    assert_eq!(live.expected_departure, Some(at("2026-10-03T06:12:00Z")));
+    assert_eq!(live.progress, TripProgress::Underway);
+    assert_eq!(live.vehicle_id.as_ref().unwrap(), "EX:4321");
+    let late = page
+        .departures
+        .iter()
+        .find(|d| d.trip.id == "trip-late")
+        .unwrap();
+    assert!(late.realtime.as_ref().unwrap().cancelled);
+
+    // The same trip on another day has no realtime data.
+    let other_day: DeparturesPage = json(
+        &app,
+        "/stops/platform-a/departures?from=2026-10-05T07:00:00%2B02:00&limit=1",
+    )
+    .await;
+    assert!(other_day.departures[0].realtime.is_none());
+
+    let trip: TripDetails = json(&app, "/trips/trip-day?date=2026-10-03").await;
+    let last = trip.calls.last().unwrap().realtime.as_ref().unwrap();
+    assert_eq!(last.expected_arrival, Some(at("2026-10-03T06:22:00Z")));
+
+    let vehicles: Vec<Vehicle> = json(
+        &app,
+        "/vehicles/in-rect?min_lat=52&min_lon=5&max_lat=53&max_lon=6",
+    )
+    .await;
+    assert_eq!(vehicles.len(), 1);
+    let vehicle = &vehicles[0];
+    assert_eq!(vehicle.id, "EX:4321");
+    assert_eq!(vehicle.activity, VehicleActivity::InTransit);
+    let vehicle_trip = vehicle.trip.as_ref().unwrap();
+    assert_eq!(vehicle_trip.trip.as_ref().unwrap().id, "trip-day");
+    assert_eq!(vehicle_trip.destination.as_ref().unwrap().id, "bus-north");
+    let single: Vehicle = json(&app, "/vehicles/EX:4321").await;
+    assert_eq!(single.id, "EX:4321");
+    let (status, _) = get(&app, "/vehicles/EX:9999").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn vehicles_are_unavailable_without_realtime() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app(&temporary).await;
+    let (status, body) = get(
+        &app,
+        "/vehicles/in-rect?min_lat=52&min_lon=5&max_lat=53&max_lon=6",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "realtime_unavailable");
+    let page: DeparturesPage = json(
+        &app,
+        "/stops/platform-a/departures?from=2026-10-03T07:00:00%2B02:00",
+    )
+    .await;
+    assert!(page.departures.iter().all(|d| d.realtime.is_none()));
 }
