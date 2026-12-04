@@ -41,13 +41,24 @@ const MIN_HEADING_DISTANCE_METRES: f64 = 15.0;
 /// told it lagged (and then gets a fresh snapshot).
 const LIVE_CHANNEL_CAPACITY: usize = 1024;
 
+/// The run a live vehicle is on, to look up its route with.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum LiveRun {
+    /// A BISON journey: its realtime ID on an operating day.
+    Journey { realtime_id: String, date: Date },
+    /// A train, by train number; the date is not reported.
+    Train(u32),
+}
+
 /// A change to a vehicle's position, published to live subscribers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveChange {
     /// The vehicle moved or turned; `previous` is where it was before.
+    /// The position's route fields are left empty.
     Moved {
         previous: Option<(f64, f64)>,
         position: LivePosition,
+        run: Option<LiveRun>,
     },
     /// The vehicle is no longer tracked; `last` is its last position.
     Forgotten { id: VehicleId, last: (f64, f64) },
@@ -230,17 +241,29 @@ impl RealtimeState {
         }
     }
 
-    /// Every tracked vehicle and train with a position inside the bounds.
-    pub fn live_positions(&self, bounds: &rovapi_models::Bounds) -> Vec<LivePosition> {
+    /// Every tracked vehicle and train with a position inside the bounds,
+    /// with the run it is on.
+    pub fn live_positions(
+        &self,
+        bounds: &rovapi_models::Bounds,
+    ) -> Vec<(LivePosition, Option<LiveRun>)> {
         let inner = self.read();
         let vehicles = inner.vehicles.iter().filter_map(|(key, vehicle)| {
             let position = vehicle.position?;
-            Some(vehicle_position(key, vehicle, position))
+            Some((
+                vehicle_position(key, vehicle, position),
+                vehicle_run(vehicle),
+            ))
         });
-        let trains = inner.train_positions.values().map(train_position);
+        let trains = inner.train_positions.values().map(|train| {
+            (
+                train_position(train),
+                Some(LiveRun::Train(train.train_number)),
+            )
+        });
         vehicles
             .chain(trains)
-            .filter(|live| bounds.contains(live.latitude, live.longitude))
+            .filter(|(live, _)| bounds.contains(live.latitude, live.longitude))
             .collect()
     }
 
@@ -309,6 +332,7 @@ impl RealtimeState {
                     changes.push(LiveChange::Moved {
                         previous: previous.map(|(position, _)| position),
                         position: train_position(&position),
+                        run: Some(LiveRun::Train(position.train_number)),
                     });
                 }
                 inner
@@ -565,7 +589,21 @@ fn vehicle_position(
         longitude,
         bearing: vehicle.bearing,
         observed_at: vehicle.observed_at,
+        mode: None,
+        line: None,
+        color: None,
     }
+}
+
+fn vehicle_run(vehicle: &VehicleStatus) -> Option<LiveRun> {
+    // Reinforcements share their journey's route.
+    vehicle
+        .journey
+        .as_ref()
+        .map(|(journey, _)| LiveRun::Journey {
+            realtime_id: journey.realtime_id(),
+            date: journey.operating_day,
+        })
 }
 
 fn train_position(train: &TrainPosition) -> LivePosition {
@@ -575,6 +613,9 @@ fn train_position(train: &TrainPosition) -> LivePosition {
         longitude: train.position.1,
         bearing: train.heading,
         observed_at: train.timestamp,
+        mode: None,
+        line: None,
+        color: None,
     }
 }
 
@@ -656,6 +697,7 @@ impl Inner {
         ((vehicle.position, vehicle.bearing) != before).then(|| LiveChange::Moved {
             previous: before.0,
             position: vehicle_position(&vehicle_key, vehicle, position),
+            run: vehicle_run(vehicle),
         })
     }
 
@@ -821,6 +863,11 @@ mod tests {
             LiveChange::Moved {
                 previous: None,
                 position,
+                run:
+                    Some(LiveRun::Journey {
+                        realtime_id,
+                        date: run_date,
+                    }),
             },
         ] = &batch[..]
         else {
@@ -828,6 +875,10 @@ mod tests {
         };
         assert_eq!(position.id, "GVB:2090");
         assert_eq!((position.latitude, position.longitude), (52.0, 5.0));
+        assert_eq!(
+            (realtime_id.as_str(), *run_date),
+            ("GVB:19:31484", date(2026, 12, 4))
+        );
 
         // Standing still is not news; moving is, with where it came from.
         state.apply_kv6([event(
@@ -848,6 +899,7 @@ mod tests {
             LiveChange::Moved {
                 previous: Some(previous),
                 position,
+                ..
             },
         ] = &batch[..]
         else {

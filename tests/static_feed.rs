@@ -842,3 +842,86 @@ async fn trains_get_platforms_delays_and_skipped_stops_from_infoplus() {
     .await;
     assert!(page.departures[0].realtime.is_none());
 }
+
+#[tokio::test]
+async fn live_positions_carry_their_route() {
+    use futures_util::{SinkExt, StreamExt};
+    use rovapi_models::{Bounds, LiveMessage, LiveRequest};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let temporary = TemporaryDirectory::new();
+    let realtime = Arc::new(RealtimeState::new());
+    let saturday = date(2026, 10, 3);
+    let report = |journey, vehicle, at: &str, position| Kv6Event {
+        kind: Kv6Kind::OnRoute,
+        journey: run(journey, saturday),
+        reinforcement: 0,
+        timestamp: at.parse().unwrap(),
+        user_stop_code: None,
+        passage_sequence: None,
+        vehicle_number: Some(vehicle),
+        punctuality: None,
+        position: Some(position),
+        distance_since_last_stop: None,
+    };
+    // Journey 100 is trip-day on route 8; journey 555 is not in the schedule.
+    realtime.apply_kv6([
+        report(100, 4321, "2026-10-03T06:02:10Z", (52.0890, 5.1101)),
+        report(555, 4322, "2026-10-03T06:02:10Z", (52.0891, 5.1102)),
+    ]);
+    let app = fixture_app_with(&temporary, Some(Arc::clone(&realtime))).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (mut client, _) = connect_async(format!("ws://{address}/vehicles/live"))
+        .await
+        .unwrap();
+    let bounds = Bounds {
+        min_lat: 52.0,
+        min_lon: 5.0,
+        max_lat: 52.2,
+        max_lon: 5.2,
+    };
+    let request = serde_json::to_string(&LiveRequest::Subscribe { bounds }).unwrap();
+    client.send(Message::text(request)).await.unwrap();
+    let mut next = async || loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(text) = message {
+            return serde_json::from_str::<LiveMessage>(&text).unwrap();
+        }
+    };
+
+    let LiveMessage::Snapshot { mut vehicles } = next().await else {
+        panic!("expected a snapshot");
+    };
+    vehicles.sort_by(|left, right| left.id.cmp(&right.id));
+    let routes: Vec<_> = vehicles
+        .iter()
+        .map(|vehicle| {
+            (
+                vehicle.id.as_str(),
+                vehicle.mode,
+                vehicle.line.as_deref(),
+                vehicle.color.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            ("EX:4321", Some(Mode::Bus), Some("8"), Some("005AA3")),
+            ("EX:4322", None, None, None),
+        ]
+    );
+
+    realtime.apply_kv6([report(100, 4321, "2026-10-03T06:02:30Z", (52.0900, 5.1101))]);
+    let LiveMessage::Update { vehicles } = next().await else {
+        panic!("expected an update");
+    };
+    assert_eq!(vehicles[0].line.as_deref(), Some("8"));
+}

@@ -6,8 +6,15 @@
 //! the vehicles inside; after that the server sends updates for vehicles
 //! that move inside or into the bounds, and removals for those that leave or
 //! are forgotten. All messages are JSON text frames.
+//!
+//! Positions carry their route's mode, line and colour, looked up once per
+//! run and cached for every connection.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use axum::{
     extract::{
@@ -16,20 +23,28 @@ use axum::{
     },
     response::Response,
 };
-use rovapi_models::{Bounds, LiveMessage, LiveRequest};
+use jiff::{Timestamp, civil::Date};
+use rovapi_models::{
+    Bounds, LiveMessage, LivePosition, LiveRequest, Mode, RouteSummary, VehicleId,
+};
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
-use tracing::debug;
+use tracing::{debug, warn};
 
-use super::coordinate;
+use super::{coordinate, run};
 use crate::{
+    AppState,
     error::ApiError,
-    realtime::state::{LiveBatch, LiveChange, RealtimeState},
+    realtime::state::{LiveBatch, LiveChange, LiveRun, RealtimeState},
 };
 
 /// Keeps idle connections alive through proxies, and notices dead peers.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// A client that does not take a message within this time is disconnected.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Runs whose route is remembered; older days are dropped beyond this.
+const MAX_CACHED_RUNS: usize = 100_000;
+
+type Located = (LivePosition, Option<LiveRun>);
 
 pub(crate) async fn live(
     State(state): super::State,
@@ -38,54 +53,81 @@ pub(crate) async fn live(
     let realtime = state.realtime.clone().ok_or_else(|| {
         ApiError::unavailable("realtime_unavailable", "realtime data is disabled")
     })?;
-    Ok(upgrade.on_upgrade(move |socket| serve(socket, realtime)))
+    Ok(upgrade.on_upgrade(move |socket| serve(socket, state, realtime)))
 }
 
-async fn serve(mut socket: WebSocket, realtime: Arc<RealtimeState>) {
+/// What a connection does next.
+enum Step {
+    Snapshot,
+    Changes(Vec<Located>, Vec<VehicleId>),
+    Error(String),
+    Idle,
+}
+
+async fn serve(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeState>) {
     let mut changes = realtime.subscribe_live();
     let mut bounds: Option<Bounds> = None;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
-    loop {
-        let replies = tokio::select! {
+    'connection: loop {
+        let step = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => match parse(&text) {
                     Ok(LiveRequest::Subscribe { bounds: new }) => {
                         // Changes from before the snapshot are in it already.
                         changes = changes.resubscribe();
                         bounds = Some(new);
-                        vec![LiveMessage::Snapshot { vehicles: realtime.live_positions(&new) }]
+                        Step::Snapshot
                     }
-                    Err(message) => vec![LiveMessage::Error { message }],
+                    Err(message) => Step::Error(message),
                 },
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => Vec::new(),
+                Some(Ok(_)) => Step::Idle,
             },
-            batch = changes.recv() => match batch {
-                Ok(batch) => bounds.map(|bounds| filter(&batch, &bounds)).unwrap_or_default(),
-                Err(RecvError::Lagged(skipped)) => {
+            batch = changes.recv() => match (batch, bounds) {
+                (Ok(batch), Some(bounds)) => {
+                    let (updates, removals) = filter(&batch, &bounds);
+                    Step::Changes(updates, removals)
+                }
+                (Ok(_), None) => Step::Idle,
+                (Err(RecvError::Lagged(skipped)), _) => {
                     debug!(skipped, "live client fell behind; sending a snapshot");
                     changes = changes.resubscribe();
-                    bounds
-                        .map(|bounds| LiveMessage::Snapshot {
-                            vehicles: realtime.live_positions(&bounds),
-                        })
-                        .into_iter()
-                        .collect()
+                    Step::Snapshot
                 }
-                Err(RecvError::Closed) => break,
+                (Err(RecvError::Closed), _) => break,
             },
             _ = ping.tick() => {
                 if !send(&mut socket, Message::Ping(Default::default())).await {
                     break;
                 }
-                Vec::new()
+                Step::Idle
             }
         };
+        let mut replies = Vec::new();
+        match step {
+            Step::Snapshot => {
+                if let Some(bounds) = bounds {
+                    let vehicles = enrich(&state, realtime.live_positions(&bounds)).await;
+                    replies.push(LiveMessage::Snapshot { vehicles });
+                }
+            }
+            Step::Changes(updates, removals) => {
+                if !updates.is_empty() {
+                    let vehicles = enrich(&state, updates).await;
+                    replies.push(LiveMessage::Update { vehicles });
+                }
+                if !removals.is_empty() {
+                    replies.push(LiveMessage::Remove { ids: removals });
+                }
+            }
+            Step::Error(message) => replies.push(LiveMessage::Error { message }),
+            Step::Idle => {}
+        }
         for reply in replies {
             let text = serde_json::to_string(&reply).expect("live messages serialize");
             if !send(&mut socket, Message::Text(Utf8Bytes::from(text))).await {
-                break;
+                break 'connection;
             }
         }
     }
@@ -113,17 +155,21 @@ fn parse(text: &str) -> Result<LiveRequest, String> {
     }
 }
 
-/// What a subscriber with `bounds` should hear about a batch: an update for
-/// vehicles now inside and a removal for those that left, either optional.
-fn filter(batch: &LiveBatch, bounds: &Bounds) -> Vec<LiveMessage> {
+/// What a subscriber with `bounds` should hear about a batch: the vehicles
+/// now inside, and those that left.
+fn filter(batch: &LiveBatch, bounds: &Bounds) -> (Vec<Located>, Vec<VehicleId>) {
     let inside = |(latitude, longitude): (f64, f64)| bounds.contains(latitude, longitude);
     let mut updates = Vec::new();
     let mut removals = Vec::new();
     for change in batch.iter() {
         match change {
-            LiveChange::Moved { previous, position } => {
+            LiveChange::Moved {
+                previous,
+                position,
+                run,
+            } => {
                 if inside((position.latitude, position.longitude)) {
-                    updates.push(position.clone());
+                    updates.push((position.clone(), run.clone()));
                 } else if previous.is_some_and(inside) {
                     removals.push(position.id.clone());
                 }
@@ -135,20 +181,149 @@ fn filter(batch: &LiveBatch, bounds: &Bounds) -> Vec<LiveMessage> {
             }
         }
     }
-    let mut messages = Vec::new();
-    if !updates.is_empty() {
-        messages.push(LiveMessage::Update { vehicles: updates });
+    (updates, removals)
+}
+
+/// Fills in each position's route details.
+async fn enrich(state: &AppState, positions: Vec<Located>) -> Vec<LivePosition> {
+    let routes = state
+        .live_routes
+        .resolve(state, positions.iter().filter_map(|(_, run)| run.as_ref()))
+        .await;
+    positions
+        .into_iter()
+        .map(|(mut position, run)| {
+            match run.as_ref().and_then(|run| routes.get(run)) {
+                Some(route) => {
+                    position.mode = Some(route.mode);
+                    position.line.clone_from(&route.line);
+                    position.color.clone_from(&route.color);
+                }
+                None if matches!(run, Some(LiveRun::Train(_))) => position.mode = Some(Mode::Rail),
+                None => {}
+            }
+            position
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LiveRoute {
+    mode: Mode,
+    line: Option<String>,
+    color: Option<String>,
+}
+
+impl From<RouteSummary> for LiveRoute {
+    fn from(route: RouteSummary) -> Self {
+        Self {
+            mode: route.mode,
+            line: route.short_name,
+            color: route.color,
+        }
     }
-    if !removals.is_empty() {
-        messages.push(LiveMessage::Remove { ids: removals });
+}
+
+/// The route of each run seen on the live stream, shared by all
+/// connections and forgotten when the schedule changes.
+#[derive(Debug, Default)]
+pub(crate) struct LiveRoutes {
+    inner: Mutex<RouteCache>,
+}
+
+#[derive(Debug, Default)]
+struct RouteCache {
+    generation: u64,
+    /// `None` for runs that are not in the schedule.
+    routes: HashMap<(String, Date), Option<LiveRoute>>,
+}
+
+impl LiveRoutes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RouteCache> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    messages
+
+    async fn resolve<'a>(
+        &self,
+        state: &AppState,
+        runs: impl Iterator<Item = &'a LiveRun>,
+    ) -> HashMap<LiveRun, LiveRoute> {
+        let Ok(schedule) = state.schedule() else {
+            return HashMap::new();
+        };
+        let generation = state.schedule_generation();
+        let today = Timestamp::now()
+            .to_zoned(schedule.timezone().clone())
+            .date();
+        let runs: HashSet<&LiveRun> = runs.collect();
+        let candidates: Vec<(&LiveRun, Vec<(String, Date)>)> = runs
+            .into_iter()
+            .map(|run| (run, keys(run, today)))
+            .collect();
+
+        let missing: Vec<(String, Date)> = {
+            let mut cache = self.lock();
+            if cache.generation != generation {
+                cache.routes.clear();
+                cache.generation = generation;
+            }
+            let missing: HashSet<&(String, Date)> = candidates
+                .iter()
+                .flat_map(|(_, keys)| keys)
+                .filter(|key| !cache.routes.contains_key(*key))
+                .collect();
+            missing.into_iter().cloned().collect()
+        };
+        if !missing.is_empty() {
+            let query = missing.clone();
+            match run(state, move |store, _| store.trips_by_realtime_id(&query)).await {
+                Ok(mut found) => {
+                    let mut cache = self.lock();
+                    if cache.generation == generation {
+                        if cache.routes.len() > MAX_CACHED_RUNS {
+                            let oldest = today.yesterday().unwrap_or(today);
+                            cache.routes.retain(|(_, date), _| *date >= oldest);
+                        }
+                        for key in missing {
+                            let route = found.remove(&key).map(|(_, route, _)| route.into());
+                            cache.routes.insert(key, route);
+                        }
+                    }
+                }
+                Err(error) => warn!(?error, "could not look up the routes of live vehicles"),
+            }
+        }
+
+        let cache = self.lock();
+        candidates
+            .into_iter()
+            .filter_map(|(run, keys)| {
+                let route = keys
+                    .iter()
+                    .find_map(|key| cache.routes.get(key).cloned().flatten())?;
+                Some((run.clone(), route))
+            })
+            .collect()
+    }
+}
+
+/// The scheduled runs that may be `run`, most likely first. A train's date
+/// is not reported: today's run, or yesterday's after midnight.
+fn keys(run: &LiveRun, today: Date) -> Vec<(String, Date)> {
+    match run {
+        LiveRun::Journey { realtime_id, date } => vec![(realtime_id.clone(), *date)],
+        LiveRun::Train(number) => {
+            let realtime_id = format!("IFF:{number}");
+            vec![
+                (realtime_id.clone(), today),
+                (realtime_id, today.yesterday().unwrap_or(today)),
+            ]
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use rovapi_models::{LivePosition, VehicleId};
-
     use super::*;
 
     fn moved(id: &str, previous: Option<(f64, f64)>, now: (f64, f64)) -> LiveChange {
@@ -160,7 +335,11 @@ mod tests {
                 longitude: now.1,
                 bearing: None,
                 observed_at: "2026-12-04T10:00:00Z".parse().unwrap(),
+                mode: None,
+                line: None,
+                color: None,
             },
+            run: None,
         }
     }
 
@@ -187,18 +366,15 @@ mod tests {
             },
         ]
         .into();
-        let messages = filter(&batch, &bounds);
-        let [
-            LiveMessage::Update { vehicles },
-            LiveMessage::Remove { ids },
-        ] = &messages[..]
-        else {
-            panic!("expected an update and a removal, got {messages:?}");
-        };
-        let updated: Vec<_> = vehicles.iter().map(|vehicle| vehicle.id.as_str()).collect();
+        let (updates, removals) = filter(&batch, &bounds);
+        let updated: Vec<_> = updates
+            .iter()
+            .map(|(vehicle, _)| vehicle.id.as_str())
+            .collect();
         assert_eq!(updated, ["A:1", "A:4"]);
-        assert_eq!(ids, &["A:2", "A:5"]);
-        assert!(filter(&vec![moved("A:3", None, (40.0, 5.0))].into(), &bounds).is_empty());
+        assert_eq!(removals, ["A:2", "A:5"]);
+        let (updates, removals) = filter(&vec![moved("A:3", None, (40.0, 5.0))].into(), &bounds);
+        assert!(updates.is_empty() && removals.is_empty());
     }
 
     #[test]
@@ -208,5 +384,17 @@ mod tests {
         assert!(parse(&request.replace("52.2", "51.0")).is_err());
         assert!(parse(&request.replace("5.2", "500.0")).is_err());
         assert!(parse(r#"{"type":"teleport"}"#).is_err());
+    }
+
+    #[test]
+    fn trains_may_be_on_yesterdays_run() {
+        let today = jiff::civil::date(2026, 12, 5);
+        assert_eq!(
+            keys(&LiveRun::Train(3052), today),
+            [
+                ("IFF:3052".to_owned(), today),
+                ("IFF:3052".to_owned(), jiff::civil::date(2026, 12, 4)),
+            ]
+        );
     }
 }

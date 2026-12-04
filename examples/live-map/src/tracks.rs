@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use eframe::egui::{Color32, Painter, Stroke};
-use rovapi_models::{LiveMessage, LivePosition, VehicleId};
+use rovapi_models::{LiveMessage, LivePosition, Mode, VehicleId};
 use walkers::{Projector, lat_lon};
 
 /// Positions kept per vehicle: the path is drawn as this many minus one
@@ -17,11 +17,25 @@ const MAX_STEP_DEGREES: f64 = 0.02;
 const LINE_WIDTH: f32 = 3.5;
 const DOT_RADIUS: f32 = 3.5;
 
-const TRAIN: Color32 = Color32::from_rgb(0xd9, 0x77, 0x06);
-const OTHER: Color32 = Color32::from_rgb(0x25, 0x63, 0xeb);
+/// The colour of a vehicle's path, by the mode of its route.
+fn colour(mode: Option<Mode>) -> Color32 {
+    match mode {
+        Some(Mode::Bus | Mode::Trolleybus) => Color32::from_rgb(0x25, 0x63, 0xeb),
+        Some(Mode::Tram | Mode::CableTram) => Color32::from_rgb(0xdc, 0x26, 0x26),
+        Some(Mode::Metro | Mode::Monorail) => Color32::from_rgb(0x7c, 0x3a, 0xed),
+        Some(Mode::Rail) => Color32::from_rgb(0xd9, 0x77, 0x06),
+        Some(Mode::Ferry) => Color32::from_rgb(0x08, 0x91, 0xb2),
+        // Runs that are not in the schedule, and rarer modes.
+        _ => Color32::from_rgb(0x6b, 0x72, 0x80),
+    }
+}
 
-/// Oldest first, as `(latitude, longitude)`.
-type Track = VecDeque<(f64, f64)>;
+#[derive(Default)]
+struct Track {
+    /// Oldest first, as `(latitude, longitude)`.
+    points: VecDeque<(f64, f64)>,
+    mode: Option<Mode>,
+}
 
 #[derive(Default)]
 pub struct Tracks {
@@ -65,6 +79,8 @@ impl Tracks {
     fn push(&mut self, vehicle: &LivePosition) {
         let point = (vehicle.latitude, vehicle.longitude);
         let track = self.tracks.entry(vehicle.id.clone()).or_default();
+        track.mode = vehicle.mode;
+        let track = &mut track.points;
         match track.back() {
             Some(&last) if last == point => return,
             Some(&(latitude, longitude))
@@ -85,13 +101,10 @@ impl Tracks {
     /// seen in one place only are dots.
     pub fn paint(&self, painter: &Painter, projector: &Projector) {
         let visible = painter.clip_rect().expand(50.0);
-        for (id, track) in &self.tracks {
-            let colour = if id.as_str().starts_with("NS:") {
-                TRAIN
-            } else {
-                OTHER
-            };
+        for track in self.tracks.values() {
+            let colour = colour(track.mode);
             let screen: Vec<_> = track
+                .points
                 .iter()
                 .map(|&(latitude, longitude)| {
                     projector.project(lat_lon(latitude, longitude)).to_pos2()
@@ -127,11 +140,14 @@ mod tests {
             longitude,
             bearing: None,
             observed_at: "2026-12-05T12:00:00Z".parse().unwrap(),
+            mode: Some(Mode::Bus),
+            line: Some("12".to_owned()),
+            color: None,
         }
     }
 
     fn track(tracks: &Tracks, id: &str) -> Vec<(f64, f64)> {
-        tracks.tracks[id].iter().copied().collect()
+        tracks.tracks[id].points.iter().copied().collect()
     }
 
     #[test]

@@ -889,4 +889,11 @@ pub struct LivePosition {
     pub bearing: Option<f64>,
     /// When the vehicle reported this position.
     pub observed_at: Timestamp,
+    /// The mode of the route the vehicle runs on; trains are always `rail`.
+    /// Absent when its run is not in the schedule.
+    pub mode: Option<Mode>,
+    /// The route's public name, such as `12`, or `Intercity` for trains.
+    pub line: Option<String>,
+    /// The route's colour as hex RGB without `#`, when the operator has one.
+    pub color: Option<String>,
 }

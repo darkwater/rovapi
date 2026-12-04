@@ -1,6 +1,9 @@
 use std::{
     any::Any,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{
+        Arc, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -35,7 +38,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct AppState {
     pub(crate) started_at: Instant,
     schedule: Arc<RwLock<Option<SqliteReader>>>,
+    /// Counts schedule replacements, so caches know when to start over.
+    schedule_generation: Arc<AtomicU64>,
     pub(crate) realtime: Option<Arc<RealtimeState>>,
+    pub(crate) live_routes: Arc<live::LiveRoutes>,
 }
 
 impl AppState {
@@ -43,7 +49,9 @@ impl AppState {
         Self {
             started_at: Instant::now(),
             schedule: Arc::new(RwLock::new(None)),
+            schedule_generation: Arc::new(AtomicU64::new(0)),
             realtime: None,
+            live_routes: Arc::default(),
         }
     }
 
@@ -60,10 +68,17 @@ impl AppState {
     }
 
     pub fn replace_schedule(&self, schedule: SqliteReader) -> Option<SqliteReader> {
-        self.schedule
+        let previous = self
+            .schedule
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .replace(schedule)
+            .replace(schedule);
+        self.schedule_generation.fetch_add(1, Ordering::Relaxed);
+        previous
+    }
+
+    pub(crate) fn schedule_generation(&self) -> u64 {
+        self.schedule_generation.load(Ordering::Relaxed)
     }
 
     pub fn has_schedule(&self) -> bool {
