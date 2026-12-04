@@ -1,0 +1,58 @@
+# ROVAPI as a systemd user service.
+#
+# Install:
+#   cargo install --path .                      # puts the binary in ~/.cargo/bin
+#   cp contrib/systemd/rovapi.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now rovapi
+#   loginctl enable-linger "$USER"              # keep it running without a login session
+#
+# Logs: journalctl --user -u rovapi -f
+#
+# The data directory is ~/.local/state/rovapi. To reuse an existing one (and
+# skip the first download and build), move it there before the first start:
+#   mv data ~/.local/state/rovapi
+#
+# A schedule rebuild takes about three minutes of one core and up to ~1.3 GB of
+# memory and ~7 GB of temporary disk; it runs at lower priority than the API.
+
+[Unit]
+Description=ROVAPI public transport API
+Documentation=https://github.com/darkwater/rovapi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/rovapi
+StateDirectory=rovapi
+Environment=ROVAPI_DATA_DIR=%S/rovapi
+Environment=ROVAPI_BIND_ADDRESS=127.0.0.1:3000
+Environment=RUST_LOG=rovapi=info,tower_http=warn
+# Optional, with their defaults:
+# Environment=ROVAPI_REFRESH_INTERVAL_MINUTES=120
+# Environment=ROVAPI_KEEP_SCHEDULES=2
+# Environment=ROVAPI_BISON_ENDPOINT=tcp://pubsub.besteffort.ndovloket.nl:7658
+# Environment=ROVAPI_INFOPLUS_ENDPOINT=tcp://pubsub.besteffort.ndovloket.nl:7664
+
+# The server drains connections for up to 10 s and stops background work
+# after 5 s on SIGTERM.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+# Only one process may hold the data directory, and the NDOV loket allows one
+# connection per stream, so never run two instances.
+
+# Share the machine politely: the API stays responsive, rebuilds yield.
+Nice=5
+CPUWeight=50
+IOWeight=50
+MemoryHigh=3G
+MemoryMax=4G
+
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
