@@ -140,6 +140,10 @@ impl DataDirectory {
         })
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn staging_path(&self, version: &ScheduleVersion) -> PathBuf {
         self.schedules
             .join(format!(".{}.sqlite.building", version.as_str()))

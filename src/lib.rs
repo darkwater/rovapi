@@ -13,3 +13,4 @@ pub use app::{AppState, router};
 pub use config::{Config, ConfigError};
 pub use rovapi_models as models;
 pub mod realtime;
+pub mod sources;

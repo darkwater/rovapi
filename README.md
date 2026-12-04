@@ -12,8 +12,8 @@ It is meant to power an OVinfo-style app: departure boards for the stops you
 care about, the lines serving them, trips and their routes on a map, and
 (planned) live vehicle positions and delays from NDOV.
 
-ROVAPI is a separate project from OVapi.nl; that service can still be used as
-an upstream source of Dutch GTFS data.
+ROVAPI reads its data directly from the NDOV loket (data.ndovloket.nl), the
+Dutch national access point, rather than through a GTFS conversion.
 
 The static GTFS importer and schedule API are implemented; realtime ingestion
 and live views are planned. See [PLAN.md](PLAN.md) for the broader architecture
@@ -22,16 +22,31 @@ models.
 
 ## Run locally
 
-Starting the server automatically checks the complete Dutch static feed at
-`https://gtfs.ovapi.nl/nl/gtfs-nl.zip`. The check runs at startup and then
-every `ROVAPI_REFRESH_INTERVAL_MINUTES` (default 120, +-10% jitter) using
-conditional requests, so unchanged feeds cost one cheap HTTP 304. Failures back
-off exponentially from 5 minutes up to the poll interval, and content that
-failed to import is not re-imported until upstream publishes a different file.
-Downloads are content-addressed, imported in a
-blocking worker, and atomically replace the active reader only after the new
-SQLite database has been validated. Until the first import completes,
-readiness returns HTTP 503 while the HTTP server remains available.
+### Schedule sources
+
+At startup and then every `ROVAPI_REFRESH_INTERVAL_MINUTES` (default 120,
++-10% jitter) the server mirrors its sources from the NDOV loket into
+`data/sources/`, downloading only files whose listing changed:
+
+| Source | Contents |
+| --- | --- |
+| `haltes/` (CHB) | The national stop register: stop places and quays with national IDs (`NL:S:…`, `NL:Q:…`), positions, accessibility, and which operator stop codes belong to which quay |
+| `netex/{operator}/` | Bus, tram, metro and ferry timetables per operator and concession (NeTEx): ARR, CXX, EBS, GVB, HTM, Keolis, Qbuzz, RET, the ferries and a few small operators |
+| `ns/` (IFF) | The rail timetable of NS and the regional train operators, with platforms |
+| OpenStreetMap | Railway tracks (via Overpass, refreshed weekly) to draw train route lines |
+
+When anything changed, it builds one GTFS feed from them, imports it into a new
+schedule database and activates it; a full build and import takes about three
+minutes. Operators publish several overlapping NeTEx files per concession; for
+each day the newest publication covering it is used. Train route lines are
+routed over the OpenStreetMap railway network through each train's stations and
+passing points (© OpenStreetMap contributors, ODbL). Readiness returns HTTP 503
+until the first schedule is active.
+
+Cross-border services (De Lijn, TEC, foreign trains beyond the border) and
+demand-responsive services are not included yet.
+
+Any GTFS feed can still be imported by hand with the commands below.
 
 The manual fetch command is also available for other feeds. Its version is an
 operator-chosen ASCII label and becomes the immutable schedule filename:
@@ -104,9 +119,10 @@ The API is unversioned while in development and changes freely. All bodies are
 JSON; errors are `{"error": {"code", "message"}}`. Responses are gzip-compressed
 when the client accepts it, and CORS allows any origin.
 
-Identifiers are the feed's own (`stoparea:17843`, `2993986`, `17562`). Stop and
-route IDs are mostly stable between OVapi publications; trip IDs are not, so
-use a trip's `realtime_id` plus service date when one must be remembered.
+Stops and stations use their national IDs from the stop register (`NL:Q:…`,
+`NL:S:…`; train platforms are `NL:S:ut:5`), which are stable. Lines and trips
+use the operators' NeTEx IDs and IFF service numbers, which change between
+publications; to remember a trip run, use its `realtime_id` and service date.
 
 | Endpoint | Purpose |
 | --- | --- |

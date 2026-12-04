@@ -70,6 +70,14 @@ CREATE VIRTUAL TABLE stop_spatial USING rtree(
     max_longitude
 );
 
+-- Codes operators use for a stop in realtime messages (KV6/KV15/KV17).
+CREATE TABLE stop_codes (
+    data_owner      TEXT NOT NULL,
+    user_stop_code  TEXT NOT NULL,
+    stop_id         INTEGER NOT NULL REFERENCES stops(id),
+    PRIMARY KEY (data_owner, user_stop_code, stop_id)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE routes (
     id          INTEGER PRIMARY KEY,
     source_id   TEXT NOT NULL UNIQUE,

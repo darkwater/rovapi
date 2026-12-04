@@ -10,14 +10,15 @@ use tracing::{error, info, warn};
 
 use crate::{
     AppState,
-    download::{DownloadError, DownloadOutcome, FeedDownloader},
+    download::DownloadError,
     gtfs::ImportLimits,
     schedule::{DataDirectory, ScheduleError, ScheduleVersion},
+    sources::{
+        fetch::{DEFAULT_LOGIN, Mirror},
+        pipeline,
+    },
     storage::{SCHEMA_VERSION, SqliteReader, StorageError},
 };
-
-pub const STATIC_FEED_URL: &str = "https://gtfs.ovapi.nl/nl/gtfs-nl.zip";
-const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// Import format label, derived from the storage schema so a schema bump can
@@ -29,6 +30,7 @@ fn import_format() -> String {
 #[derive(Debug)]
 pub enum RefreshError {
     Download(DownloadError),
+    Sources(String),
     Schedule(ScheduleError),
     Storage(StorageError),
     Worker(tokio::task::JoinError),
@@ -95,165 +97,61 @@ pub async fn refresh_once(
     state: &AppState,
     keep_schedules: usize,
 ) -> Result<(), RefreshError> {
-    let import_format = import_format();
-    let import_format = import_format.as_str();
-    let candidate = data.download_candidate_path();
-    if candidate.exists() {
-        std::fs::remove_file(&candidate).map_err(ScheduleError::from)?;
-    }
-
-    if let Some(version) = data.relabel_snapshot(STATIC_FEED_URL, import_format, |sha256| {
-        ScheduleVersion::parse(format!("nl-{import_format}-{sha256}"))
-    })? {
-        info!(
-            version = version.as_str(),
-            "import format changed; reusing the downloaded snapshot"
-        );
-    }
-
-    let validators = data.verified_download_validators(STATIC_FEED_URL, import_format)?;
-    info!(url = STATIC_FEED_URL, "checking static GTFS feed");
-    let downloader = FeedDownloader::new(MAX_SNAPSHOT_BYTES)?;
-    let outcome = match downloader
-        .download(STATIC_FEED_URL, &candidate, &validators)
+    let sources = data.root().join("sources");
+    let mirror = Mirror::new(
+        sources.join("ndov"),
+        (DEFAULT_LOGIN.0.to_owned(), DEFAULT_LOGIN.1.to_owned()),
+    )
+    .map_err(|error| RefreshError::Sources(error.to_string()))?;
+    info!("checking NDOV sources");
+    let inputs = pipeline::update_mirror(&mirror, &sources)
         .await
-    {
-        Ok(DownloadOutcome::NotModified) => {
-            info!(url = STATIC_FEED_URL, "static GTFS feed has not changed");
-            DownloadOutcome::NotModified
-        }
-        Ok(outcome) => outcome,
-        // With nothing to serve, a local snapshot beats waiting for upstream.
-        Err(error) if !state.has_schedule() => {
-            match data.cached_download(STATIC_FEED_URL, import_format)? {
-                Some(_) => {
-                    warn!(%error, "static GTFS feed unreachable; building from the local snapshot");
-                    DownloadOutcome::NotModified
-                }
-                None => return Err(error.into()),
-            }
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let (version, snapshot) = match outcome {
-        DownloadOutcome::NotModified => {
-            let Some(cached) = data.cached_download(STATIC_FEED_URL, import_format)? else {
-                // This should only be possible for legacy validator state. The
-                // next check will be unconditional because no digest is bound
-                // to those validators.
-                return Ok(());
-            };
-            cached
-        }
-        DownloadOutcome::Downloaded(downloaded) => {
-            let version =
-                ScheduleVersion::parse(format!("nl-{import_format}-{}", downloaded.sha256))?;
-            let snapshot = data.install_snapshot(&candidate, &version)?;
-            data.save_download_state(
-                STATIC_FEED_URL,
-                downloaded.validators,
-                &downloaded.sha256,
-                &version,
-                import_format,
-            )?;
-            info!(
-                version = version.as_str(),
-                bytes = downloaded.bytes,
-                path = %snapshot.display(),
-                "static GTFS snapshot stored"
-            );
-            (version, snapshot)
-        }
-    };
+        .map_err(|error| RefreshError::Sources(error.to_string()))?;
+    let version =
+        ScheduleVersion::parse(format!("ndov-{}-{}", import_format(), inputs.fingerprint))?;
 
     if data
         .active()?
         .is_some_and(|active| active.version == version)
         && state.has_schedule()
     {
-        info!(
-            version = version.as_str(),
-            "static GTFS schedule is already active"
-        );
+        info!(version = version.as_str(), "schedule is up to date");
         return Ok(());
     }
 
-    let mut reader = None;
-    if data.database_path(&version).is_file() {
-        match SqliteReader::open(data.database_path(&version)).await {
-            Ok(existing) => {
-                warn!(
-                    version = version.as_str(),
-                    "schedule is already installed; reusing it"
-                );
-                reader = Some(existing);
-            }
-            Err(StorageError::UnsupportedSchema { actual, expected }) => {
-                warn!(
-                    version = version.as_str(),
-                    actual_schema = actual,
-                    expected_schema = expected,
-                    "installed schedule uses an unsupported schema; rebuilding from snapshot"
-                );
-                remove_database(&data.database_path(&version))?;
-                if !snapshot.is_file() {
-                    return Err(ScheduleError::Io(std::io::Error::other(format!(
-                        "snapshot for {} is missing; the next check will download it again",
-                        version.as_str()
-                    )))
-                    .into());
-                }
-            }
-            Err(error) => return Err(error.into()),
+    let reader = match SqliteReader::open(data.database_path(&version)).await {
+        Ok(reader) => {
+            info!(
+                version = version.as_str(),
+                "schedule is already installed; reusing it"
+            );
+            reader
         }
-    }
-
-    let reader = match reader {
-        Some(reader) => reader,
-        None => {
-            if data.import_failed(STATIC_FEED_URL)? {
+        Err(_) => {
+            if failed_build(&data)?.as_deref() == Some(version.as_str()) {
                 warn!(
                     version = version.as_str(),
-                    "skipping static GTFS import: this exact content failed to import before; \
-                     waiting for a new upstream file"
+                    "skipping build: these sources failed before; waiting for new ones"
                 );
                 return Ok(());
             }
-            let import_data = Arc::clone(&data);
-            let import_version = version.clone();
-            let import_snapshot = snapshot.clone();
-            let imported = tokio::task::spawn_blocking(move || {
-                let file = File::open(import_snapshot).map_err(ScheduleError::from)?;
-                import_data.import_and_install(&import_version, file, ImportLimits::default())
+            let build_data = Arc::clone(&data);
+            let build_version = version.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                build_and_install(&build_data, &inputs, &build_version)
             })
-            .await;
-            let summary = match imported {
-                Ok(Ok(summary)) => summary,
-                Ok(Err(error)) => {
-                    remember_failure(&data);
-                    return Err(error.into());
-                }
-                Err(error) => {
-                    remember_failure(&data);
-                    return Err(error.into());
-                }
-            };
-            info!(
-                version = version.as_str(),
-                stops = summary.stops,
-                patterns = summary.patterns,
-                routes = summary.routes,
-                trips = summary.trips,
-                stop_times = summary.stop_times,
-                "static GTFS schedule imported"
-            );
+            .await?;
+            if let Err(error) = built {
+                remember_failed_build(&data, &version);
+                return Err(error);
+            }
             SqliteReader::open(data.database_path(&version)).await?
         }
     };
 
     data.activate(&version)?;
     drop(state.replace_schedule(reader));
-    info!(version = version.as_str(), "static GTFS schedule activated");
+    info!(version = version.as_str(), "schedule activated");
 
     let prune_data = Arc::clone(&data);
     match tokio::task::spawn_blocking(move || prune_data.prune(keep_schedules)).await {
@@ -264,29 +162,76 @@ pub async fn refresh_once(
     Ok(())
 }
 
-fn remember_failure(data: &DataDirectory) {
-    if let Err(error) = data.mark_import_failed(STATIC_FEED_URL) {
-        warn!(%error, "could not record the failed import");
+/// Builds a GTFS feed from the mirrored sources and imports it.
+fn build_and_install(
+    data: &DataDirectory,
+    inputs: &pipeline::Inputs,
+    version: &ScheduleVersion,
+) -> Result<(), RefreshError> {
+    let work = data
+        .root()
+        .join("schedules")
+        .join(format!(".{}.feed.building", version.as_str()));
+    let feed = data
+        .root()
+        .join("schedules")
+        .join(format!(".{}.gtfs.building", version.as_str()));
+    let _ = std::fs::remove_dir_all(&work);
+    let today = jiff::Zoned::now()
+        .with_time_zone(
+            jiff::tz::TimeZone::get("Europe/Amsterdam")
+                .map_err(|error| RefreshError::Sources(error.to_string()))?,
+        )
+        .date();
+    let result = pipeline::build_feed(inputs, &work, &feed, version.as_str(), today)
+        .map_err(|error| RefreshError::Sources(error.to_string()))
+        .and_then(|summary| {
+            info!(?summary, "built GTFS feed from NDOV sources");
+            let file = File::open(&feed).map_err(ScheduleError::from)?;
+            let summary = data.import_and_install(version, file, ImportLimits::large())?;
+            info!(
+                version = version.as_str(),
+                stops = summary.stops,
+                routes = summary.routes,
+                trips = summary.trips,
+                stop_times = summary.stop_times,
+                "schedule imported"
+            );
+            Ok(())
+        });
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_file(&feed);
+    result
+}
+
+fn failed_build_path(data: &DataDirectory) -> std::path::PathBuf {
+    data.root().join("state").join("failed-build")
+}
+
+fn failed_build(data: &DataDirectory) -> Result<Option<String>, ScheduleError> {
+    match std::fs::read_to_string(failed_build_path(data)) {
+        Ok(version) => Ok(Some(version.trim().to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn remove_database(path: &std::path::Path) -> Result<(), ScheduleError> {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut candidate = path.as_os_str().to_os_string();
-        candidate.push(suffix);
-        match std::fs::remove_file(std::path::PathBuf::from(candidate)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+fn remember_failed_build(data: &DataDirectory, version: &ScheduleVersion) {
+    let path = failed_build_path(data);
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, version.as_str()));
+    if let Err(error) = written {
+        warn!(%error, "could not record the failed build");
     }
-    Ok(())
 }
 
 impl fmt::Display for RefreshError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Download(error) => write!(formatter, "{error}"),
+            Self::Sources(error) => write!(formatter, "{error}"),
             Self::Schedule(error) => write!(formatter, "{error}"),
             Self::Storage(error) => write!(formatter, "{error}"),
             Self::Worker(error) => write!(formatter, "GTFS import worker failed: {error}"),

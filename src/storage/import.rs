@@ -24,6 +24,7 @@ pub struct ImportSummary {
     pub service_dates: u64,
     pub shape_points: u64,
     pub transfers: u64,
+    pub stop_codes: u64,
     pub trips: u64,
     pub stop_times: u64,
     pub patterns: u64,
@@ -107,6 +108,7 @@ impl Importer<'_> {
         self.trips(archive)?;
         self.stop_times(archive)?;
         self.transfers(archive)?;
+        self.stop_codes(archive)?;
         self.phase("loaded GTFS files");
         self.derive_trip_patterns()?;
         self.phase("derived trip patterns");
@@ -441,6 +443,25 @@ impl Importer<'_> {
                 stop_time.drop_off_type,
                 stop_time.timepoint,
                 stop_time.shape_dist_traveled,
+            ])?;
+            Ok::<_, StorageError>(())
+        })?;
+        Ok(())
+    }
+
+    fn stop_codes<R: Read + Seek>(
+        &mut self,
+        archive: &mut GtfsArchive<R>,
+    ) -> Result<(), StorageError> {
+        let mut statement = self.transaction.prepare(
+            "INSERT OR IGNORE INTO stop_codes(data_owner, user_stop_code, stop_id) VALUES (?1, ?2, ?3)",
+        )?;
+        let stops = &self.stops;
+        self.summary.stop_codes = archive.visit_stop_codes(|code| {
+            statement.execute(params![
+                code.data_owner,
+                code.user_stop_code,
+                lookup(stops, "stop", &code.stop_id)?,
             ])?;
             Ok::<_, StorageError>(())
         })?;

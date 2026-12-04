@@ -1,0 +1,309 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PublicationDelivery xmlns="http://www.netex.org.uk/netex" version="ntx:1.1" xmlns:gml="http://www.opengis.net/gml/3.2">
+    <PublicationTimestamp>2026-12-02T18:18:00</PublicationTimestamp>
+    <ParticipantRef>GVB</ParticipantRef>
+    <dataObjects>
+        <CompositeFrame version="any" id="NL:GVB:CompositeFrame:Predefined">
+            <TypeOfFrameRef ref="NL:BISON:TypeOfFrame:NL_DOVA_LISTS" version="9.3.0"/>
+        </CompositeFrame>
+        <CompositeFrame version="1" id="NL:GVB:CompositeFrame:Timetable">
+            <ValidBetween>
+                <FromDate>2026-12-07T00:00:00</FromDate>
+                <ToDate>2027-03-07T00:00:00</ToDate>
+            </ValidBetween>
+            <frames>
+                <ServiceCalendarFrame version="1" id="NL:GVB:ServiceCalendarFrame:1">
+                    <dayTypes>
+                        <DayType version="1" id="NL:GVB:DayType:weekday">
+                            <Name>Weekday</Name>
+                            <properties>
+                                <PropertyOfDay><DaysOfWeek>Monday Tuesday Wednesday Thursday Friday</DaysOfWeek></PropertyOfDay>
+                            </properties>
+                        </DayType>
+                        <DayType version="1" id="NL:GVB:DayType:dates">
+                            <Name>Some dates</Name>
+                        </DayType>
+                    </dayTypes>
+                    <dayTypeAssignments>
+                        <DayTypeAssignment version="1" id="NL:GVB:DayTypeAssignment:1">
+                            <Date>2026-12-07</Date>
+                            <DayTypeRef ref="NL:GVB:DayType:dates" version="1"/>
+                        </DayTypeAssignment>
+                        <DayTypeAssignment version="1" id="NL:GVB:DayTypeAssignment:2">
+                            <Date>2026-12-08</Date>
+                            <DayTypeRef ref="NL:GVB:DayType:dates" version="1"/>
+                        </DayTypeAssignment>
+                        <DayTypeAssignment version="1" id="NL:GVB:DayTypeAssignment:3">
+                            <Date>2026-12-12</Date>
+                            <DayTypeRef ref="NL:GVB:DayType:dates" version="1"/>
+                        </DayTypeAssignment>
+                    </dayTypeAssignments>
+                    <contentValidityConditions>
+                        <AvailabilityCondition version="1" id="NL:GVB:AvailabilityCondition:weeks">
+                            <FromDate>2026-12-07T00:00:00</FromDate>
+                            <ToDate>2026-12-20T00:00:00</ToDate>
+                            <ValidDayBits>11111001111100</ValidDayBits>
+                        </AvailabilityCondition>
+                        <AvailabilityCondition version="1" id="NL:GVB:AvailabilityCondition:no-tuesday">
+                            <Name>Not available</Name>
+                            <FromDate>2026-12-08T00:00:00</FromDate>
+                            <ToDate>2026-12-08T00:00:00</ToDate>
+                            <IsAvailable>false</IsAvailable>
+                            <ValidDayBits>1</ValidDayBits>
+                        </AvailabilityCondition>
+                    </contentValidityConditions>
+                </ServiceCalendarFrame>
+                <ServiceFrame version="1" id="NL:GVB:ServiceFrame:1">
+                    <organisations>
+                        <Operator version="1" id="NL:GVB:Operator:GVB">
+                            <Name>GVB &amp; Co</Name>
+                            <CustomerServiceContactDetails>
+                                <Phone>0900-80 11</Phone>
+                                <Url>http://www.gvb.nl/klantenservice</Url>
+                            </CustomerServiceContactDetails>
+                        </Operator>
+                    </organisations>
+                    <lines>
+                        <Line version="1" id="NL:GVB:Line:19">
+                            <privateCodes>
+                                <PrivateCode type="LinePlanningNumber">19</PrivateCode>
+                            </privateCodes>
+                            <Name>Lijn 19</Name>
+                            <TransportMode>tram</TransportMode>
+                            <PublicCode>19</PublicCode>
+                            <OperatorRef ref="NL:GVB:Operator:GVB" version="1"/>
+                            <Presentation>
+                                <Colour>77216f</Colour>
+                                <TextColour>FFFFFF</TextColour>
+                            </Presentation>
+                            <AccessibilityAssessment version="1" id="NL:GVB:AccessibilityAssessment:19">
+                                <MobilityImpairedAccess>true</MobilityImpairedAccess>
+                            </AccessibilityAssessment>
+                        </Line>
+                    </lines>
+                    <destinationDisplays>
+                        <DestinationDisplay version="1" id="NL:GVB:DestinationDisplay:BRD">
+                            <Name>Bredius</Name>
+                            <FrontText>Bredius </FrontText>
+                        </DestinationDisplay>
+                    </destinationDisplays>
+                    <scheduledStopPoints>
+                        <ScheduledStopPoint version="1" id="NL:GVB:ScheduledStopPoint:08013">
+                            <privateCodes><PrivateCode type="UserStopCode">08013</PrivateCode></privateCodes>
+                            <Name>Azartplein</Name>
+                            <Location><gml:pos>124367 487727</gml:pos></Location>
+                            <ForAlighting>true</ForAlighting>
+                            <ForBoarding>true</ForBoarding>
+                        </ScheduledStopPoint>
+                        <ScheduledStopPoint version="1" id="NL:GVB:ScheduledStopPoint:08012">
+                            <privateCodes><PrivateCode type="UserStopCode">08012</PrivateCode></privateCodes>
+                            <Name>Rietlandpark</Name>
+                            <Location><gml:pos>124400 487100</gml:pos></Location>
+                        </ScheduledStopPoint>
+                        <ScheduledStopPoint version="1" id="NL:GVB:ScheduledStopPoint:08260">
+                            <privateCodes><PrivateCode type="UserStopCode">08260</PrivateCode></privateCodes>
+                            <Name>Zeeburgerdijk</Name>
+                            <Location><gml:pos>124800 486500</gml:pos></Location>
+                        </ScheduledStopPoint>
+                    </scheduledStopPoints>
+                    <stopAssignments>
+                        <PassengerStopAssignment version="1" id="NL:GVB:PassengerStopAssignment:08013">
+                            <ScheduledStopPointRef ref="NL:GVB:ScheduledStopPoint:08013" version="1"/>
+                            <QuayRef ref="NL:CHB:Quay:30007007" version="any"/>
+                        </PassengerStopAssignment>
+                        <PassengerStopAssignment version="1" id="NL:GVB:PassengerStopAssignment:08260">
+                            <ScheduledStopPointRef ref="NL:GVB:ScheduledStopPoint:08260" version="1"/>
+                            <QuayRef ref="NL:CHB:Quay:30007009" version="any"/>
+                        </PassengerStopAssignment>
+                    </stopAssignments>
+                    <routePoints>
+                        <RoutePoint version="1" id="NL:GVB:RoutePoint:08013"/>
+                    </routePoints>
+                    <routeLinks>
+                        <RouteLink version="1" id="NL:GVB:RouteLink:08013-08012">
+                            <Distance>700</Distance>
+                            <gml:LineString gml:id="a">
+                                <gml:posList>124367 487727 124367 487427 124400 487100</gml:posList>
+                            </gml:LineString>
+                        </RouteLink>
+                        <RouteLink version="1" id="NL:GVB:RouteLink:08012-T1">
+                            <Distance>100</Distance>
+                            <gml:LineString gml:id="b">
+                                <gml:posList>124400 487100 124400 487000</gml:posList>
+                            </gml:LineString>
+                        </RouteLink>
+                        <RouteLink version="1" id="NL:GVB:RouteLink:T1-08260">
+                            <Distance>500</Distance>
+                            <gml:LineString gml:id="c">
+                                <gml:posList>124400 487000 124800 486500</gml:posList>
+                            </gml:LineString>
+                        </RouteLink>
+                    </routeLinks>
+                    <routes>
+                        <Route version="1" id="NL:GVB:Route:19-1">
+                            <LineRef ref="NL:GVB:Line:19" version="1"/>
+                            <DirectionType>inbound</DirectionType>
+                            <pointsInSequence>
+                                <PointOnRoute version="1" id="NL:GVB:PointOnRoute:19-1-1">
+                                    <RoutePointRef ref="NL:GVB:RoutePoint:08013" version="1"/>
+                                    <OnwardRouteLinkRef ref="NL:GVB:RouteLink:08013-08012" version="1"/>
+                                </PointOnRoute>
+                                <PointOnRoute version="1" id="NL:GVB:PointOnRoute:19-1-2">
+                                    <RoutePointRef ref="NL:GVB:RoutePoint:08012" version="1"/>
+                                    <OnwardRouteLinkRef ref="NL:GVB:RouteLink:08012-T1" version="1"/>
+                                </PointOnRoute>
+                                <PointOnRoute version="1" id="NL:GVB:PointOnRoute:19-1-3">
+                                    <RoutePointRef ref="NL:GVB:RoutePoint:T1" version="1"/>
+                                    <OnwardRouteLinkRef ref="NL:GVB:RouteLink:T1-08260" version="1"/>
+                                </PointOnRoute>
+                                <PointOnRoute version="1" id="NL:GVB:PointOnRoute:19-1-4">
+                                    <RoutePointRef ref="NL:GVB:RoutePoint:08260" version="1"/>
+                                </PointOnRoute>
+                            </pointsInSequence>
+                        </Route>
+                    </routes>
+                    <journeyPatterns>
+                        <ServiceJourneyPattern version="1" id="NL:GVB:ServiceJourneyPattern:19-1">
+                            <RouteRef ref="NL:GVB:Route:19-1" version="1"/>
+                            <DirectionType>inbound</DirectionType>
+                            <DestinationDisplayRef ref="NL:GVB:DestinationDisplay:BRD" version="1"/>
+                            <pointsInSequence>
+                                <StopPointInJourneyPattern version="1" id="NL:GVB:SPIJP:19-1-1">
+                                    <ScheduledStopPointRef ref="NL:GVB:ScheduledStopPoint:08013" version="1"/>
+                                    <OnwardTimingLinkRef ref="NL:GVB:TimingLink:08013-08012" version="1"/>
+                                    <IsWaitPoint>true</IsWaitPoint>
+                                </StopPointInJourneyPattern>
+                                <StopPointInJourneyPattern version="1" id="NL:GVB:SPIJP:19-1-2">
+                                    <ScheduledStopPointRef ref="NL:GVB:ScheduledStopPoint:08012" version="1"/>
+                                    <OnwardTimingLinkRef ref="NL:GVB:TimingLink:08012-T1" version="1"/>
+                                </StopPointInJourneyPattern>
+                                <TimingPointInJourneyPattern version="1" id="NL:GVB:TPIJP:19-1-3">
+                                    <TimingPointRef ref="NL:GVB:TimingPoint:T1" version="1"/>
+                                    <OnwardTimingLinkRef ref="NL:GVB:TimingLink:T1-08260" version="1"/>
+                                </TimingPointInJourneyPattern>
+                                <StopPointInJourneyPattern version="1" id="NL:GVB:SPIJP:19-1-4">
+                                    <ScheduledStopPointRef ref="NL:GVB:ScheduledStopPoint:08260" version="1"/>
+                                </StopPointInJourneyPattern>
+                            </pointsInSequence>
+                        </ServiceJourneyPattern>
+                        <DeadRunJourneyPattern version="1" id="NL:GVB:DeadRunJourneyPattern:1">
+                            <RouteRef ref="NL:GVB:Route:19-1" version="1"/>
+                        </DeadRunJourneyPattern>
+                    </journeyPatterns>
+                </ServiceFrame>
+                <TimetableFrame version="1" id="NL:GVB:TimetableFrame:1">
+                    <timeDemandTypes>
+                        <TimeDemandType version="1" id="NL:GVB:TimeDemandType:19-1-a">
+                            <runTimes>
+                                <JourneyRunTime version="1" id="NL:GVB:JRT:1">
+                                    <TimingLinkRef ref="NL:GVB:TimingLink:08013-08012" version="1"/>
+                                    <RunTime>PT1M35.4S</RunTime>
+                                </JourneyRunTime>
+                                <JourneyRunTime version="1" id="NL:GVB:JRT:2">
+                                    <TimingLinkRef ref="NL:GVB:TimingLink:08012-T1" version="1"/>
+                                    <RunTime>PT20.4S</RunTime>
+                                </JourneyRunTime>
+                                <JourneyRunTime version="1" id="NL:GVB:JRT:3">
+                                    <TimingLinkRef ref="NL:GVB:TimingLink:T1-08260" version="1"/>
+                                    <RunTime>PT56.5S</RunTime>
+                                </JourneyRunTime>
+                            </runTimes>
+                            <waitTimes>
+                                <JourneyWaitTime version="1" id="NL:GVB:JWT:1">
+                                    <ScheduledStopPointRef ref="NL:GVB:ScheduledStopPoint:08012" version="1"/>
+                                    <WaitTime>PT30S</WaitTime>
+                                </JourneyWaitTime>
+                            </waitTimes>
+                        </TimeDemandType>
+                    </timeDemandTypes>
+                    <vehicleJourneys>
+                        <ServiceJourney version="1" id="NL:GVB:ServiceJourney:19-1">
+                            <validityConditions>
+                                <AvailabilityConditionRef ref="NL:GVB:AvailabilityCondition:weeks" version="1"/>
+                                <AvailabilityConditionRef ref="NL:GVB:AvailabilityCondition:no-tuesday" version="1"/>
+                            </validityConditions>
+                            <privateCodes><PrivateCode type="JourneyNumber">31484</PrivateCode></privateCodes>
+                            <DepartureTime>06:00:00</DepartureTime>
+                            <DepartureDayOffset>0</DepartureDayOffset>
+                            <dayTypes>
+                                <DayTypeRef ref="NL:GVB:DayType:dates" version="1"/>
+                            </dayTypes>
+                            <ServiceJourneyPatternRef ref="NL:GVB:ServiceJourneyPattern:19-1" version="1"/>
+                            <TimeDemandTypeRef ref="NL:GVB:TimeDemandType:19-1-a" version="1"/>
+                        </ServiceJourney>
+                        <ServiceJourney version="1" id="NL:GVB:ServiceJourney:19-2">
+                            <validityConditions>
+                                <AvailabilityConditionRef ref="NL:GVB:AvailabilityCondition:weeks" version="1"/>
+                            </validityConditions>
+                            <privateCodes><PrivateCode type="JourneyNumber">31485</PrivateCode></privateCodes>
+                            <DepartureTime>23:59:00</DepartureTime>
+                            <DepartureDayOffset>0</DepartureDayOffset>
+                            <ServiceJourneyPatternRef ref="NL:GVB:ServiceJourneyPattern:19-1" version="1"/>
+                            <TimeDemandTypeRef ref="NL:GVB:TimeDemandType:19-1-a" version="1"/>
+                        </ServiceJourney>
+                        <ServiceJourney version="1" id="NL:GVB:ServiceJourney:19-3">
+                            <validityConditions>
+                                <AvailabilityConditionRef ref="NL:GVB:AvailabilityCondition:weeks" version="1"/>
+                            </validityConditions>
+                            <privateCodes><PrivateCode type="JourneyNumber">31486</PrivateCode></privateCodes>
+                            <DepartureTime>00:10:00</DepartureTime>
+                            <DepartureDayOffset>1</DepartureDayOffset>
+                            <ServiceJourneyPatternRef ref="NL:GVB:ServiceJourneyPattern:19-1" version="1"/>
+                            <TimeDemandTypeRef ref="NL:GVB:TimeDemandType:19-1-a" version="1"/>
+                        </ServiceJourney>
+                        <ServiceJourney version="1" id="NL:GVB:ServiceJourney:19-4">
+                            <privateCodes><PrivateCode type="JourneyNumber">31487</PrivateCode></privateCodes>
+                            <DepartureTime>08:00:00</DepartureTime>
+                            <dayTypes>
+                                <DayTypeRef ref="NL:GVB:DayType:weekday" version="1"/>
+                                <DayTypeRef ref="NL:GVB:DayType:dates" version="1"/>
+                            </dayTypes>
+                            <ServiceJourneyPatternRef ref="NL:GVB:ServiceJourneyPattern:19-1" version="1"/>
+                            <TimeDemandTypeRef ref="NL:GVB:TimeDemandType:19-1-a" version="1"/>
+                        </ServiceJourney>
+                        <ServiceJourney version="1" id="NL:GVB:ServiceJourney:19-5">
+                            <validityConditions>
+                                <AvailabilityConditionRef ref="NL:GVB:AvailabilityCondition:weeks" version="1"/>
+                            </validityConditions>
+                            <privateCodes><PrivateCode type="JourneyNumber">31488</PrivateCode></privateCodes>
+                            <DepartureTime>10:00:00</DepartureTime>
+                            <ServiceJourneyPatternRef ref="NL:GVB:ServiceJourneyPattern:19-1" version="1"/>
+                            <passingTimes>
+                                <TimetabledPassingTime version="1" id="NL:GVB:TPT:1">
+                                    <StopPointInJourneyPatternRef ref="NL:GVB:SPIJP:19-1-1" version="1"/>
+                                    <DepartureTime>10:00:00</DepartureTime>
+                                </TimetabledPassingTime>
+                                <TimetabledPassingTime version="1" id="NL:GVB:TPT:2">
+                                    <StopPointInJourneyPatternRef ref="NL:GVB:SPIJP:19-1-2" version="1"/>
+                                    <ArrivalTime>10:03:00</ArrivalTime>
+                                    <DepartureTime>10:03:30</DepartureTime>
+                                </TimetabledPassingTime>
+                                <TimetabledPassingTime version="1" id="NL:GVB:TPT:4">
+                                    <StopPointInJourneyPatternRef ref="NL:GVB:SPIJP:19-1-4" version="1"/>
+                                    <ArrivalTime>00:05:00</ArrivalTime>
+                                    <ArrivalDayOffset>1</ArrivalDayOffset>
+                                </TimetabledPassingTime>
+                            </passingTimes>
+                        </ServiceJourney>
+                        <DeadRun version="1" id="NL:GVB:DeadRun:1">
+                            <privateCodes><PrivateCode type="JourneyNumber">10431</PrivateCode></privateCodes>
+                            <DepartureTime>05:00:00</DepartureTime>
+                            <DeadRunJourneyPatternRef ref="NL:GVB:DeadRunJourneyPattern:1" version="1"/>
+                            <TimeDemandTypeRef ref="NL:GVB:TimeDemandType:19-1-a" version="1"/>
+                        </DeadRun>
+                    </vehicleJourneys>
+                </TimetableFrame>
+                <VehicleScheduleFrame version="1" id="NL:GVB:VehicleScheduleFrame:1">
+                    <blocks>
+                        <Block version="1" id="NL:GVB:Block:7">
+                            <journeys>
+                                <DeadRunRef ref="NL:GVB:DeadRun:1" version="1"/>
+                                <ServiceJourneyRef ref="NL:GVB:ServiceJourney:19-1" version="1"/>
+                            </journeys>
+                        </Block>
+                    </blocks>
+                </VehicleScheduleFrame>
+            </frames>
+        </CompositeFrame>
+    </dataObjects>
+</PublicationDelivery>

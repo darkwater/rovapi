@@ -25,7 +25,7 @@ use crate::gtfs::{GtfsError, ValidationReport};
 
 /// Version of `schema.sql`. Bump it whenever the schema or the meaning of the
 /// imported data changes; databases with another version are rebuilt.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -61,12 +61,22 @@ impl fmt::Display for StorageError {
                 formatter,
                 "unsupported SQLite schema version {actual}; expected {expected}"
             ),
-            Self::Validation(report) => write!(
-                formatter,
-                "GTFS validation failed with {} reported and {} omitted issues",
-                report.issues.len(),
-                report.omitted_issue_count
-            ),
+            Self::Validation(report) => {
+                write!(
+                    formatter,
+                    "GTFS validation failed with {} reported and {} omitted issues",
+                    report.issues.len(),
+                    report.omitted_issue_count
+                )?;
+                for issue in report.issues.iter().take(5) {
+                    write!(
+                        formatter,
+                        "; {} ({}): {}",
+                        issue.code, issue.record, issue.message
+                    )?;
+                }
+                Ok(())
+            }
             Self::WorkerStopped => write!(formatter, "schedule query worker stopped"),
         }
     }

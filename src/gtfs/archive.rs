@@ -8,7 +8,8 @@ use serde::de::DeserializeOwned;
 use zip::ZipArchive;
 
 use super::{
-    Agency, Calendar, CalendarDate, FeedInfo, Route, ShapePoint, Stop, StopTime, Transfer, Trip,
+    Agency, Calendar, CalendarDate, FeedInfo, Route, ShapePoint, Stop, StopCode, StopTime,
+    Transfer, Trip,
 };
 
 const REQUIRED_FILES: &[&str] = &[
@@ -23,6 +24,17 @@ const REQUIRED_FILES: &[&str] = &[
 pub struct ImportLimits {
     pub max_files: usize,
     pub max_uncompressed_bytes: u64,
+}
+
+impl ImportLimits {
+    /// For feeds ROVAPI builds itself, which need no protection from
+    /// decompression bombs but can be larger than downloaded feeds.
+    pub fn large() -> Self {
+        Self {
+            max_files: 64,
+            max_uncompressed_bytes: 16 * 1024 * 1024 * 1024,
+        }
+    }
 }
 
 impl Default for ImportLimits {
@@ -136,6 +148,17 @@ impl<R: Read + Seek> GtfsArchive<R> {
         E: From<GtfsError>,
     {
         self.visit_optional_file("transfers.txt", visitor)
+    }
+
+    /// ROVAPI extension: operator stop codes (`stop_id,data_owner,user_stop_code`).
+    pub fn visit_stop_codes<E>(
+        &mut self,
+        visitor: impl FnMut(StopCode) -> Result<(), E>,
+    ) -> Result<u64, E>
+    where
+        E: From<GtfsError>,
+    {
+        self.visit_optional_file("stop_codes.txt", visitor)
     }
 
     pub fn visit_feed_info<E>(

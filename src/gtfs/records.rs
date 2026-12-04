@@ -183,3 +183,12 @@ pub struct CalendarDate {
     pub date: GtfsDate,
     pub exception_type: u8,
 }
+
+/// ROVAPI extension (`stop_codes.txt`): the codes operators use for a stop in
+/// realtime messages (KV6, KV15, KV17 `userstopcode`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct StopCode {
+    pub stop_id: String,
+    pub data_owner: String,
+    pub user_stop_code: String,
+}

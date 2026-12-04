@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<export>
+  <quays>
+    <quay>
+      <quaycode>NL:Q:10380001</quaycode>
+      <quayref>NL:CHB:Quay:10380001</quayref>
+      <stopplacecode>NL:S:lwrsgv</stopplacecode>
+      <stopplaceref>NL:CHB:StopPlace:lwrsgv</stopplaceref>
+      <userstopcodes>
+        <userstopcodedata>
+          <dataownercode>WPD</dataownercode>
+          <userstopcode>10380001</userstopcode>
+          <validfrom>2023-12-09 13:31:29</validfrom>
+        </userstopcodedata>
+      </userstopcodes>
+    </quay>
+    <quay>
+      <quaycode>NL:Q:zlsh_1</quaycode>
+      <quayref>NL:CHB:Quay:8400746_1</quayref>
+      <stopplacecode>NL:S:zlsh</stopplacecode>
+      <stopplaceref>NL:CHB:StopPlace:8400746</stopplaceref>
+      <userstopcodes>
+        <userstopcodedata>
+          <dataownercode>NS</dataownercode>
+          <userstopcode>zlsh_1</userstopcode>
+          <validfrom>2023-11-17 14:31:18</validfrom>
+        </userstopcodedata>
+        <userstopcodedata>
+          <dataownercode>KEOLIS</dataownercode>
+          <userstopcode>10101</userstopcode>
+          <validfrom>2023-12-10 00:00:00</validfrom>
+        </userstopcodedata>
+      </userstopcodes>
+    </quay>
+    <quay>
+      <quaycode>NL:Q:99999999</quaycode>
+      <quayref>NL:CHB:Quay:99999999</quayref>
+      <stopplacecode>NL:S:99999999</stopplacecode>
+      <stopplaceref>NL:CHB:StopPlace:99999999</stopplaceref>
+      <userstopcodes>
+        <userstopcodedata>
+          <dataownercode>GVB</dataownercode>
+          <userstopcode>9999</userstopcode>
+          <validfrom>2027-01-10 00:00:00</validfrom>
+        </userstopcodedata>
+      </userstopcodes>
+    </quay>
+  </quays>
+  <stopplaces>
+    <stopplace>
+      <stopplacecode>NL:S:zlsh</stopplacecode>
+      <stopplaceref>NL:CHB:StopPlace:8400746</stopplaceref>
+      <userstopcodes>
+        <userstopcodedata>
+          <dataownercode>NS</dataownercode>
+          <userstopcode>zlsh</userstopcode>
+          <validfrom>2022-12-14 10:19:05</validfrom>
+        </userstopcodedata>
+      </userstopcodes>
+    </stopplace>
+  </stopplaces>
+</export>
