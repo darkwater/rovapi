@@ -138,22 +138,24 @@ impl Selection {
     pub fn show(&mut self, ui: &mut egui::Ui, seconds: bool) -> bool {
         let mut open = true;
         let live = self.live.as_ref();
-        ui.horizontal(|ui| {
-            if let Some(live) = live {
-                let (background, text) = tracks::badge_colours(live);
-                let label = live.line.as_deref().unwrap_or("?");
-                egui::Frame::new()
-                    .fill(background)
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(6, 2))
-                    .show(ui, |ui| ui.label(RichText::new(label).strong().color(text)));
+        // The close button first, from the right, so a long title truncates
+        // instead of pushing it away.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("✕").on_hover_text("Close").clicked() {
+                open = false;
             }
-            let title = live.map_or_else(|| self.id.to_string(), tracks::title);
-            ui.heading(title);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("✕").on_hover_text("Close").clicked() {
-                    open = false;
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if let Some(live) = live {
+                    let (background, text) = tracks::badge_colours(live);
+                    let label = live.line.as_deref().unwrap_or("?");
+                    egui::Frame::new()
+                        .fill(background)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| ui.label(RichText::new(label).strong().color(text)));
                 }
+                let title = live.map_or_else(|| self.id.to_string(), tracks::title);
+                ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
             });
         });
 
@@ -172,13 +174,11 @@ impl Selection {
                         .as_ref()
                         .and_then(|trip| trip.destination.as_ref())
                     {
-                        ui.label(RichText::new(format!("to {}", destination.name)).size(16.0));
+                        let text = RichText::new(format!("to {}", destination.name)).size(16.0);
+                        ui.add(egui::Label::new(text).truncate());
                     }
                     ui.add_space(6.0);
-                    egui::Grid::new("vehicle details")
-                        .num_columns(2)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| rows(ui, vehicle));
+                    rows(ui, vehicle);
                 }
             }
         }
@@ -194,40 +194,80 @@ impl Selection {
 }
 
 /// The trip's stops with their times, the passed ones dimmed and the
-/// list scrolled once to where the vehicle is.
+/// list scrolled once to where the vehicle is. Each row is the planned
+/// time, a slot as wide as the widest delay, and the stop's name, cut short
+/// with an ellipsis when it does not fit.
 fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, seconds: bool) {
     let mut scrolled = !scroll;
-    egui::Grid::new("stops")
-        .num_columns(2)
-        .spacing([12.0, 3.0])
-        .show(ui, |ui| {
-            for call in &trip.calls {
-                let status = call.realtime.as_ref().and_then(|live| live.status);
-                let (planned, delay) = call_time(call, seconds);
-                let style = |text: RichText| match status {
-                    Some(CallStatus::Departed) => text.weak(),
-                    Some(CallStatus::Skipped) => text.weak().strikethrough(),
-                    Some(CallStatus::AtStop) => text.strong(),
-                    _ => text,
-                };
-                let row = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(style(RichText::new(planned).monospace()));
-                        if let Some((text, late)) = times::delay(delay, seconds) {
-                            let colour = if late { times::LATE } else { times::EARLY };
-                            ui.label(style(RichText::new(text).monospace().color(colour)));
+    let rows: Vec<_> = trip
+        .calls
+        .iter()
+        .map(|call| {
+            let status = call.realtime.as_ref().and_then(|live| live.status);
+            let (planned, delay) = call_time(call, seconds);
+            // Only the current delay is known: it says nothing about stops
+            // already passed.
+            let passed = matches!(status, Some(CallStatus::Departed | CallStatus::Skipped));
+            let delay = (!passed).then(|| times::delay(delay, seconds)).flatten();
+            (call, status, planned, delay)
+        })
+        .collect();
+    let delay_width = rows
+        .iter()
+        .filter_map(|(.., delay)| delay.as_ref())
+        .map(|(text, _)| text_width(ui, RichText::new(text)))
+        .fold(0.0, f32::max);
+    for (call, status, planned, delay) in rows {
+        let style = |text: RichText| match status {
+            Some(CallStatus::Departed) => text.weak(),
+            Some(CallStatus::Skipped) => text.weak().strikethrough(),
+            Some(CallStatus::AtStop) => text.strong(),
+            _ => text,
+        };
+        let row = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(style(RichText::new(planned)));
+                if delay_width > 0.0 {
+                    column(ui, delay_width, |ui| {
+                        if let Some((text, late)) = &delay {
+                            let colour = if *late { times::LATE } else { times::EARLY };
+                            ui.label(style(RichText::new(text).color(colour)));
                         }
-                    })
-                    .response;
-                ui.label(style(RichText::new(&call.stop.name)));
-                ui.end_row();
-                if !scrolled && status != Some(CallStatus::Departed) {
-                    row.scroll_to_me(Some(egui::Align::Center));
-                    scrolled = true;
+                    });
                 }
-            }
-        });
+                ui.add(egui::Label::new(style(RichText::new(&call.stop.name))).truncate());
+            })
+            .response;
+        if !scrolled && status != Some(CallStatus::Departed) {
+            row.scroll_to_me(Some(egui::Align::Center));
+            scrolled = true;
+        }
+    }
+}
+
+/// A column `width` wide, its contents on the left.
+fn column(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
+    let height = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            contents(ui);
+        },
+    );
+}
+
+/// How wide `text` is drawn in this ui's style.
+fn text_width(ui: &egui::Ui, text: RichText) -> f32 {
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    galley.size().x
 }
 
 /// A call's planned local clock time, and how far the expected time is
@@ -249,11 +289,8 @@ fn call_time(call: &StopCall, seconds: bool) -> (String, i64) {
 }
 
 fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
-    let mut row = |label: &str, value: String| {
-        ui.label(RichText::new(label).weak());
-        ui.label(value);
-        ui.end_row();
-    };
+    let mut rows = Vec::new();
+    let mut row = |label: &'static str, value: String| rows.push((label, value));
     row("Delay", delay(vehicle.delay_seconds));
     row("Status", activity(vehicle.activity).to_owned());
     let age = Timestamp::now()
@@ -289,6 +326,19 @@ fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
         .is_none_or(|route| route.mode != Mode::Rail)
     {
         row("Vehicle", vehicle.number.to_string());
+    }
+    let width = rows
+        .iter()
+        .map(|(label, _)| text_width(ui, RichText::new(*label).weak()))
+        .fold(0.0, f32::max);
+    for (label, value) in rows {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            column(ui, width, |ui| {
+                ui.label(RichText::new(label).weak());
+            });
+            ui.add(egui::Label::new(value).truncate());
+        });
     }
 }
 
