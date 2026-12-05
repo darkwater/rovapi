@@ -241,8 +241,8 @@ impl eframe::App for LiveMap {
             &mut self.memory,
             lat_lon(START.0, START.1),
         )
-        .show(ui, |ui, _response, projector, _memory| {
-            tracks.paint(ui.painter(), projector);
+        .show(ui, |ui, response, projector, _memory| {
+            tracks.paint(ui, response, projector);
             viewport(projector)
         })
         .inner;

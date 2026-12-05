@@ -2438,10 +2438,12 @@ dependencies = [
  "jiff-static 0.2.46",
  "jiff-tzdb",
  "jiff-tzdb-platform",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -4151,6 +4153,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "ewebsock",
+ "jiff 0.2.46",
  "log",
  "rovapi-models",
  "serde_json",

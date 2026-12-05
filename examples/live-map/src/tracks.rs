@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use eframe::egui::{Color32, Painter, Stroke};
-use rovapi_models::{LiveMessage, LivePosition, Mode, VehicleId};
+use eframe::egui::{self, Color32, Response, RichText, Stroke, Ui};
+use rovapi_models::{LiveMessage, LivePosition, Mode, Timestamp, VehicleId};
 use walkers::{Projector, lat_lon};
 
 /// Positions kept per vehicle: the path is drawn as this many minus one
@@ -16,25 +16,54 @@ const FADE: f32 = 0.7;
 const MAX_STEP_DEGREES: f64 = 0.02;
 const LINE_WIDTH: f32 = 3.5;
 const DOT_RADIUS: f32 = 3.5;
+/// How close (in points) the pointer must be to a dot to describe it.
+const HOVER_RADIUS: f32 = 12.0;
 
-/// The colour of a vehicle's path, by the mode of its route.
-fn colour(mode: Option<Mode>) -> Color32 {
-    match mode {
-        Some(Mode::Bus | Mode::Trolleybus) => Color32::from_rgb(0x25, 0x63, 0xeb),
-        Some(Mode::Tram | Mode::CableTram) => Color32::from_rgb(0xdc, 0x26, 0x26),
-        Some(Mode::Metro | Mode::Monorail) => Color32::from_rgb(0x7c, 0x3a, 0xed),
-        Some(Mode::Rail) => Color32::from_rgb(0xd9, 0x77, 0x06),
-        Some(Mode::Ferry) => Color32::from_rgb(0x08, 0x91, 0xb2),
+/// The colour of a vehicle: its line's colour when the operator publishes
+/// one, otherwise a muted colour for its mode, so the two are not confused.
+fn colour(vehicle: &LivePosition) -> Color32 {
+    if let Some(colour) = vehicle.color.as_deref().and_then(parse_hex) {
+        return colour;
+    }
+    match vehicle.mode {
+        Some(Mode::Bus | Mode::Trolleybus) => Color32::from_rgb(0x7d, 0x8a, 0xa3),
+        Some(Mode::Tram | Mode::CableTram) => Color32::from_rgb(0xa8, 0x7f, 0x86),
+        Some(Mode::Metro | Mode::Monorail) => Color32::from_rgb(0x94, 0x88, 0xad),
+        Some(Mode::Rail) => Color32::from_rgb(0xb0, 0xa0, 0x7a),
+        Some(Mode::Ferry) => Color32::from_rgb(0x7a, 0x9f, 0xa6),
         // Runs that are not in the schedule, and rarer modes.
-        _ => Color32::from_rgb(0x6b, 0x72, 0x80),
+        _ => Color32::from_rgb(0x8c, 0x8c, 0x8c),
     }
 }
 
-#[derive(Default)]
+/// `RRGGBB`, as GTFS route colours are written.
+fn parse_hex(hex: &str) -> Option<Color32> {
+    let value = u32::from_str_radix(hex, 16)
+        .ok()
+        .filter(|_| hex.len() == 6)?;
+    let [_, red, green, blue] = value.to_be_bytes();
+    Some(Color32::from_rgb(red, green, blue))
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Bus => "Bus",
+        Mode::Trolleybus => "Trolleybus",
+        Mode::Tram | Mode::CableTram => "Tram",
+        Mode::Metro => "Metro",
+        Mode::Rail => "Train",
+        Mode::Ferry => "Ferry",
+        Mode::Monorail => "Monorail",
+        Mode::AerialLift => "Cable car",
+        Mode::Funicular => "Funicular",
+        Mode::Other => "Vehicle",
+    }
+}
+
 struct Track {
     /// Oldest first, as `(latitude, longitude)`.
     points: VecDeque<(f64, f64)>,
-    mode: Option<Mode>,
+    latest: LivePosition,
 }
 
 #[derive(Default)]
@@ -58,12 +87,12 @@ impl Tracks {
                 let present: HashSet<&VehicleId> =
                     vehicles.iter().map(|vehicle| &vehicle.id).collect();
                 self.tracks.retain(|id, _| present.contains(id));
-                for vehicle in &vehicles {
+                for vehicle in vehicles {
                     self.push(vehicle);
                 }
             }
             LiveMessage::Update { vehicles } => {
-                for vehicle in &vehicles {
+                for vehicle in vehicles {
                     self.push(vehicle);
                 }
             }
@@ -76,33 +105,43 @@ impl Tracks {
         }
     }
 
-    fn push(&mut self, vehicle: &LivePosition) {
+    fn push(&mut self, vehicle: LivePosition) {
         let point = (vehicle.latitude, vehicle.longitude);
-        let track = self.tracks.entry(vehicle.id.clone()).or_default();
-        track.mode = vehicle.mode;
-        let track = &mut track.points;
-        match track.back() {
+        let track = self
+            .tracks
+            .entry(vehicle.id.clone())
+            .or_insert_with(|| Track {
+                points: VecDeque::new(),
+                latest: vehicle.clone(),
+            });
+        track.latest = vehicle;
+        let points = &mut track.points;
+        match points.back() {
             Some(&last) if last == point => return,
             Some(&(latitude, longitude))
                 if (latitude - point.0).abs() > MAX_STEP_DEGREES
                     || (longitude - point.1).abs() > MAX_STEP_DEGREES =>
             {
-                track.clear();
+                points.clear();
             }
             _ => {}
         }
-        track.push_back(point);
-        if track.len() > MAX_POINTS {
-            track.pop_front();
+        points.push_back(point);
+        if points.len() > MAX_POINTS {
+            points.pop_front();
         }
     }
 
     /// Draws each vehicle as a dot at its last position, trailing its path
-    /// with the newest segment strongest.
-    pub fn paint(&self, painter: &Painter, projector: &Projector) {
+    /// with the newest segment strongest, and describes the vehicle nearest
+    /// the pointer.
+    pub fn paint(&self, ui: &Ui, response: &Response, projector: &Projector) {
+        let painter = ui.painter();
         let visible = painter.clip_rect().expand(50.0);
+        let pointer = response.hover_pos();
+        let mut nearest: Option<(f32, egui::Pos2, &Track)> = None;
         for track in self.tracks.values() {
-            let colour = colour(track.mode);
+            let colour = colour(&track.latest);
             let screen: Vec<_> = track
                 .points
                 .iter()
@@ -121,11 +160,63 @@ impl Tracks {
                 );
                 alpha *= FADE;
             }
-            if let Some(&last) = screen.last() {
-                painter.circle_filled(last, DOT_RADIUS, colour);
+            let Some(&last) = screen.last() else {
+                continue;
+            };
+            painter.circle_filled(last, DOT_RADIUS, colour);
+            if let Some(pointer) = pointer {
+                let distance = last.distance_sq(pointer);
+                if nearest.is_none_or(|(closest, _, _)| distance < closest) {
+                    nearest = Some((distance, last, track));
+                }
             }
         }
+
+        let Some((distance, dot, track)) = nearest else {
+            return;
+        };
+        if distance > HOVER_RADIUS * HOVER_RADIUS {
+            return;
+        }
+        painter.circle_stroke(
+            dot,
+            DOT_RADIUS + 3.0,
+            Stroke::new(2.0, ui.visuals().strong_text_color()),
+        );
+        egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, dot)
+            .gap(DOT_RADIUS + 6.0)
+            .show(|ui| describe(ui, &track.latest));
     }
+}
+
+fn describe(ui: &mut Ui, vehicle: &LivePosition) {
+    let (operator, number) = vehicle
+        .id
+        .as_str()
+        .split_once(':')
+        .unwrap_or(("", vehicle.id.as_str()));
+    let title = match (vehicle.mode, vehicle.line.as_deref()) {
+        // Train "lines" are the service, such as Intercity; add the number.
+        (Some(Mode::Rail), Some(service)) => format!("{service} {number}"),
+        (Some(Mode::Rail), None) => format!("Train {number}"),
+        (Some(mode), Some(line)) => format!("{} {line}", mode_name(mode)),
+        (Some(mode), None) => mode_name(mode).to_owned(),
+        (None, _) => "Not on a scheduled trip".to_owned(),
+    };
+    ui.label(RichText::new(title).strong());
+    if vehicle.mode == Some(Mode::Rail) {
+        ui.label(operator);
+    } else {
+        ui.label(format!("{operator} · vehicle {number}"));
+    }
+    let age = Timestamp::now()
+        .duration_since(vehicle.observed_at)
+        .as_secs()
+        .max(0);
+    ui.label(match age {
+        0..60 => format!("Reported {age} s ago"),
+        _ => format!("Reported {} min ago", age / 60),
+    });
 }
 
 #[cfg(test)]
@@ -183,5 +274,16 @@ mod tests {
             ids: vec![VehicleId::from("A:1".to_owned())],
         });
         assert_eq!(tracks.len(), 0);
+    }
+
+    #[test]
+    fn line_colours_come_first_then_muted_mode_colours() {
+        let mut vehicle = at("A:1", 52.0, 5.0);
+        assert_eq!(colour(&vehicle), Color32::from_rgb(0x7d, 0x8a, 0xa3));
+        vehicle.color = Some("FF0010".to_owned());
+        assert_eq!(colour(&vehicle), Color32::from_rgb(0xff, 0x00, 0x10));
+        vehicle.color = Some("nonsense".to_owned());
+        assert_eq!(colour(&vehicle), Color32::from_rgb(0x7d, 0x8a, 0xa3));
+        assert_eq!(parse_hex("12345"), None);
     }
 }
