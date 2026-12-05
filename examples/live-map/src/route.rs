@@ -6,7 +6,6 @@ use walkers::{Projector, lat_lon};
 
 use crate::tracks::{self, Settings};
 
-const SHAPE_OPACITY: f32 = 0.35;
 /// The route is drawn this much narrower than vehicle paths.
 const SHAPE_WIDTH_SHARE: f32 = 0.6;
 const STOP_RADIUS: f32 = 3.0;
@@ -22,14 +21,13 @@ pub fn paint(
 ) {
     let pixel = 1.0 / painter.ctx().pixels_per_point();
     if let Some(shape) = shape {
-        let route = colour.gamma_multiply(SHAPE_OPACITY);
         let width = settings.line_width * SHAPE_WIDTH_SHARE;
         let points: Vec<_> = shape
             .coordinates
             .iter()
             .map(|&[longitude, latitude]| {
                 let at = projector.project(lat_lon(latitude, longitude)).to_pos2();
-                (at, route, width)
+                (at, colour, width)
             })
             .collect();
         let mut mesh = Mesh::default();
