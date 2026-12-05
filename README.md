@@ -128,6 +128,12 @@ The API is unversioned while in development and changes freely. All bodies are
 JSON; errors are `{"error": {"code", "message"}}`. Responses are gzip-compressed
 when the client accepts it, and CORS allows any origin.
 
+IDs in paths are written readably: letters, digits and `-._:@*` as they are,
+`#` as `~`, `|` as `!` and spaces as `+`, and anything else percent-encoded
+(so a literal `~` is `%7E`). `rovapi_models::encode_path_segment` does this;
+plain percent-encoding is accepted too. A trip `…:6037#LN:P11557` is
+`/trips/…:6037~LN:P11557`.
+
 Stops and stations use their national IDs from the stop register (`NL:Q:…`,
 `NL:S:…`; train platforms are `NL:S:ut:5`), which are stable. Lines and trips
 use the operators' NeTEx IDs and IFF service numbers, which change between

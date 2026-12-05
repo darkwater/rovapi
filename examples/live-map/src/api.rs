@@ -31,20 +31,6 @@ pub fn fetch_json<T: DeserializeOwned>(
     });
 }
 
-/// `text` as one path segment, so IDs like `NL:ARR:ServiceJourney:1#LN:2`
-/// survive the trip.
-pub fn segment(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~:".contains(&byte) {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
 /// Values that never change for a URL, such as a trip's shape: each is
 /// fetched once and kept, up to `capacity` of them (oldest dropped first).
 pub struct Cache<V> {
@@ -113,19 +99,5 @@ impl<V: DeserializeOwned + Send + Sync + 'static> Cache<V> {
             }
         });
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ids_become_single_path_segments() {
-        assert_eq!(
-            segment("NL:ARR:ServiceJourney:714540:444:6037#LN:P11557"),
-            "NL:ARR:ServiceJourney:714540:444:6037%23LN:P11557"
-        );
-        assert_eq!(segment("a b/c"), "a%20b%2Fc");
     }
 }

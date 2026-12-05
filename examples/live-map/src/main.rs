@@ -340,7 +340,11 @@ impl eframe::App for LiveMap {
             .as_ref()
             .and_then(Selection::trip_id)
             .and_then(|trip| {
-                let url = format!("{}/trips/{}/shape", self.api, api::segment(trip.as_str()));
+                let url = format!(
+                    "{}/trips/{}/shape",
+                    self.api,
+                    rovapi_models::encode_path_segment(trip.as_str())
+                );
                 self.shapes.get(&context, &url, now)
             });
         let shape_colour = self

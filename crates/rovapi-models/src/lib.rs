@@ -107,6 +107,58 @@ macro_rules! id_type {
     };
 }
 
+/// Characters common in IDs but not allowed (or confusing) in a URL path,
+/// written as these safe ones instead, so URLs stay readable:
+/// `NL:ARR:ServiceJourney:1#LN:2` becomes `NL:ARR:ServiceJourney:1~LN:2`.
+const PATH_ALIASES: [(char, char); 3] = [('#', '~'), ('|', '!'), (' ', '+')];
+
+/// An ID as one URL path segment: letters, digits and `-._:@*` as they are,
+/// the characters in [`PATH_ALIASES`] as their safe stand-ins, and anything
+/// else (the stand-ins themselves included) percent-encoded.
+pub fn encode_path_segment(id: &str) -> String {
+    let mut encoded = String::with_capacity(id.len());
+    for character in id.chars() {
+        if character.is_ascii_alphanumeric() || "-._:@*".contains(character) {
+            encoded.push(character);
+        } else if let Some(&(_, alias)) = PATH_ALIASES.iter().find(|(from, _)| *from == character) {
+            encoded.push(alias);
+        } else {
+            let mut bytes = [0; 4];
+            for byte in character.encode_utf8(&mut bytes).bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    encoded
+}
+
+/// The ID in a raw (still percent-encoded) URL path segment, undoing
+/// [`encode_path_segment`]. `None` when the percent-encoding is broken.
+pub fn decode_path_segment(segment: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(segment.len());
+    let mut rest = segment.bytes();
+    while let Some(byte) = rest.next() {
+        match byte {
+            b'%' => {
+                let high = char::from(rest.next()?).to_digit(16)?;
+                let low = char::from(rest.next()?).to_digit(16)?;
+                bytes.push((high * 16 + low) as u8);
+            }
+            _ => match PATH_ALIASES
+                .iter()
+                .find(|(_, alias)| u32::from(*alias) == u32::from(byte))
+            {
+                Some(&(original, _)) => {
+                    let mut buffer = [0; 4];
+                    bytes.extend_from_slice(original.encode_utf8(&mut buffer).as_bytes());
+                }
+                None => bytes.push(byte),
+            },
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 id_type!(AgencyId, "agency");
 id_type!(PatternId, "route pattern");
 id_type!(RouteId, "route");
@@ -778,6 +830,28 @@ pub struct RouteTripsQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_round_trip_through_readable_path_segments() {
+        for (id, segment) in [
+            (
+                "NL:ARR:ServiceJourney:714540:444:6037#LN:P11557",
+                "NL:ARR:ServiceJourney:714540:444:6037~LN:P11557",
+            ),
+            ("CXX:Hermes Bravo", "CXX:Hermes+Bravo"),
+            ("RET:12|3", "RET:12!3"),
+            ("a/b?c", "a%2Fb%3Fc"),
+            ("odd~!+", "odd%7E%21%2B"),
+            ("Café", "Caf%C3%A9"),
+            ("NL:S:ut*1@x_y-z.w", "NL:S:ut*1@x_y-z.w"),
+        ] {
+            assert_eq!(encode_path_segment(id), segment);
+            assert_eq!(decode_path_segment(segment).as_deref(), Some(id));
+        }
+        // Plain percent-encoding works too.
+        assert_eq!(decode_path_segment("a%23b%20c").as_deref(), Some("a#b c"));
+        assert_eq!(decode_path_segment("bad%2"), None);
+    }
 
     #[test]
     fn identifiers_are_transparent_strings_on_the_wire() {

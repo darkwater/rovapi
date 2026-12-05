@@ -11,8 +11,8 @@ pub(crate) mod vehicles;
 use std::sync::Arc;
 
 use axum::extract::{
-    Path, Query,
-    rejection::{PathRejection, QueryRejection},
+    Query, RawPathParams,
+    rejection::{QueryRejection, RawPathParamsRejection},
 };
 use rovapi_models::MAX_LIMIT;
 
@@ -23,7 +23,8 @@ use crate::{
 };
 
 pub(crate) type State = axum::extract::State<Arc<AppState>>;
-pub(crate) type PathParam = Result<Path<String>, PathRejection>;
+/// An ID in the URL path, still encoded; see [`path`].
+pub(crate) type PathParam = Result<RawPathParams, RawPathParamsRejection>;
 pub(crate) type QueryParams<T> = Result<Query<T>, QueryRejection>;
 
 /// Runs `query` against the active schedule.
@@ -40,8 +41,16 @@ where
         .map_err(ApiError::storage)
 }
 
+/// The ID in the path: percent-encoded, or written with the readable
+/// stand-ins of [`rovapi_models::encode_path_segment`] (`~` for `#`).
 pub(crate) fn path(param: PathParam) -> Result<String, ApiError> {
-    param.map(|Path(value)| value).map_err(ApiError::path)
+    let params = param.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let (_, raw) = params
+        .iter()
+        .next()
+        .ok_or_else(|| ApiError::bad_request("missing ID in the path"))?;
+    rovapi_models::decode_path_segment(raw)
+        .ok_or_else(|| ApiError::bad_request("the ID in the path is not validly encoded"))
 }
 
 pub(crate) fn query<T>(params: QueryParams<T>) -> Result<T, ApiError> {

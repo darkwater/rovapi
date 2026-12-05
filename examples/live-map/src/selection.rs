@@ -44,7 +44,10 @@ impl Selection {
         }
         self.fetched_at = now;
         let details = Arc::clone(&self.details);
-        let url = format!("{api}/vehicles/{}", api::segment(self.id.as_str()));
+        let url = format!(
+            "{api}/vehicles/{}",
+            rovapi_models::encode_path_segment(self.id.as_str())
+        );
         api::fetch_json::<Vehicle>(context, url, move |result| {
             let fetched = match result {
                 Ok(vehicle) => Details::Loaded(Box::new(vehicle)),

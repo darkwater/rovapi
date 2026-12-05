@@ -31,10 +31,6 @@ impl ApiError {
         Self::bad_request(rejection.body_text())
     }
 
-    pub fn path(rejection: axum::extract::rejection::PathRejection) -> Self {
-        Self::bad_request(rejection.body_text())
-    }
-
     pub fn storage(error: StorageError) -> Self {
         tracing::error!(error = %error, "schedule query failed");
         match error {
