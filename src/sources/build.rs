@@ -1019,13 +1019,18 @@ impl FeedBuilder {
     }
 }
 
-/// `Town, Name` for street stops; stations keep their own name.
+/// Bumped whenever the converter's output changes, so installed schedules
+/// are rebuilt even when the sources have not changed.
+pub const CONVERTER_VERSION: u32 = 1;
+
+/// `Name (Town)` for street stops; stations, and names that already say
+/// where they are, keep their own name.
 fn display_name(name: &str, town: Option<&str>, kind: &str) -> String {
     match town {
         Some(town)
             if kind != "railStation" && !name.to_lowercase().contains(&town.to_lowercase()) =>
         {
-            format!("{town}, {name}")
+            format!("{name} ({town})")
         }
         _ => name.to_owned(),
     }
@@ -1138,8 +1143,8 @@ mod tests {
     #[test]
     fn street_stops_get_their_town() {
         assert_eq!(
-            display_name("Oudenoord", Some("Utrecht"), "onstreetBus"),
-            "Utrecht, Oudenoord"
+            display_name("Hoofdstation", Some("Groningen"), "onstreetBus"),
+            "Hoofdstation (Groningen)"
         );
         assert_eq!(
             display_name("Utrecht Centraal", Some("Utrecht"), "railStation"),

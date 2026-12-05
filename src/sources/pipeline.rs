@@ -76,6 +76,7 @@ pub struct Inputs {
 /// Brings the mirror up to date and returns the inputs for a build.
 pub async fn update_mirror(mirror: &Mirror, root: &Path) -> Result<Inputs, PipelineError> {
     let mut fingerprint = Sha256::new();
+    fingerprint.update(super::build::CONVERTER_VERSION.to_le_bytes());
     let mut note = |file: &RemoteFile| {
         fingerprint.update(file.path.as_bytes());
         fingerprint.update(file.modified.as_bytes());
