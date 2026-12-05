@@ -138,13 +138,11 @@ impl Selection {
     pub fn show(&mut self, ui: &mut egui::Ui, times: times::Format) -> bool {
         let mut open = true;
         let live = self.live.as_ref();
-        // The close button first, from the right, so a long title truncates
-        // instead of pushing it away.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("✕").on_hover_text("Close").clicked() {
-                open = false;
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        // One line: the close button on the right, placed first, so a long
+        // title truncates instead of pushing it away.
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
                 if let Some(live) = live {
                     let (background, text) = tracks::badge_colours(live);
                     let label = live.line.as_deref().unwrap_or("?");
@@ -156,8 +154,13 @@ impl Selection {
                 }
                 let title = live.map_or_else(|| self.id.to_string(), tracks::title);
                 ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
-            });
-        });
+            },
+            |ui| {
+                if ui.button("✕").on_hover_text("Close").clicked() {
+                    open = false;
+                }
+            },
+        );
 
         {
             let details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
@@ -399,6 +402,32 @@ fn activity(activity: VehicleActivity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_header_is_one_line_high_in_a_scrolling_panel() {
+        let context = egui::Context::default();
+        let mut selection = Selection::new(VehicleId::from("QBUZZ:7468".to_owned()));
+        let mut height = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        context
+            .run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let top = ui.cursor().top();
+                    selection.show(ui, times::Format::default());
+                    height = ui.cursor().top() - top;
+                });
+            })
+            .textures_delta
+            .clear();
+        // The header and a loading spinner, nowhere near the screen's height.
+        assert!(height < 120.0, "panel content is {height} high");
+    }
 
     #[test]
     fn delays_read_naturally() {
