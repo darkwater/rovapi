@@ -177,7 +177,10 @@ impl LiveMap {
             return;
         }
         let bounds = expand(&viewport, MARGIN);
-        let request = LiveRequest::Subscribe { bounds };
+        let request = LiveRequest::Subscribe {
+            bounds,
+            trail: tracks::MAX_POINTS,
+        };
         sender.send(WsMessage::Text(
             serde_json::to_string(&request).expect("requests serialize"),
         ));

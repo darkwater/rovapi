@@ -6,9 +6,9 @@ use eframe::egui::{self, Color32, Response, RichText, Stroke, Ui};
 use rovapi_models::{LiveMessage, LivePosition, Mode, Timestamp, VehicleId};
 use walkers::{Projector, lat_lon};
 
-/// Positions kept per vehicle: the path is drawn as this many minus one
-/// segments.
-const MAX_POINTS: usize = 8;
+/// Positions kept per vehicle, and asked of the server on subscribing: the
+/// path is drawn as this many minus one segments.
+pub const MAX_POINTS: usize = 8;
 /// Each older segment is drawn this much more transparent than the next.
 const FADE: f32 = 0.7;
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
@@ -105,8 +105,9 @@ impl Tracks {
         }
     }
 
-    fn push(&mut self, vehicle: LivePosition) {
+    fn push(&mut self, mut vehicle: LivePosition) {
         let point = (vehicle.latitude, vehicle.longitude);
+        let trail = std::mem::take(&mut vehicle.trail);
         let track = self
             .tracks
             .entry(vehicle.id.clone())
@@ -115,21 +116,14 @@ impl Tracks {
                 latest: vehicle.clone(),
             });
         track.latest = vehicle;
-        let points = &mut track.points;
-        match points.back() {
-            Some(&last) if last == point => return,
-            Some(&(latitude, longitude))
-                if (latitude - point.0).abs() > MAX_STEP_DEGREES
-                    || (longitude - point.1).abs() > MAX_STEP_DEGREES =>
-            {
-                points.clear();
+        if !trail.is_empty() {
+            // The server's memory of the path replaces ours; it ends here.
+            track.points.clear();
+            for waypoint in trail {
+                extend(&mut track.points, (waypoint.0, waypoint.1));
             }
-            _ => {}
         }
-        points.push_back(point);
-        if points.len() > MAX_POINTS {
-            points.pop_front();
-        }
+        extend(&mut track.points, point);
     }
 
     /// Draws each vehicle as a dot at its last position, trailing its path
@@ -189,6 +183,25 @@ impl Tracks {
     }
 }
 
+/// Adds a position to a path, unless the path already ends there. A big
+/// jump starts the path over.
+fn extend(points: &mut VecDeque<(f64, f64)>, point: (f64, f64)) {
+    match points.back() {
+        Some(&last) if last == point => return,
+        Some(&(latitude, longitude))
+            if (latitude - point.0).abs() > MAX_STEP_DEGREES
+                || (longitude - point.1).abs() > MAX_STEP_DEGREES =>
+        {
+            points.clear();
+        }
+        _ => {}
+    }
+    points.push_back(point);
+    if points.len() > MAX_POINTS {
+        points.pop_front();
+    }
+}
+
 fn describe(ui: &mut Ui, vehicle: &LivePosition) {
     let (operator, number) = vehicle
         .id
@@ -221,6 +234,8 @@ fn describe(ui: &mut Ui, vehicle: &LivePosition) {
 
 #[cfg(test)]
 mod tests {
+    use rovapi_models::Waypoint;
+
     use super::*;
 
     fn at(id: &str, latitude: f64, longitude: f64) -> LivePosition {
@@ -233,6 +248,7 @@ mod tests {
             mode: Some(Mode::Bus),
             line: Some("12".to_owned()),
             color: None,
+            trail: Vec::new(),
         }
     }
 
@@ -285,5 +301,24 @@ mod tests {
         vehicle.color = Some("nonsense".to_owned());
         assert_eq!(colour(&vehicle), Color32::from_rgb(0x7d, 0x8a, 0xa3));
         assert_eq!(parse_hex("12345"), None);
+    }
+
+    #[test]
+    fn server_trails_replace_the_path() {
+        let mut tracks = Tracks::default();
+        tracks.apply(LiveMessage::Update {
+            vehicles: vec![at("A:1", 52.1, 5.0)],
+        });
+        let mut vehicle = at("A:1", 52.003, 5.0);
+        vehicle.trail = [52.001, 52.002, 52.003]
+            .map(|latitude| Waypoint(latitude, 5.0, vehicle.observed_at))
+            .to_vec();
+        tracks.apply(LiveMessage::Snapshot {
+            vehicles: vec![vehicle],
+        });
+        assert_eq!(
+            track(&tracks, "A:1"),
+            [(52.001, 5.0), (52.002, 5.0), (52.003, 5.0)]
+        );
     }
 }
