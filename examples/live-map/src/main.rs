@@ -4,7 +4,7 @@
 //!
 //! The background is CARTO Dark Matter (see `basemap`).
 //!
-//! The API defaults to `wss://rovapi.fbk.red/vehicles/live`. Point it
+//! The API defaults to `wss://rovapi.dark.red/vehicles/live`. Point it
 //! elsewhere with `?api=ws://127.0.0.1:3000/vehicles/live` on the web, or
 //! the `ROVAPI_LIVE_URL` environment variable natively.
 
@@ -18,7 +18,7 @@ use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
 use tracks::Tracks;
 
-const DEFAULT_URL: &str = "wss://rovapi.fbk.red/vehicles/live";
+const DEFAULT_URL: &str = "wss://rovapi.dark.red/vehicles/live";
 
 /// Utrecht Centraal, where the map starts.
 const START: (f64, f64) = (52.0894, 5.1101);
