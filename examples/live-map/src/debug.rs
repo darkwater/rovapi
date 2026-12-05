@@ -1,6 +1,8 @@
 //! A debug window, hidden until asked for: statistics about drawing and the
 //! live stream, and the drawing settings.
 
+use std::collections::BTreeSet;
+
 use eframe::egui;
 use rovapi_models::{Bounds, LiveMessage, MAX_LIVE_TRAIL};
 
@@ -12,8 +14,11 @@ const TOGGLE_TOUCHES: usize = 5;
 #[derive(Default)]
 pub struct Debug {
     open: bool,
-    /// Whether the gesture was held last frame, to toggle once per press.
-    held: bool,
+    /// Whether the keys were held last frame, to toggle once per press.
+    keys_held: bool,
+    /// Fingers on the screen, followed per event: a quick tap can begin and
+    /// end within one frame, where egui's own count would miss it.
+    touches: BTreeSet<egui::TouchId>,
 }
 
 /// What came in over the live stream on this page.
@@ -61,20 +66,34 @@ pub struct Stats<'a> {
 }
 
 impl Debug {
-    /// Toggles the window when Ctrl+Shift+Alt are all held, or five fingers
-    /// touch the screen.
+    /// Toggles the window when Ctrl+Shift+Alt are all held, or a fifth
+    /// finger touches the screen (a five-finger tap).
     pub fn toggle_on_gesture(&mut self, context: &egui::Context) {
-        let held = context.input(|input| {
-            let keys = input.modifiers.ctrl && input.modifiers.shift && input.modifiers.alt;
-            let touches = input
-                .multi_touch()
-                .is_some_and(|touch| touch.num_touches >= TOGGLE_TOUCHES);
-            keys || touches
+        context.input(|input| {
+            let keys_held = input.modifiers.ctrl && input.modifiers.shift && input.modifiers.alt;
+            if keys_held && !self.keys_held {
+                self.open = !self.open;
+            }
+            self.keys_held = keys_held;
+
+            for event in &input.raw.events {
+                let egui::Event::Touch { id, phase, .. } = event else {
+                    continue;
+                };
+                match phase {
+                    egui::TouchPhase::Start => {
+                        self.touches.insert(*id);
+                        if self.touches.len() == TOGGLE_TOUCHES {
+                            self.open = !self.open;
+                        }
+                    }
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        self.touches.remove(id);
+                    }
+                    egui::TouchPhase::Move => {}
+                }
+            }
         });
-        if held && !self.held {
-            self.open = !self.open;
-        }
-        self.held = held;
     }
 
     pub fn show(&mut self, context: &egui::Context, settings: &mut Settings, stats: &Stats) {
@@ -197,5 +216,53 @@ fn size(bytes: usize) -> String {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
         _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(id: u64, phase: egui::TouchPhase) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos: egui::Pos2::ZERO,
+            force: None,
+        }
+    }
+
+    #[test]
+    fn a_five_finger_tap_within_one_frame_toggles_once() {
+        let context = egui::Context::default();
+        let mut debug = Debug::default();
+        let mut events: Vec<_> = (0..5)
+            .map(|id| touch(id, egui::TouchPhase::Start))
+            .collect();
+        events.extend((0..5).map(|id| touch(id, egui::TouchPhase::End)));
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        context
+            .run_ui(input, |ui| debug.toggle_on_gesture(ui.ctx()))
+            .textures_delta
+            .clear();
+        assert!(debug.open);
+        assert!(debug.touches.is_empty());
+
+        // Four fingers do nothing.
+        let input = egui::RawInput {
+            events: (0..4)
+                .map(|id| touch(id, egui::TouchPhase::Start))
+                .collect(),
+            ..Default::default()
+        };
+        context
+            .run_ui(input, |ui| debug.toggle_on_gesture(ui.ctx()))
+            .textures_delta
+            .clear();
+        assert!(debug.open);
     }
 }
