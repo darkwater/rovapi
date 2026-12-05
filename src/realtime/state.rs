@@ -108,6 +108,10 @@ pub struct JourneyStatus {
     /// Operator stop code of the last stop reported, and which visit to it.
     pub last_stop: Option<String>,
     pub last_passage: u32,
+    /// Metres driven since `last_stop`, as of the last report that named
+    /// that stop. Reports at a stop usually leave it out.
+    #[serde(default)]
+    pub distance_since_last_stop: Option<u32>,
     pub cancelled: bool,
     /// Stops the journey no longer calls at: (operator stop code, visit).
     pub skipped: Vec<(String, u32)>,
@@ -137,6 +141,7 @@ impl JourneyStatus {
             last_kind: None,
             last_stop: None,
             last_passage: 0,
+            distance_since_last_stop: None,
             cancelled: false,
             skipped: Vec::new(),
             messages: Vec::new(),
@@ -644,6 +649,7 @@ impl Inner {
         if event.user_stop_code.is_some() {
             journey.last_stop.clone_from(&event.user_stop_code);
             journey.last_passage = event.passage_sequence.unwrap_or(0);
+            journey.distance_since_last_stop = event.distance_since_last_stop;
         }
         if vehicle_key.is_some() {
             journey.vehicle.clone_from(&vehicle_key);
@@ -846,6 +852,29 @@ mod tests {
             position,
             distance_since_last_stop: None,
         }
+    }
+
+    #[test]
+    fn remembers_the_distance_driven_since_the_last_stop() {
+        let state = RealtimeState::new();
+        let mut report = event(Kv6Kind::OnRoute, "2026-12-04T10:00:00Z", None, None);
+        report.distance_since_last_stop = Some(240);
+        state.apply_kv6([report]);
+        let journey = state
+            .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
+            .unwrap();
+        assert_eq!(journey.last_stop.as_deref(), Some("02174"));
+        assert_eq!(journey.distance_since_last_stop, Some(240));
+
+        // Arriving at the next stop names it without a distance.
+        let mut arrival = event(Kv6Kind::Arrival, "2026-12-04T10:01:00Z", None, None);
+        arrival.user_stop_code = Some("02175".to_owned());
+        state.apply_kv6([arrival]);
+        let journey = state
+            .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
+            .unwrap();
+        assert_eq!(journey.last_stop.as_deref(), Some("02175"));
+        assert_eq!(journey.distance_since_last_stop, None);
     }
 
     #[test]
