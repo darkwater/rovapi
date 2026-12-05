@@ -273,7 +273,10 @@ vehicle in view, coloured by mode, lives in
 `examples/live-map`. Run it natively with `cargo run -p rovapi-live-map`
 (`ROVAPI_LIVE_URL=ws://127.0.0.1:3000/vehicles/live` for a local server), or
 in the browser with `trunk serve` in that directory (`?api=` to override the
-URL). The `Live map` workflow publishes it on GitHub Pages.
+URL). Its background is CARTO's Dark Matter, which needs a free key from
+carto.com/basemaps/apikey in `CARTO_API_KEY` at build time (tiles are
+watermarked without one). The `Live map` workflow publishes it on GitHub
+Pages, with the key from the `CARTO_API_KEY` repository secret.
 
 ## Rust API models
 

@@ -1,21 +1,36 @@
 //! The background map: CARTO's Dark Matter raster tiles, drawn from
-//! OpenStreetMap data. Free with attribution for light, non-commercial use.
+//! OpenStreetMap data.
+//!
+//! CARTO wants a (free) key; without one every tile says so. The key is
+//! taken from `CARTO_API_KEY` at build time, so it stays out of the
+//! repository; it is still visible to anyone using the built app.
 
 use walkers::{
     TileId,
     sources::{Attribution, TileUrls},
 };
 
+const API_KEY: Option<&str> = option_env!("CARTO_API_KEY");
+
 pub struct DarkMatter;
+
+impl DarkMatter {
+    pub fn has_key() -> bool {
+        API_KEY.is_some_and(|key| !key.is_empty())
+    }
+}
 
 impl TileUrls for DarkMatter {
     fn tile_url(&self, tile: TileId) -> String {
-        // Spread requests over CARTO's four hosts.
-        let host = ["a", "b", "c", "d"][((tile.x + tile.y) % 4) as usize];
-        format!(
-            "https://{host}.basemaps.cartocdn.com/dark_all/{}/{}/{}.png",
+        let mut url = format!(
+            "https://basemaps.cartocdn.com/rastertiles/dark_all/{}/{}/{}.png",
             tile.zoom, tile.x, tile.y
-        )
+        );
+        if let Some(key) = API_KEY.filter(|key| !key.is_empty()) {
+            url.push_str("?key=");
+            url.push_str(key);
+        }
+        url
     }
 
     fn attribution(&self) -> Attribution {
