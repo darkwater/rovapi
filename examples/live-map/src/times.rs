@@ -19,11 +19,13 @@ pub fn clock(seconds: i64, with_seconds: bool) -> String {
     }
 }
 
-/// A delay as `(+M)`/`(-M)` in whole minutes, or `(+M:SS)`/`(-M:SS)`, and
-/// whether it is late; `None` when there is none to show.
+/// A delay as `(+M)`/`(−M)` in whole minutes, or `(+M:SS)`/`(−M:SS)`, and
+/// whether it is late; `None` when there is none to show. Early uses the
+/// minus sign (U+2212), which unlike the hyphen is as wide as `+` and the
+/// digits in egui's font, so delays line up.
 pub fn delay(seconds: i64, with_seconds: bool) -> Option<(String, bool)> {
     let late = seconds > 0;
-    let sign = if late { '+' } else { '-' };
+    let sign = if late { '+' } else { '\u{2212}' };
     if with_seconds {
         let magnitude = seconds.abs();
         (magnitude > 0).then(|| {
@@ -51,9 +53,9 @@ mod tests {
     fn delays() {
         assert_eq!(delay(20, false), None);
         assert_eq!(delay(150, false), Some(("(+3)".to_owned(), true)));
-        assert_eq!(delay(-60, false), Some(("(-1)".to_owned(), false)));
+        assert_eq!(delay(-60, false), Some(("(\u{2212}1)".to_owned(), false)));
         assert_eq!(delay(0, true), None);
         assert_eq!(delay(125, true), Some(("(+2:05)".to_owned(), true)));
-        assert_eq!(delay(-30, true), Some(("(-0:30)".to_owned(), false)));
+        assert_eq!(delay(-30, true), Some(("(\u{2212}0:30)".to_owned(), false)));
     }
 }
