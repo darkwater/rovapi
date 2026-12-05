@@ -4172,6 +4172,7 @@ dependencies = [
  "jiff 0.2.46",
  "log",
  "rovapi-models",
+ "serde",
  "serde_json",
  "walkers",
  "wasm-bindgen-futures",

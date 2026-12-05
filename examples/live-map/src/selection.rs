@@ -4,9 +4,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::{self, RichText};
-use rovapi_models::{LivePosition, Mode, Timestamp, Vehicle, VehicleActivity, VehicleId};
+use rovapi_models::{LivePosition, Mode, Timestamp, TripId, Vehicle, VehicleActivity, VehicleId};
 
-use crate::tracks;
+use crate::{api, tracks};
 
 /// Seconds between refreshing the details while selected.
 const REFRESH_SECONDS: f64 = 15.0;
@@ -44,20 +44,10 @@ impl Selection {
         }
         self.fetched_at = now;
         let details = Arc::clone(&self.details);
-        let context = context.clone();
-        let request = ehttp::Request::get(format!("{api}/vehicles/{}", self.id));
-        ehttp::fetch(request, move |response| {
-            let fetched = match response {
-                Ok(response) if response.ok => {
-                    match serde_json::from_slice::<Vehicle>(&response.bytes) {
-                        Ok(vehicle) => Details::Loaded(Box::new(vehicle)),
-                        Err(error) => Details::Failed(format!("unexpected answer: {error}")),
-                    }
-                }
-                Ok(response) if response.status == 404 => {
-                    Details::Failed("no longer tracked".to_owned())
-                }
-                Ok(response) => Details::Failed(format!("the API answered {}", response.status)),
+        let url = format!("{api}/vehicles/{}", api::segment(self.id.as_str()));
+        api::fetch_json::<Vehicle>(context, url, move |result| {
+            let fetched = match result {
+                Ok(vehicle) => Details::Loaded(Box::new(vehicle)),
                 Err(error) => Details::Failed(error),
             };
             let mut details = details.lock().unwrap_or_else(PoisonError::into_inner);
@@ -65,8 +55,16 @@ impl Selection {
             if matches!(fetched, Details::Loaded(_)) || !matches!(*details, Details::Loaded(_)) {
                 *details = fetched;
             }
-            context.request_repaint();
         });
+    }
+
+    /// The scheduled trip the vehicle is on, once its details are in.
+    pub fn trip_id(&self) -> Option<TripId> {
+        let details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
+        let Details::Loaded(vehicle) = &*details else {
+            return None;
+        };
+        Some(vehicle.trip.as_ref()?.trip.as_ref()?.id.clone())
     }
 
     /// The panel's contents. Returns false when it was closed.
@@ -159,19 +157,6 @@ fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
         .is_none_or(|route| route.mode != Mode::Rail)
     {
         row("Vehicle", vehicle.number.to_string());
-    }
-    if let Some(trip) = trip {
-        if let Some(route) = &trip.route
-            && let Some(name) = &route.long_name
-        {
-            row("Route", name.clone());
-        }
-        row("Run", trip.realtime_id.clone());
-        if trip.trip.is_none() {
-            row("Schedule", "not in the timetable".to_owned());
-        }
-    } else {
-        row("Trip", "none".to_owned());
     }
 }
 

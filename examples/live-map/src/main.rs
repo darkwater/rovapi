@@ -15,6 +15,7 @@
 //! elsewhere with `?api=ws://127.0.0.1:3000/vehicles/live` on the web, or
 //! the `ROVAPI_LIVE_URL` environment variable natively.
 
+mod api;
 mod basemap;
 mod debug;
 mod selection;
@@ -22,7 +23,7 @@ mod tracks;
 
 use eframe::egui;
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
-use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_LIVE_TRAIL};
+use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_LIVE_TRAIL, TripShape};
 use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
 use debug::{Debug, StreamStats};
@@ -47,6 +48,12 @@ const SUBSCRIBE_INTERVAL: f64 = 0.3;
 /// height it takes in portrait.
 const SIDE_PANEL_WIDTH: f32 = 340.0;
 const BOTTOM_PANEL_SHARE: f32 = 0.55;
+
+/// Trip shapes kept; a shape never changes for a trip.
+const CACHED_SHAPES: usize = 64;
+/// How the selected vehicle's route is drawn, under the paths.
+const SHAPE_WIDTH: f32 = 5.0;
+const SHAPE_OPACITY: f32 = 0.35;
 
 /// Seconds to wait before reconnecting, doubling up to the maximum.
 const RETRY_MIN: f64 = 1.0;
@@ -79,6 +86,7 @@ struct LiveMap {
     stream: StreamStats,
     debug: Debug,
     selection: Option<Selection>,
+    shapes: api::Cache<TripShape>,
 }
 
 impl LiveMap {
@@ -101,6 +109,7 @@ impl LiveMap {
             stream: StreamStats::default(),
             debug: Debug::default(),
             selection: None,
+            shapes: api::Cache::new(CACHED_SHAPES),
         }
     }
 
@@ -325,6 +334,21 @@ impl eframe::App for LiveMap {
             }
         }
 
+        // The route of the selected vehicle's trip, once known.
+        let shape = self
+            .selection
+            .as_ref()
+            .and_then(Selection::trip_id)
+            .and_then(|trip| {
+                let url = format!("{}/trips/{}/shape", self.api, api::segment(trip.as_str()));
+                self.shapes.get(&context, &url, now)
+            });
+        let shape_colour = self
+            .selection
+            .as_ref()
+            .and_then(|selection| self.tracks.latest(&selection.id))
+            .map_or(egui::Color32::GRAY, |live| tracks::badge_colours(live).0);
+
         let tracks = &self.tracks;
         let selected = self.selection.as_ref().map(|selection| &selection.id);
         let (viewport, painted) = Map::new(
@@ -335,6 +359,19 @@ impl eframe::App for LiveMap {
         // The wheel zooms, as on most web maps; dragging pans.
         .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
+            if let Some(shape) = &shape {
+                let points = shape
+                    .coordinates
+                    .iter()
+                    .map(|&[longitude, latitude]| {
+                        projector.project(lat_lon(latitude, longitude)).to_pos2()
+                    })
+                    .collect();
+                ui.painter().add(egui::Shape::line(
+                    points,
+                    egui::Stroke::new(SHAPE_WIDTH, shape_colour.gamma_multiply(SHAPE_OPACITY)),
+                ));
+            }
             let painted = tracks.paint(ui, response, projector, selected);
             (viewport(projector), painted)
         })
