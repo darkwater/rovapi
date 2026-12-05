@@ -41,6 +41,8 @@ const MIN_HEADING_DISTANCE_METRES: f64 = 15.0;
 const HISTORY_POINTS: usize = 1024;
 /// Runs remembered per vehicle.
 const HISTORY_RUNS: usize = 256;
+/// Stop passages remembered per journey; far more than any trip has.
+const MAX_PASSAGES: usize = 300;
 /// Positions older than this are forgotten, even for vehicles still seen.
 const HISTORY_AGE: SignedDuration = SignedDuration::from_hours(6);
 /// Batches of live changes a subscriber may fall behind by before it is
@@ -129,6 +131,19 @@ pub struct JourneyStatus {
     pub cancellation_at: Option<Timestamp>,
     /// Time of the newest KV6 report; older KV6 reports are ignored.
     pub kv6_at: Option<Timestamp>,
+    /// What was reported at each stop passed: (operator stop code, visit).
+    #[serde(default)]
+    pub passages: Vec<((String, u32), StopPassage)>,
+}
+
+/// When a journey arrived at and departed from one visit to a stop, and how
+/// late it was then, as reported there.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StopPassage {
+    pub arrived_at: Option<Timestamp>,
+    pub arrival_delay: Option<i32>,
+    pub departed_at: Option<Timestamp>,
+    pub departure_delay: Option<i32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -154,6 +169,46 @@ impl JourneyStatus {
             observed_at,
             cancellation_at: None,
             kv6_at: None,
+            passages: Vec::new(),
+        }
+    }
+
+    /// What was reported at a visit to a stop, if anything.
+    pub fn passage(&self, stop: &(String, u32)) -> Option<&StopPassage> {
+        self.passages
+            .iter()
+            .find(|(at, _)| at == stop)
+            .map(|(_, passage)| passage)
+    }
+
+    /// Records an arrival or departure report at a stop.
+    fn record_passage(
+        &mut self,
+        stop: (String, u32),
+        kind: Kv6Kind,
+        at: Timestamp,
+        delay: Option<i32>,
+    ) {
+        let index = match self.passages.iter().position(|(known, _)| *known == stop) {
+            Some(index) => index,
+            None if self.passages.len() >= MAX_PASSAGES => return,
+            None => {
+                self.passages.push((stop, StopPassage::default()));
+                self.passages.len() - 1
+            }
+        };
+        let passage = &mut self.passages[index].1;
+        match kind {
+            // Waiting at a stop counts as arriving, unless that was reported.
+            Kv6Kind::Arrival | Kv6Kind::OnStop if passage.arrived_at.is_none() => {
+                passage.arrived_at = Some(at);
+                passage.arrival_delay = delay;
+            }
+            Kv6Kind::Departure => {
+                passage.departed_at = Some(at);
+                passage.departure_delay = delay;
+            }
+            _ => {}
         }
     }
 
@@ -786,10 +841,21 @@ impl Inner {
         if event.punctuality.is_some() {
             journey.punctuality = event.punctuality;
         }
-        if event.user_stop_code.is_some() {
-            journey.last_stop.clone_from(&event.user_stop_code);
+        if let Some(code) = &event.user_stop_code {
+            journey.last_stop = Some(code.clone());
             journey.last_passage = event.passage_sequence.unwrap_or(0);
             journey.distance_since_last_stop = event.distance_since_last_stop;
+            if matches!(
+                event.kind,
+                Kv6Kind::Arrival | Kv6Kind::OnStop | Kv6Kind::Departure
+            ) {
+                journey.record_passage(
+                    (code.clone(), journey.last_passage),
+                    event.kind,
+                    event.timestamp,
+                    event.punctuality,
+                );
+            }
         }
         if vehicle_key.is_some() {
             journey.vehicle.clone_from(&vehicle_key);
@@ -1009,6 +1075,44 @@ mod tests {
             position,
             distance_since_last_stop: None,
         }
+    }
+
+    #[test]
+    fn records_arrivals_and_departures_per_visit() {
+        let state = RealtimeState::new();
+        let at_stop = |kind, at: &str, code: &str, passage, delay| {
+            let mut report = event(kind, at, Some(delay), None);
+            report.user_stop_code = Some(code.to_owned());
+            report.passage_sequence = Some(passage);
+            report
+        };
+        state.apply_kv6([
+            at_stop(Kv6Kind::Arrival, "2026-12-04T10:00:00Z", "A", 0, 30),
+            at_stop(Kv6Kind::OnStop, "2026-12-04T10:00:20Z", "A", 0, 40),
+            at_stop(Kv6Kind::Departure, "2026-12-04T10:00:50Z", "A", 0, 50),
+            // Waiting at the next stop counts as arriving there.
+            at_stop(Kv6Kind::OnStop, "2026-12-04T10:02:00Z", "B", 0, 60),
+            // A loop: the second visit to A is its own.
+            at_stop(Kv6Kind::Departure, "2026-12-04T10:05:00Z", "A", 1, 90),
+        ]);
+        let journey = state
+            .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
+            .unwrap();
+        let first = journey.passage(&("A".to_owned(), 0)).unwrap();
+        assert_eq!(
+            first.arrived_at,
+            Some("2026-12-04T10:00:00Z".parse().unwrap())
+        );
+        assert_eq!(first.arrival_delay, Some(30));
+        assert_eq!(
+            first.departed_at,
+            Some("2026-12-04T10:00:50Z".parse().unwrap())
+        );
+        assert_eq!(first.departure_delay, Some(50));
+        let next = journey.passage(&("B".to_owned(), 0)).unwrap();
+        assert_eq!((next.arrival_delay, next.departed_at), (Some(60), None));
+        let again = journey.passage(&("A".to_owned(), 1)).unwrap();
+        assert_eq!((again.arrived_at, again.departure_delay), (None, Some(90)));
     }
 
     #[test]

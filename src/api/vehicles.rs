@@ -17,8 +17,8 @@ use crate::{
         Kv6Kind,
         kv15::StopMessage,
         state::{
-            JourneyProgress, JourneyStatus, RealtimeState, STALE_AFTER, VehicleKey, VehicleStatus,
-            expected_times,
+            JourneyProgress, JourneyStatus, RealtimeState, STALE_AFTER, StopPassage, VehicleKey,
+            VehicleStatus, expected_times,
         },
     },
 };
@@ -81,12 +81,19 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
             .map(|index| (visits, index))
     });
     let status = this_call.and_then(|(visits, index)| call_status(&journey, visits, index));
-    let skipped = status == Some(CallStatus::Skipped);
-    let (expected_arrival, expected_departure) = if skipped {
-        (None, None)
-    } else {
-        expected_times(&journey, scheduled_arrival, scheduled_departure)
-    };
+    let passage = this_call.and_then(|(visits, index)| {
+        visits[index]
+            .1
+            .iter()
+            .find_map(|stop| journey.passage(stop))
+    });
+    let (expected_arrival, expected_departure, delay_seconds) = call_times(
+        &journey,
+        status,
+        passage,
+        scheduled_arrival,
+        scheduled_departure,
+    );
     let messages = journey
         .messages
         .iter()
@@ -97,7 +104,7 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
         .map(|message| message.text.clone())
         .collect();
     Some(CallRealtime {
-        delay_seconds: journey.punctuality,
+        delay_seconds,
         expected_arrival,
         expected_departure,
         cancelled: journey.cancelled,
@@ -114,6 +121,37 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
         platform_changed: false,
         composition: Vec::new(),
     })
+}
+
+/// A call's expected (or, once passed, actual) arrival and departure, and
+/// its delay. What was reported at the stop wins; calls ahead assume the
+/// current delay persists; passed calls with no report there are unknown,
+/// as the current delay says nothing about them.
+fn call_times(
+    journey: &JourneyStatus,
+    status: Option<CallStatus>,
+    passage: Option<&StopPassage>,
+    scheduled_arrival: Option<Timestamp>,
+    scheduled_departure: Option<Timestamp>,
+) -> (Option<Timestamp>, Option<Timestamp>, Option<i32>) {
+    if status == Some(CallStatus::Skipped) {
+        return (None, None, journey.punctuality);
+    }
+    let (projected_arrival, projected_departure) =
+        expected_times(journey, scheduled_arrival, scheduled_departure);
+    let observed_arrival = passage.and_then(|passage| passage.arrived_at);
+    let observed_departure = passage.and_then(|passage| passage.departed_at);
+    let observed_delay =
+        passage.and_then(|passage| passage.departure_delay.or(passage.arrival_delay));
+    match status {
+        Some(CallStatus::Departed) => (observed_arrival, observed_departure, observed_delay),
+        Some(CallStatus::AtStop) => (
+            observed_arrival.or(projected_arrival),
+            projected_departure,
+            journey.punctuality,
+        ),
+        _ => (projected_arrival, projected_departure, journey.punctuality),
+    }
 }
 
 /// Realtime data for a train call from NS InfoPlus: the departure at that
@@ -750,6 +788,51 @@ mod tests {
         );
         // Not placed yet.
         assert_eq!(statuses(&journey(None, Kv6Kind::Init)), [None; 5]);
+    }
+
+    #[test]
+    fn passed_calls_show_what_happened_there() {
+        let at = |value: &str| -> Timestamp { value.parse().unwrap() };
+        let mut journey = journey(Some(("B", 0)), Kv6Kind::Departure);
+        journey.punctuality = Some(120);
+        let scheduled = (
+            Some(at("2026-12-04T10:00:00Z")),
+            Some(at("2026-12-04T10:01:00Z")),
+        );
+        let passage = StopPassage {
+            arrived_at: Some(at("2026-12-04T10:00:30Z")),
+            arrival_delay: Some(30),
+            departed_at: Some(at("2026-12-04T10:01:40Z")),
+            departure_delay: Some(40),
+        };
+        let times =
+            |status, passage| call_times(&journey, Some(status), passage, scheduled.0, scheduled.1);
+
+        // Passed and reported: what happened there.
+        assert_eq!(
+            times(CallStatus::Departed, Some(&passage)),
+            (passage.arrived_at, passage.departed_at, Some(40))
+        );
+        // Passed without a report there: unknown, not the current delay.
+        assert_eq!(times(CallStatus::Departed, None), (None, None, None));
+        // Ahead: the current delay carries on.
+        assert_eq!(
+            times(CallStatus::Upcoming, None),
+            (
+                Some(at("2026-12-04T10:02:00Z")),
+                Some(at("2026-12-04T10:03:00Z")),
+                Some(120)
+            )
+        );
+        // At the stop: arrived as reported, leaving as expected.
+        assert_eq!(
+            times(CallStatus::AtStop, Some(&passage)),
+            (
+                passage.arrived_at,
+                Some(at("2026-12-04T10:03:00Z")),
+                Some(120)
+            )
+        );
     }
 
     #[test]

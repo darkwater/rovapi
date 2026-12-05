@@ -437,10 +437,13 @@ pub enum CallStatus {
 /// has been reported. Absent means no realtime data, not "on time".
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallRealtime {
-    /// Seconds behind schedule at the last report; negative when early.
+    /// Seconds behind schedule at this call; negative when early. For calls
+    /// passed, as reported there (absent when nothing was); for calls ahead,
+    /// the vehicle's current delay.
     pub delay_seconds: Option<i32>,
-    /// Expected times. A vehicle running early is assumed to wait, so it is
-    /// never expected to depart before the scheduled time.
+    /// Expected times; for calls passed, the actual times reported there
+    /// (absent when nothing was). A vehicle running early is assumed to
+    /// wait, so it is never expected to depart before the scheduled time.
     pub expected_arrival: Option<Timestamp>,
     pub expected_departure: Option<Timestamp>,
     pub cancelled: bool,

@@ -246,8 +246,12 @@ Departures, route trips and dated trip calls carry a `realtime` object when the
 run has been reported: delay, expected arrival and departure, cancellation,
 progress, vehicle, the operator's explanations, and the call's `status`
 (upcoming, at stop, departed, or skipped) once the vehicle has reported a stop
-of the trip. Stop details and departure boards list the `alerts` in effect. The delay is assumed to persist, except that a vehicle
-running early is expected to wait at stops rather than depart early. No
+of the trip. Stop details and departure boards list the `alerts` in effect. Stops already passed carry the times and delay
+reported there (bus, tram and metro arrival and departure reports), or
+nothing when none came in; stops ahead assume the current delay persists,
+except that a vehicle running early is expected to wait at stops rather
+than depart early. Passages of journeys without KV17 changes are not in the
+checkpoint, so they start over after a restart. No
 `realtime` means no report, not "on time". Vehicle state is kept in memory and
 rebuilt within seconds after a restart; KV15 messages and KV17 changes, which
 are only sent when they change, are saved to `data/state/realtime.json` every
