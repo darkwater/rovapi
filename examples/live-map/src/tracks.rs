@@ -23,11 +23,31 @@ const DOT_RADIUS: f32 = 3.5;
 /// How close (in points) the pointer must be to a dot to describe it.
 const HOVER_RADIUS: f32 = 12.0;
 
+/// The least intensity (0 black, 1 white) a vehicle is drawn with. Some
+/// line colours, night buses' especially, are black or navy and vanish on
+/// the dark map; they are lifted towards white until they reach this.
+///
+/// NOTE: this is tuned for the dark basemap (see `basemap`). When a light
+/// map is added, flip it into a maximum for that map, darkening colours
+/// that are too close to white.
+const MIN_INTENSITY: f32 = 0.3;
+
+/// `colour`, lightened just enough to stand out on the dark map.
+fn legible(colour: Color32) -> Color32 {
+    let intensity = colour.intensity();
+    if intensity >= MIN_INTENSITY {
+        return colour;
+    }
+    // Intensity is linear in the gamma-space mix with white.
+    let mix = (MIN_INTENSITY - intensity) / (1.0 - intensity);
+    colour.lerp_to_gamma(Color32::WHITE, mix)
+}
+
 /// The colour of a vehicle: its line's colour when the operator publishes
 /// one, otherwise a muted colour for its mode, so the two are not confused.
 fn colour(vehicle: &LivePosition) -> Color32 {
     if let Some(colour) = vehicle.color.as_deref().and_then(parse_hex) {
-        return colour;
+        return legible(colour);
     }
     match vehicle.mode {
         Some(Mode::Bus | Mode::Trolleybus) => Color32::from_rgb(0x7d, 0x8a, 0xa3),
@@ -368,5 +388,16 @@ mod tests {
             track(&tracks, "A:1"),
             [(52.001, 5.0), (52.002, 5.0), (52.003, 5.0)]
         );
+    }
+
+    #[test]
+    fn dark_line_colours_are_lifted_and_others_kept() {
+        let navy = Color32::from_rgb(0x00, 0x33, 0x66);
+        let lifted = legible(navy);
+        assert!(lifted.intensity() >= MIN_INTENSITY - 0.01);
+        assert!(lifted.b() > lifted.r(), "keeps its hue: {lifted:?}");
+        assert!(legible(Color32::BLACK).intensity() >= MIN_INTENSITY - 0.01);
+        let red = Color32::from_rgb(0xed, 0x19, 0x44);
+        assert_eq!(legible(red), red);
     }
 }
