@@ -200,8 +200,8 @@ impl Importer<'_> {
         let mut statement = self.transaction.prepare(
             "INSERT INTO stops(
                 source_id, code, name, latitude, longitude, location_type,
-                platform_code, wheelchair_boarding, official_bearing
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                platform_code, wheelchair_boarding, official_bearing, town
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut parents = Vec::new();
         let stops = &mut self.stops;
@@ -223,6 +223,7 @@ impl Importer<'_> {
                 stop.compass_direction
                     .filter(|degrees| degrees.is_finite())
                     .map(|degrees| degrees.rem_euclid(360.0)),
+                non_empty(&stop.stop_town),
             ])?;
             let id = self.transaction.last_insert_rowid();
             if !stop.parent_station.is_empty() {
@@ -239,8 +240,8 @@ impl Importer<'_> {
             parent_statement.execute(params![id, lookup(&self.stops, "stop", &parent)?])?;
         }
         self.transaction.execute_batch(
-            "INSERT INTO place_search(rowid, name, code)
-             SELECT id, name, code FROM stops
+            "INSERT INTO place_search(rowid, name, town, code)
+             SELECT id, name, town, code FROM stops
              WHERE location_type = 1 OR (location_type = 0 AND parent_id IS NULL);
              INSERT INTO stop_spatial(stop_id, min_latitude, max_latitude, min_longitude, max_longitude)
              SELECT id, latitude, latitude, longitude, longitude FROM stops

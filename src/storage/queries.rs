@@ -24,7 +24,8 @@ const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
 const DEPARTURE_HORIZON: SignedDuration = SignedDuration::from_hours(24);
 
 const STOP_COLUMNS: &str = "s.source_id, s.name, s.code, s.latitude, s.longitude,
-    s.location_type, parent.source_id, s.platform_code, s.wheelchair_boarding, s.bearing";
+    s.location_type, parent.source_id, s.platform_code, s.wheelchair_boarding, s.bearing,
+    s.town";
 const STOP_JOIN: &str = "LEFT JOIN stops AS parent ON parent.id = s.parent_id";
 const ROUTE_COLUMNS: &str = "r.source_id, a.source_id, r.short_name, r.long_name,
     r.route_type, r.color, r.text_color";
@@ -340,7 +341,7 @@ impl SqliteStore {
                     t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
                     t.direction_id, t.wheelchair_accessible, t.bikes_allowed, t.route_id,
                     t.first_sequence, t.last_sequence,
-                    s.source_id, s.name, s.platform_code
+                    s.source_id, s.name, s.platform_code, s.town
              FROM stop_times AS st
              JOIN trips AS t ON t.id = st.trip_id
              JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
@@ -469,7 +470,7 @@ impl SqliteStore {
     ) -> Result<Option<DestinationCall>, StorageError> {
         let mut statement = self.connection.prepare_cached(
             "SELECT st.stop_sequence, st.arrival_seconds, st.departure_seconds,
-                    s.source_id, s.name, s.platform_code
+                    s.source_id, s.name, s.platform_code, s.town
              FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
              WHERE st.trip_id = ?1 AND st.stop_sequence > ?2
                AND st.stop_id IN rarray(?3)
@@ -556,7 +557,7 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut stop_statement = self.connection.prepare_cached(
-            "SELECT s.source_id, s.name, s.platform_code
+            "SELECT s.source_id, s.name, s.platform_code, s.town
              FROM pattern_stops AS ps JOIN stops AS s ON s.id = ps.stop_id
              WHERE ps.pattern_id = ?1 ORDER BY ps.position",
         )?;
@@ -734,20 +735,20 @@ impl SqliteStore {
         };
         let calls = statement
             .query_map([id], |row| {
-                let arrival_seconds: Option<u32> = row.get(11)?;
-                let departure_seconds: Option<u32> = row.get(12)?;
+                let arrival_seconds: Option<u32> = row.get(12)?;
+                let departure_seconds: Option<u32> = row.get(13)?;
                 Ok(StopCall {
                     stop: map_stop(row)?,
-                    stop_sequence: row.get(10)?,
+                    stop_sequence: row.get(11)?,
                     arrival: at(arrival_seconds),
                     departure: at(departure_seconds),
                     arrival_seconds,
                     departure_seconds,
-                    headsign: row.get(13)?,
-                    pickup: BoardingRule::from_gtfs(row.get(14)?),
-                    drop_off: BoardingRule::from_gtfs(row.get(15)?),
-                    timepoint: row.get::<_, Option<u8>>(16)? != Some(0),
-                    shape_distance: row.get(17)?,
+                    headsign: row.get(14)?,
+                    pickup: BoardingRule::from_gtfs(row.get(15)?),
+                    drop_off: BoardingRule::from_gtfs(row.get(16)?),
+                    timepoint: row.get::<_, Option<u8>>(17)? != Some(0),
+                    shape_distance: row.get(18)?,
                     realtime: None,
                 })
             })?
@@ -973,7 +974,7 @@ impl SqliteStore {
         Ok(self
             .connection
             .prepare_cached(
-                "SELECT s.source_id, s.name, s.platform_code
+                "SELECT s.source_id, s.name, s.platform_code, s.town
                  FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
                  WHERE st.trip_id = ?1 AND st.stop_sequence = ?2",
             )?
@@ -1276,6 +1277,7 @@ fn map_stop_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Stop> {
         platform_code: row.get(offset + 7)?,
         wheelchair_boarding: gtfs_tristate(row.get(offset + 8)?),
         bearing: row.get(offset + 9)?,
+        town: row.get(offset + 10)?,
     })
 }
 
@@ -1284,6 +1286,7 @@ fn map_stop_ref(row: &Row<'_>, offset: usize) -> rusqlite::Result<StopRef> {
         id: row.get::<_, String>(offset)?.into(),
         name: row.get(offset + 1)?,
         platform_code: row.get(offset + 2)?,
+        town: row.get(offset + 3)?,
     })
 }
 

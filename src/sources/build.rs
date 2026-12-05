@@ -152,6 +152,8 @@ impl Table {
 /// A stop the feed needs, collected while timetables are added.
 struct StopRow {
     name: String,
+    /// The town, where the name alone does not say where the stop is.
+    town: Option<String>,
     position: Option<(f64, f64)>,
     location_type: u8,
     parent: Option<String>,
@@ -198,7 +200,8 @@ impl FeedBuilder {
         let mut quays = HashMap::new();
         let mut stop_places = HashMap::new();
         for place in register.stop_places {
-            let name = display_name(&place.name, place.town.as_deref(), &place.kind);
+            let name = place.name.clone();
+            let town = stop_town(&place.name, place.town.as_deref(), &place.kind);
             let positions: Vec<_> = place
                 .quays
                 .iter()
@@ -218,6 +221,7 @@ impl FeedBuilder {
                         place.code.clone(),
                         StopRow {
                             name: name.clone(),
+                            town: town.clone(),
                             position: quay.position,
                             location_type: 0,
                             parent: Some(place.code.clone()),
@@ -232,6 +236,7 @@ impl FeedBuilder {
                 place.code.clone(),
                 StopRow {
                     name,
+                    town,
                     position: centre,
                     location_type: 1,
                     parent: None,
@@ -518,6 +523,7 @@ impl FeedBuilder {
                         id.clone(),
                         StopRow {
                             name: point.name.clone(),
+                            town: None,
                             position: point.position,
                             location_type: 0,
                             parent: None,
@@ -783,6 +789,7 @@ impl FeedBuilder {
         if !self.stops.contains_key(&parent) {
             let row = self.stop_places.remove(&parent).unwrap_or(StopRow {
                 name: station.map_or(station_code.to_owned(), |station| station.name.clone()),
+                town: None,
                 position: None,
                 location_type: 1,
                 parent: None,
@@ -796,14 +803,16 @@ impl FeedBuilder {
         if let Some(row) = self.stops.get_mut(&parent) {
             row.position = row.position.or(station_position);
             if let Some(station) = station {
-                // Rail stations are known by their station name, not a town prefix.
+                // Rail stations are known by their station name alone.
                 row.name.clone_from(&station.name);
+                row.town = None;
             }
         }
         let name = self.stops[&parent].name.clone();
         let id = format!("{parent}:{}", track.unwrap_or(""));
         self.stops.entry(id.clone()).or_insert(StopRow {
             name,
+            town: None,
             position: station_position,
             location_type: 0,
             parent: Some(parent),
@@ -926,6 +935,7 @@ impl FeedBuilder {
                 "platform_code",
                 "wheelchair_boarding",
                 "compass_direction",
+                "stop_town",
             ],
         )?;
         // Parents first is not required by GTFS, but keeps the file readable.
@@ -948,6 +958,7 @@ impl FeedBuilder {
                 &row.compass
                     .map(|degrees| format!("{degrees:.0}"))
                     .unwrap_or_default(),
+                row.town.as_deref().unwrap_or(""),
             ])?;
         }
         self.summary.stops = self.stops.len();
@@ -1021,19 +1032,14 @@ impl FeedBuilder {
 
 /// Bumped whenever the converter's output changes, so installed schedules
 /// are rebuilt even when the sources have not changed.
-pub const CONVERTER_VERSION: u32 = 1;
+pub const CONVERTER_VERSION: u32 = 2;
 
-/// `Name (Town)` for street stops; stations, and names that already say
-/// where they are, keep their own name.
-fn display_name(name: &str, town: Option<&str>, kind: &str) -> String {
-    match town {
-        Some(town)
-            if kind != "railStation" && !name.to_lowercase().contains(&town.to_lowercase()) =>
-        {
-            format!("{name} ({town})")
-        }
-        _ => name.to_owned(),
-    }
+/// The town to show with a stop's name: for street stops whose name does
+/// not already say where they are. Stations are known by name alone.
+fn stop_town(name: &str, town: Option<&str>, kind: &str) -> Option<String> {
+    let town = town?;
+    (kind != "railStation" && !name.to_lowercase().contains(&town.to_lowercase()))
+        .then(|| town.to_owned())
 }
 
 fn netex_route_type(mode: super::netex::Mode) -> u16 {
@@ -1143,17 +1149,18 @@ mod tests {
     #[test]
     fn street_stops_get_their_town() {
         assert_eq!(
-            display_name("Hoofdstation", Some("Groningen"), "onstreetBus"),
-            "Hoofdstation (Groningen)"
+            stop_town("Hoofdstation", Some("Groningen"), "onstreetBus").as_deref(),
+            Some("Groningen")
         );
         assert_eq!(
-            display_name("Utrecht Centraal", Some("Utrecht"), "railStation"),
-            "Utrecht Centraal"
+            stop_town("Utrecht Centraal", Some("Utrecht"), "railStation"),
+            None
         );
         assert_eq!(
-            display_name("Amersfoort Centraal", Some("Amersfoort"), "busStation"),
-            "Amersfoort Centraal"
+            stop_town("Amersfoort Centraal", Some("Amersfoort"), "busStation"),
+            None
         );
+        assert_eq!(stop_town("Oudenoord", None, "onstreetBus"), None);
     }
 }
 

@@ -1,11 +1,11 @@
-stop_id,stop_code,stop_name,stop_lat,stop_lon,location_type,parent_station,platform_code,wheelchair_boarding,compass_direction
-station-ut,UT,Utrecht Teststation,52.0895,5.1101,1,,,,
-platform-a,UTA,Utrecht Teststation,52.0890,5.1101,0,station-ut,A,1,180
-platform-b,UTB,Utrecht Teststation,52.0900,5.1101,0,station-ut,B,2,
-bus-north,,Utrecht Noordlaan,52.0910,5.1110,0,,,,
-bus-north-opposite,,Utrecht Noordlaan,52.0912,5.1107,0,,,,200
-unknown-position,,Placeholder,0,0,0,,,,0
-NL:S:ut,,Utrecht Centraal,52.0890,5.1100,1,,,,
-NL:S:ut:5,,Utrecht Centraal,52.0891,5.1101,0,NL:S:ut,5,,
-NL:S:asd,,Amsterdam Centraal,52.3789,4.9003,1,,,,
-NL:S:asd:7,,Amsterdam Centraal,52.3790,4.9004,0,NL:S:asd,7,,
+stop_id,stop_code,stop_name,stop_lat,stop_lon,location_type,parent_station,platform_code,wheelchair_boarding,compass_direction,stop_town
+station-ut,UT,Utrecht Teststation,52.0895,5.1101,1,,,,,
+platform-a,UTA,Utrecht Teststation,52.0890,5.1101,0,station-ut,A,1,180,
+platform-b,UTB,Utrecht Teststation,52.0900,5.1101,0,station-ut,B,2,,
+bus-north,,Noordlaan,52.0910,5.1110,0,,,,,Utrecht
+bus-north-opposite,,Utrecht Noordlaan,52.0912,5.1107,0,,,,200,
+unknown-position,,Placeholder,0,0,0,,,,0,
+NL:S:ut,,Utrecht Centraal,52.0890,5.1100,1,,,,,
+NL:S:ut:5,,Utrecht Centraal,52.0891,5.1101,0,NL:S:ut,5,,,
+NL:S:asd,,Amsterdam Centraal,52.3789,4.9003,1,,,,,
+NL:S:asd:7,,Amsterdam Centraal,52.3790,4.9004,0,NL:S:asd,7,,,

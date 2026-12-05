@@ -174,8 +174,13 @@ impl Selection {
                         .as_ref()
                         .and_then(|trip| trip.destination.as_ref())
                     {
-                        let text = RichText::new(format!("to {}", destination.name)).size(16.0);
-                        ui.add(egui::Label::new(text).truncate());
+                        let name = place_name(
+                            ui,
+                            &format!("to {}", destination.name),
+                            destination.town.as_deref(),
+                            |text| text.size(16.0),
+                        );
+                        ui.add(egui::Label::new(name).truncate());
                     }
                     ui.add_space(6.0);
                     rows(ui, vehicle);
@@ -239,7 +244,8 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, times: times::Form
                         }
                     });
                 }
-                ui.add(egui::Label::new(style(RichText::new(&call.stop.name))).truncate());
+                let name = place_name(ui, &call.stop.name, call.stop.town.as_deref(), style);
+                ui.add(egui::Label::new(name).truncate());
             })
             .response;
         if !scrolled && status != Some(CallStatus::Departed) {
@@ -247,6 +253,30 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, times: times::Form
             scrolled = true;
         }
     }
+}
+
+/// A stop's name with its town after it, dimmed, as one text, so the
+/// whole is cut short together when it does not fit.
+fn place_name(
+    ui: &egui::Ui,
+    name: &str,
+    town: Option<&str>,
+    style: impl Fn(RichText) -> RichText,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: RichText| {
+        text.append_to(
+            &mut job,
+            ui.style(),
+            egui::FontSelection::Default,
+            egui::Align::Center,
+        );
+    };
+    add(style(RichText::new(name)));
+    if let Some(town) = town {
+        add(style(RichText::new(format!(" {town}"))).weak());
+    }
+    job
 }
 
 /// A column `width` wide, its contents on the left.

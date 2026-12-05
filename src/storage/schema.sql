@@ -34,6 +34,8 @@ CREATE TABLE stops (
     source_id            TEXT NOT NULL UNIQUE,
     code                 TEXT,
     name                 TEXT NOT NULL,
+    -- The town, for stops whose name does not already say where they are.
+    town                 TEXT,
     -- NULL when the feed gives no position or a (0, 0) placeholder.
     latitude             REAL,
     longitude            REAL,
@@ -59,6 +61,7 @@ CREATE INDEX stops_by_parent ON stops(parent_id) WHERE parent_id IS NOT NULL;
 -- a station are reached through the station. rowid = stops.id.
 CREATE VIRTUAL TABLE place_search USING fts5(
     name,
+    town,
     code,
     content = '',
     contentless_delete = 1,

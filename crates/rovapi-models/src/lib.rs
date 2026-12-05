@@ -311,6 +311,9 @@ pub struct Stop {
     /// stops where vehicles leave in different directions. Two stops on
     /// either side of a road differ by roughly 180°.
     pub bearing: Option<f64>,
+    /// The town, for stops whose name does not already say where they are
+    /// (`Hoofdstation` in `Groningen`); absent for stations, known by name.
+    pub town: Option<String>,
 }
 
 impl Stop {
@@ -326,6 +329,8 @@ pub struct StopRef {
     pub id: StopId,
     pub name: String,
     pub platform_code: Option<String>,
+    /// The town, for stops whose name does not already say where they are.
+    pub town: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -406,6 +406,9 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
     let platform: StopDetails = json(&app, &format!("/stops/platform-a?{window}")).await;
     assert!(north(platform.stop.bearing.unwrap()) < 1.0);
     let noordlaan: StopDetails = json(&app, &format!("/stops/bus-north?{window}")).await;
+    // The town is its own field, for clients to show as they like.
+    assert_eq!(noordlaan.stop.name, "Noordlaan");
+    assert_eq!(noordlaan.stop.town.as_deref(), Some("Utrecht"));
     let bearing = noordlaan.stop.bearing.unwrap();
     assert!((25.0..40.0).contains(&bearing), "{bearing}");
     // Platform A's official direction (180°) is overruled by its routes.
@@ -421,6 +424,7 @@ async fn stops_expose_hierarchy_lines_search_and_geography() {
         json(&app, &format!("/stops/search?q=utrecht&{window}")).await;
     let ids: Vec<_> = results.iter().map(|s| s.stop.id.as_str()).collect();
     assert!(ids.contains(&"station-ut"));
+    // Found by its town as well as its name.
     assert!(ids.contains(&"bus-north"));
     assert!(!ids.contains(&"platform-a"));
     // Stops without any service rank after those with service.

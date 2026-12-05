@@ -39,6 +39,10 @@ pub struct Stop {
     /// ROVAPI extension: the stop register's compass direction, in degrees.
     #[serde(default)]
     pub compass_direction: Option<f64>,
+    /// ROVAPI extension: the town, where the name alone does not say where
+    /// the stop is.
+    #[serde(default)]
+    pub stop_town: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
