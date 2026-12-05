@@ -3,18 +3,30 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use eframe::egui::{self, RichText};
-use rovapi_models::{LivePosition, Mode, Timestamp, TripId, Vehicle, VehicleActivity, VehicleId};
+use eframe::egui::{self, Color32, RichText};
+use rovapi_models::{
+    CallStatus, Date, LivePosition, Mode, StopCall, Timestamp, TripDetails, TripId, Vehicle,
+    VehicleActivity, VehicleId,
+};
 
 use crate::{api, tracks};
 
 /// Seconds between refreshing the details while selected.
 const REFRESH_SECONDS: f64 = 15.0;
+const LATE: Color32 = Color32::from_rgb(0xf0, 0x84, 0x6c);
+const EARLY: Color32 = Color32::from_rgb(0x7c, 0xc9, 0x8a);
 
 pub struct Selection {
     pub id: VehicleId,
+    /// The vehicle as last seen on the map, kept while it is out of view.
+    live: Option<LivePosition>,
     details: Arc<Mutex<Details>>,
     fetched_at: f64,
+    /// Its trip with live times per stop, and which trip was last asked for.
+    trip: Arc<Mutex<Option<Arc<TripDetails>>>>,
+    trip_fetched: Option<(TripId, f64)>,
+    /// The trip whose stop list has been scrolled to where the vehicle is.
+    scrolled: Option<TripId>,
     /// Whether the map has been centred on the vehicle since it was chosen.
     pub centred: bool,
 }
@@ -29,50 +41,104 @@ impl Selection {
     pub fn new(id: VehicleId) -> Self {
         Self {
             id,
+            live: None,
             details: Arc::new(Mutex::new(Details::Loading)),
             fetched_at: f64::NEG_INFINITY,
+            trip: Arc::new(Mutex::new(None)),
+            trip_fetched: None,
+            scrolled: None,
             centred: false,
         }
     }
 
-    /// Fetches the details when they are due, keeping the last ones shown
-    /// meanwhile.
-    pub fn refresh(&mut self, context: &egui::Context, api: &str, now: f64) {
-        if now - self.fetched_at < REFRESH_SECONDS {
-            context.request_repaint_after_secs((self.fetched_at + REFRESH_SECONDS - now) as f32);
-            return;
+    /// Notes the vehicle's latest position, when it is in view.
+    pub fn remember(&mut self, live: Option<&LivePosition>) {
+        if let Some(live) = live {
+            self.live = Some(live.clone());
         }
-        self.fetched_at = now;
-        let details = Arc::clone(&self.details);
-        let url = format!(
-            "{api}/vehicles/{}",
-            rovapi_models::encode_path_segment(self.id.as_str())
-        );
-        api::fetch_json::<Vehicle>(context, url, move |result| {
-            let fetched = match result {
-                Ok(vehicle) => Details::Loaded(Box::new(vehicle)),
-                Err(error) => Details::Failed(error),
-            };
-            let mut details = details.lock().unwrap_or_else(PoisonError::into_inner);
-            // A failed refresh keeps what was already shown.
-            if matches!(fetched, Details::Loaded(_)) || !matches!(*details, Details::Loaded(_)) {
-                *details = fetched;
-            }
-        });
     }
 
-    /// The scheduled trip the vehicle is on, once its details are in.
-    pub fn trip_id(&self) -> Option<TripId> {
+    /// The vehicle as last seen on the map.
+    pub fn live(&self) -> Option<&LivePosition> {
+        self.live.as_ref()
+    }
+
+    /// Fetches the vehicle's details and its trip's when they are due,
+    /// keeping the last ones shown meanwhile.
+    pub fn refresh(&mut self, context: &egui::Context, api: &str, now: f64) {
+        if now - self.fetched_at >= REFRESH_SECONDS {
+            self.fetched_at = now;
+            let details = Arc::clone(&self.details);
+            let url = format!(
+                "{api}/vehicles/{}",
+                rovapi_models::encode_path_segment(self.id.as_str())
+            );
+            api::fetch_json::<Vehicle>(context, url, move |result| {
+                let fetched = match result {
+                    Ok(vehicle) => Details::Loaded(Box::new(vehicle)),
+                    Err(error) => Details::Failed(error),
+                };
+                let mut details = details.lock().unwrap_or_else(PoisonError::into_inner);
+                // A failed refresh keeps what was already shown.
+                if matches!(fetched, Details::Loaded(_)) || !matches!(*details, Details::Loaded(_))
+                {
+                    *details = fetched;
+                }
+            });
+        }
+        // The trip right away once known (or changed), then along with the
+        // vehicle.
+        if let Some((trip, date)) = self.current_trip()
+            && self
+                .trip_fetched
+                .as_ref()
+                .is_none_or(|(fetched, at)| *fetched != trip || now - at >= REFRESH_SECONDS)
+        {
+            let shared = Arc::clone(&self.trip);
+            let url = format!(
+                "{api}/trips/{}?date={date}",
+                rovapi_models::encode_path_segment(trip.as_str())
+            );
+            self.trip_fetched = Some((trip, now));
+            api::fetch_json::<TripDetails>(context, url, move |result| match result {
+                Ok(details) => {
+                    *shared.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(Arc::new(details));
+                }
+                Err(error) => log::warn!("could not fetch the trip: {error}"),
+            });
+        }
+        context.request_repaint_after_secs((self.fetched_at + REFRESH_SECONDS - now) as f32);
+    }
+
+    /// The scheduled trip the vehicle is on and its service date, once its
+    /// details are in.
+    fn current_trip(&self) -> Option<(TripId, Date)> {
         let details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
         let Details::Loaded(vehicle) = &*details else {
             return None;
         };
-        Some(vehicle.trip.as_ref()?.trip.as_ref()?.id.clone())
+        let trip = vehicle.trip.as_ref()?;
+        Some((trip.trip.as_ref()?.id.clone(), trip.service_date))
+    }
+
+    pub fn trip_id(&self) -> Option<TripId> {
+        self.current_trip().map(|(trip, _)| trip)
+    }
+
+    /// The current trip's stops and live times, once fetched.
+    pub fn trip(&self) -> Option<Arc<TripDetails>> {
+        let current = self.trip_id()?;
+        let trip = self.trip.lock().unwrap_or_else(PoisonError::into_inner);
+        trip.as_ref()
+            .filter(|trip| trip.trip.id == current)
+            .map(Arc::clone)
     }
 
     /// The panel's contents. Returns false when it was closed.
-    pub fn show(&self, ui: &mut egui::Ui, live: Option<&LivePosition>) -> bool {
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
         let mut open = true;
+        let live = self.live.as_ref();
         ui.horizontal(|ui| {
             if let Some(live) = live {
                 let (background, text) = tracks::badge_colours(live);
@@ -92,31 +158,104 @@ impl Selection {
             });
         });
 
-        let details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*details {
-            Details::Loading => {
-                ui.spinner();
-            }
-            Details::Failed(error) => {
-                ui.label(format!("Could not load details: {error}"));
-            }
-            Details::Loaded(vehicle) => {
-                if let Some(destination) = vehicle
-                    .trip
-                    .as_ref()
-                    .and_then(|trip| trip.destination.as_ref())
-                {
-                    ui.label(RichText::new(format!("to {}", destination.name)).size(16.0));
+        {
+            let details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
+            match &*details {
+                Details::Loading => {
+                    ui.spinner();
                 }
-                ui.add_space(6.0);
-                egui::Grid::new("vehicle details")
-                    .num_columns(2)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| rows(ui, vehicle));
+                Details::Failed(error) => {
+                    ui.label(format!("Could not load details: {error}"));
+                }
+                Details::Loaded(vehicle) => {
+                    if let Some(destination) = vehicle
+                        .trip
+                        .as_ref()
+                        .and_then(|trip| trip.destination.as_ref())
+                    {
+                        ui.label(RichText::new(format!("to {}", destination.name)).size(16.0));
+                    }
+                    ui.add_space(6.0);
+                    egui::Grid::new("vehicle details")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| rows(ui, vehicle));
+                }
             }
+        }
+
+        if let Some(trip) = self.trip() {
+            ui.separator();
+            let scroll = self.scrolled.as_ref() != Some(&trip.trip.id);
+            stops(ui, &trip, scroll);
+            self.scrolled = Some(trip.trip.id.clone());
         }
         open
     }
+}
+
+/// The trip's stops with their times, the passed ones dimmed and the
+/// list scrolled once to where the vehicle is.
+fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool) {
+    let mut scrolled = !scroll;
+    egui::Grid::new("stops")
+        .num_columns(2)
+        .spacing([12.0, 3.0])
+        .show(ui, |ui| {
+            for call in &trip.calls {
+                let status = call.realtime.as_ref().and_then(|live| live.status);
+                let (time, delay) = call_time(call);
+                let style = |text: RichText| match status {
+                    Some(CallStatus::Departed) => text.weak(),
+                    Some(CallStatus::Skipped) => text.weak().strikethrough(),
+                    Some(CallStatus::AtStop) => text.strong(),
+                    _ => text,
+                };
+                let mut time = style(RichText::new(time).monospace());
+                if status != Some(CallStatus::Departed) {
+                    if delay >= 60 {
+                        time = time.color(LATE);
+                    } else if delay <= -60 {
+                        time = time.color(EARLY);
+                    }
+                }
+                let row = ui.label(time);
+                ui.label(style(RichText::new(&call.stop.name)));
+                ui.end_row();
+                if !scrolled && status != Some(CallStatus::Departed) {
+                    row.scroll_to_me(Some(egui::Align::Center));
+                    scrolled = true;
+                }
+            }
+        });
+}
+
+/// A call's local clock time, expected where known, and how far that is
+/// from the timetable in seconds.
+fn call_time(call: &StopCall) -> (String, i64) {
+    let Some(planned) = call.departure_seconds.or(call.arrival_seconds) else {
+        return (String::new(), 0);
+    };
+    let delay = call
+        .realtime
+        .as_ref()
+        .and_then(|live| {
+            let expected = live.expected_departure.or(live.expected_arrival)?;
+            let scheduled = call.departure.or(call.arrival)?;
+            Some(expected.duration_since(scheduled).as_secs())
+        })
+        .unwrap_or(0);
+    (clock(i64::from(planned) + delay), delay)
+}
+
+/// Seconds into a service day as `HH:MM`, past midnight wrapping round.
+fn clock(seconds: i64) -> String {
+    let minutes = seconds.div_euclid(60);
+    format!(
+        "{:02}:{:02}",
+        minutes.div_euclid(60).rem_euclid(24),
+        minutes.rem_euclid(60)
+    )
 }
 
 fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
@@ -188,6 +327,12 @@ fn activity(activity: VehicleActivity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_day_times_read_as_clock_times() {
+        assert_eq!(clock(8 * 3600 + 5 * 60), "08:05");
+        assert_eq!(clock(25 * 3600 + 30 * 60 + 59), "01:30");
+    }
 
     #[test]
     fn delays_read_naturally() {

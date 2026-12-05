@@ -18,6 +18,7 @@
 mod api;
 mod basemap;
 mod debug;
+mod route;
 mod selection;
 mod tracks;
 
@@ -51,9 +52,6 @@ const BOTTOM_PANEL_SHARE: f32 = 0.55;
 
 /// Trip shapes kept; a shape never changes for a trip.
 const CACHED_SHAPES: usize = 64;
-/// How the selected vehicle's route is drawn, under the paths.
-const SHAPE_WIDTH: f32 = 5.0;
-const SHAPE_OPACITY: f32 = 0.35;
 
 /// Seconds to wait before reconnecting, doubling up to the maximum.
 const RETRY_MIN: f64 = 1.0;
@@ -307,7 +305,7 @@ impl eframe::App for LiveMap {
         let portrait = ui.available_height() > ui.available_width();
         if let Some(selection) = &mut self.selection {
             selection.refresh(&context, &self.api, now);
-            let live = self.tracks.latest(&selection.id);
+            selection.remember(self.tracks.latest(&selection.id));
             let panel = if portrait {
                 egui::Panel::bottom("vehicle")
                     .exact_size(ui.available_height() * BOTTOM_PANEL_SHARE)
@@ -318,15 +316,15 @@ impl eframe::App for LiveMap {
                 .resizable(false)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .show(ui, |ui| selection.show(ui, live))
+                        .show(ui, |ui| selection.show(ui))
                         .inner
                 })
                 .inner;
-            if let Some(live) = live
+            if let Some(live) = selection.live()
                 && (portrait || !selection.centred)
             {
-                self.memory
-                    .center_at(lat_lon(live.latitude, live.longitude));
+                let at = lat_lon(live.latitude, live.longitude);
+                self.memory.center_at(at);
                 selection.centred = true;
             }
             if !open {
@@ -347,15 +345,18 @@ impl eframe::App for LiveMap {
                 );
                 self.shapes.get(&context, &url, now)
             });
-        let shape_colour = self
+        let trip = self.selection.as_ref().and_then(Selection::trip);
+        // Remembered, so the route keeps its colour with the vehicle out of
+        // view.
+        let route_colour = self
             .selection
             .as_ref()
-            .and_then(|selection| self.tracks.latest(&selection.id))
+            .and_then(Selection::live)
             .map_or(egui::Color32::GRAY, |live| tracks::badge_colours(live).0);
 
         let tracks = &self.tracks;
         let selected = self.selection.as_ref().map(|selection| &selection.id);
-        let (viewport, painted) = Map::new(
+        let (viewport, painted, map_rect) = Map::new(
             Some(&mut self.tiles),
             &mut self.memory,
             lat_lon(START.0, START.1),
@@ -363,23 +364,18 @@ impl eframe::App for LiveMap {
         // The wheel zooms, as on most web maps; dragging pans.
         .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
-            if let Some(shape) = &shape {
-                let points = shape
-                    .coordinates
-                    .iter()
-                    .map(|&[longitude, latitude]| {
-                        projector.project(lat_lon(latitude, longitude)).to_pos2()
-                    })
-                    .collect();
-                // Within the map, not over panels beside it.
-                let painter = ui.painter().with_clip_rect(projector.map_rect());
-                painter.add(egui::Shape::line(
-                    points,
-                    egui::Stroke::new(SHAPE_WIDTH, shape_colour.gamma_multiply(SHAPE_OPACITY)),
-                ));
-            }
+            // Within the map, not over panels beside it.
+            let painter = ui.painter().with_clip_rect(projector.map_rect());
+            route::paint(
+                &painter,
+                projector,
+                shape.as_deref(),
+                trip.as_deref(),
+                route_colour,
+                &tracks.settings,
+            );
             let painted = tracks.paint(ui, response, projector, selected);
-            (viewport(projector), painted)
+            (viewport(projector), painted, projector.map_rect())
         })
         .inner;
         self.follow(&context, viewport, now);
@@ -420,13 +416,11 @@ impl eframe::App for LiveMap {
             .show(&context, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(self.status()));
             });
+        // In the map's own corner, clear of the details panel.
         egui::Area::new(egui::Id::unique("credits"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-6.0, -6.0))
-            .show(&context, |ui| {
-                egui::Frame::popup(ui.style())
-                    .inner_margin(egui::Margin::symmetric(6, 2))
-                    .show(ui, basemap::credits);
-            });
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(map_rect.right_bottom() - egui::vec2(6.0, 4.0))
+            .show(&context, basemap::credits);
     }
 }
 

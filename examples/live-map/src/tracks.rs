@@ -9,11 +9,13 @@ use walkers::{Projector, lat_lon};
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
 /// that was gone for a while; its path starts over.
 const MAX_STEP_DEGREES: f64 = 0.02;
-/// How close (in points) the pointer must be to a dot to describe it.
-const HOVER_RADIUS: f32 = 12.0;
-/// How close (in points) a tap must be to a vehicle to select it: generous,
-/// for fingers.
+/// How close (in points) the pointer or a tap must be to a vehicle to
+/// describe or select it: generous, for fingers.
 const TAP_RADIUS: f32 = 64.0;
+/// Path points closer than this many physical pixels to the previous one
+/// are skipped: tiny segments (roundabouts, seen from afar) overlap at
+/// their joins and show as bright specks.
+pub const MIN_SPACING_PIXELS: f32 = 2.0;
 
 /// The least intensity (0 black, 1 white) a vehicle is drawn with. Some
 /// line colours, night buses' especially, are black or navy and vanish on
@@ -244,6 +246,7 @@ impl Tracks {
         let pointer = response.hover_pos();
         // One physical pixel of anti-aliasing, as egui does for its strokes.
         let feather = 1.0 / ui.ctx().pixels_per_point();
+        let spacing = MIN_SPACING_PIXELS / ui.ctx().pixels_per_point();
         let mut paths = Mesh::default();
         let mut dots = Vec::new();
         let mut nearest: Option<(f32, egui::Pos2, &Track)> = None;
@@ -262,8 +265,11 @@ impl Tracks {
             if !screen.iter().any(|(point, _)| visible.contains(*point)) {
                 continue;
             }
-            fade(&screen, now, colour, settings, &mut path);
-            add_path(&mut paths, &path, feather);
+            // With a vehicle selected, only its path is drawn.
+            if selected.is_none_or(|selected| *selected == track.latest.id) {
+                fade(&screen, now, colour, settings, &mut path);
+                add_path(&mut paths, &path, feather, spacing);
+            }
             stats.vehicles += 1;
 
             let Some(&(last, _)) = screen.first() else {
@@ -312,7 +318,7 @@ impl Tracks {
         let Some((distance, dot, track)) = nearest else {
             return painted;
         };
-        if distance > HOVER_RADIUS * HOVER_RADIUS || Some(&track.latest.id) == selected {
+        if distance > TAP_RADIUS * TAP_RADIUS || Some(&track.latest.id) == selected {
             return painted;
         }
         painter.circle_stroke(
@@ -328,7 +334,7 @@ impl Tracks {
 }
 
 /// A point of a path as drawn: where, in which colour, and how wide.
-type PathPoint = (Pos2, Color32, f32);
+pub type PathPoint = (Pos2, Color32, f32);
 
 /// The visible part of a path, `screen` being its points newest first with
 /// when the vehicle was there: each point as opaque (and, tapering, as
@@ -369,14 +375,14 @@ fn fade(
 
 /// Adds a path to `mesh` as a strip, each point in its own colour and
 /// width (blended along the way), with edges fading out over `feather` for
-/// anti-aliasing.
-fn add_path(mesh: &mut Mesh, path: &[PathPoint], feather: f32) {
-    // Drop points on top of each other; they have no direction.
+/// anti-aliasing. Points within `spacing` of the previous one are skipped.
+pub fn add_path(mesh: &mut Mesh, path: &[PathPoint], feather: f32, spacing: f32) {
+    let spacing = spacing.max(0.1);
     let mut points: Vec<PathPoint> = Vec::with_capacity(path.len());
     for &point in path {
         if points
             .last()
-            .is_none_or(|(last, _, _)| last.distance_sq(point.0) > 0.01)
+            .is_none_or(|(last, _, _)| last.distance_sq(point.0) >= spacing * spacing)
         {
             points.push(point);
         }
@@ -617,11 +623,11 @@ mod tests {
         assert_eq!(path[2].1, Color32::TRANSPARENT);
 
         let mut mesh = Mesh::default();
-        add_path(&mut mesh, &path, 1.0);
+        add_path(&mut mesh, &path, 1.0, 0.1);
         assert_eq!(mesh.vertices.len(), 3 * 4);
         assert_eq!(mesh.indices.len(), 2 * 6 * 3);
         // A single point, or points on top of each other, draw nothing.
-        add_path(&mut mesh, &[(Pos2::ZERO, Color32::WHITE, 4.0); 2], 1.0);
+        add_path(&mut mesh, &[(Pos2::ZERO, Color32::WHITE, 4.0); 2], 1.0, 0.1);
         assert_eq!(mesh.vertices.len(), 3 * 4);
 
         // Tapering, widths follow the fade down to nothing.
@@ -634,5 +640,17 @@ mod tests {
             widths,
             [settings.line_width, settings.line_width / 2.0, 0.0]
         );
+    }
+
+    #[test]
+    fn points_too_close_together_are_skipped() {
+        // A roundabout seen from afar: many points within a pixel or two.
+        let path: Vec<PathPoint> = (0..10)
+            .map(|step| (Pos2::new(step as f32 * 0.5, 0.0), Color32::WHITE, 3.0))
+            .collect();
+        let mut mesh = Mesh::default();
+        add_path(&mut mesh, &path, 1.0, 2.0);
+        // Kept: x = 0, 2, 4.
+        assert_eq!(mesh.vertices.len(), 3 * 4);
     }
 }

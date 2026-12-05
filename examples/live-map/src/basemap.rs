@@ -42,8 +42,12 @@ impl TileUrls for DarkMatter {
     }
 }
 
-/// The credits the tile terms ask for, as egui links.
+/// The credits the tile terms ask for, as egui links: small and grey,
+/// straight on the dark map.
 pub fn credits(ui: &mut eframe::egui::Ui) {
+    let grey = eframe::egui::Color32::from_gray(150);
+    ui.visuals_mut().override_text_color = Some(grey);
+    ui.visuals_mut().hyperlink_color = grey;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.small("©");
