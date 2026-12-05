@@ -6,12 +6,12 @@ publish = false
 description = "Example ROVAPI client: a map of live vehicle positions"
 
 [dependencies]
-eframe = "0.38"
+eframe = { version = "0.38", features = ["persistence"] }
 ehttp = "0.8"
 ewebsock = "0.8"
 log = "0.4"
 rovapi-models = { path = "../../crates/rovapi-models" }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkers = "0.68"
 

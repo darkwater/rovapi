@@ -34,8 +34,12 @@ use tracks::Tracks;
 
 const DEFAULT_URL: &str = "wss://rovapi.dark.red/vehicles/live";
 
-/// Utrecht Centraal, where the map starts.
+/// Utrecht Centraal, where the map starts the first time.
 const START: (f64, f64) = (52.0894, 5.1101);
+const START_ZOOM: f64 = 13.0;
+/// A remembered zoom is brought within this on load: neither the whole
+/// country (a heavy first snapshot) nor absurdly close.
+const RESTORED_ZOOM: std::ops::RangeInclusive<f64> = 10.0..=16.0;
 
 /// The subscribed area extends this fraction of the viewport's size beyond
 /// each edge, so small pans need no new subscription.
@@ -70,6 +74,20 @@ enum Connection {
     },
 }
 
+/// What is remembered between visits (localStorage on the web).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Saved {
+    map: Option<MapView>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct MapView {
+    latitude: f64,
+    longitude: f64,
+    zoom: f64,
+}
+
 struct LiveMap {
     url: String,
     /// The HTTP API next to the live stream, for details.
@@ -89,9 +107,19 @@ struct LiveMap {
 }
 
 impl LiveMap {
-    fn new(context: &egui::Context, url: String) -> Self {
+    fn new(context: &egui::Context, storage: Option<&dyn eframe::Storage>, url: String) -> Self {
+        let saved: Saved = storage
+            .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
+            .unwrap_or_default();
         let mut memory = MapMemory::default();
-        memory.set_zoom(13.0).ok();
+        memory.set_zoom(START_ZOOM).ok();
+        if let Some(view) = saved.map {
+            let zoom = view
+                .zoom
+                .clamp(*RESTORED_ZOOM.start(), *RESTORED_ZOOM.end());
+            memory.set_zoom(zoom).ok();
+            memory.center_at(lat_lon(view.latitude, view.longitude));
+        }
         Self {
             api: http_base(&url),
             url,
@@ -290,6 +318,26 @@ fn expand(bounds: &Bounds, fraction: f64) -> Bounds {
 }
 
 impl eframe::App for LiveMap {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let centre = self
+            .memory
+            .detached()
+            .unwrap_or_else(|| lat_lon(START.0, START.1));
+        let saved = Saved {
+            map: Some(MapView {
+                latitude: centre.y(),
+                longitude: centre.x(),
+                zoom: self.memory.zoom(),
+            }),
+        };
+        eframe::set_value(storage, eframe::APP_KEY, &saved);
+    }
+
+    /// Often, as mobile browsers may close the page without warning.
+    fn auto_save_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(5)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
         let now = ui.input(|input| input.time);
@@ -439,7 +487,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "ROVAPI live map",
         eframe::NativeOptions::default(),
-        Box::new(|cc| Ok(Box::new(LiveMap::new(&cc.egui_ctx, url)))),
+        Box::new(|cc| Ok(Box::new(LiveMap::new(&cc.egui_ctx, cc.storage, url)))),
     )
 }
 
@@ -467,7 +515,7 @@ fn main() {
                         .get("api")
                         .and_then(|values| values.first().cloned())
                         .unwrap_or_else(|| DEFAULT_URL.to_owned());
-                    Ok(Box::new(LiveMap::new(&cc.egui_ctx, url)))
+                    Ok(Box::new(LiveMap::new(&cc.egui_ctx, cc.storage, url)))
                 }),
             )
             .await;
