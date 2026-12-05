@@ -88,11 +88,19 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
     // moved before we listened) has none: the nearest earlier forecast is the
     // best guess for it.
     let carried = this_call.and_then(|(visits, index)| {
-        visits[..index].iter().rev().find_map(|(_, stops)| {
-            stops
-                .iter()
-                .find_map(|stop| journey.prediction(stop)?.delay())
-        })
+        let earlier: Vec<(i32, Timestamp)> = visits[..index]
+            .iter()
+            .rev()
+            .filter_map(|(_, stops)| {
+                stops.iter().find_map(|stop| {
+                    let prediction = journey.prediction(stop)?;
+                    let target = prediction.target_departure.or(prediction.target_arrival)?;
+                    Some((prediction.delay()?, target))
+                })
+            })
+            .take(2)
+            .collect();
+        carried_delay(&earlier, scheduled_departure.or(scheduled_arrival))
     });
     // KV6 places the vehicle; GOVI's view fills in before it reports.
     let status = this_call
@@ -224,6 +232,28 @@ fn call_times(
             _ => (projected_arrival, projected_departure, projected_delay),
         },
     }
+}
+
+/// The delay for a stop GOVI sent no forecast for, from the forecasts of
+/// the nearest earlier stops (`earlier`: delay and scheduled time, nearest
+/// first) and this stop's scheduled time. GOVI has late vehicles make up
+/// time at a steady rate, so that carries on, down to on time and no
+/// further; otherwise the nearest forecast holds.
+fn carried_delay(earlier: &[(i32, Timestamp)], here: Option<Timestamp>) -> Option<i32> {
+    let &(delay, at) = earlier.first()?;
+    let Some(&(before_delay, before_at)) = earlier.get(1) else {
+        return Some(delay);
+    };
+    let (Some(here), true) = (here, delay > 0 && before_delay > delay) else {
+        return Some(delay);
+    };
+    let span = at.duration_since(before_at).as_secs_f64();
+    let ahead = here.duration_since(at).as_secs_f64();
+    if span <= 0.0 || ahead <= 0.0 {
+        return Some(delay);
+    }
+    let rate = f64::from(before_delay - delay) / span;
+    Some((f64::from(delay) - rate * ahead).max(0.0).round() as i32)
 }
 
 /// A call's status as GOVI sees it.
@@ -1040,6 +1070,38 @@ mod tests {
             scheduled,
         );
         assert_eq!(times.1, scheduled);
+    }
+
+    #[test]
+    fn catching_up_carries_on_past_the_last_forecast() {
+        let at = |value: &str| -> Timestamp { value.parse().unwrap() };
+        // +18 at 20:27 and +12 at 20:28: six seconds a minute.
+        let earlier = [
+            (12, at("2026-12-05T20:28:00Z")),
+            (18, at("2026-12-05T20:27:00Z")),
+        ];
+        assert_eq!(
+            carried_delay(&earlier, Some(at("2026-12-05T20:30:00Z"))),
+            Some(0)
+        );
+        assert_eq!(
+            carried_delay(&earlier, Some(at("2026-12-05T20:29:00Z"))),
+            Some(6)
+        );
+        // One forecast, or a delay not shrinking, holds.
+        assert_eq!(
+            carried_delay(&earlier[..1], Some(at("2026-12-05T20:40:00Z"))),
+            Some(12)
+        );
+        let growing = [
+            (30, at("2026-12-05T20:28:00Z")),
+            (20, at("2026-12-05T20:27:00Z")),
+        ];
+        assert_eq!(
+            carried_delay(&growing, Some(at("2026-12-05T20:40:00Z"))),
+            Some(30)
+        );
+        assert_eq!(carried_delay(&[], None), None);
     }
 
     #[test]
