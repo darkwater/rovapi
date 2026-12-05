@@ -25,7 +25,7 @@ use axum::{
 };
 use jiff::{Timestamp, civil::Date};
 use rovapi_models::{
-    Bounds, LiveMessage, LivePosition, LiveRequest, Mode, RouteSummary, VehicleId,
+    Bounds, LiveMessage, LivePosition, LiveRequest, MAX_LIVE_TRAIL, Mode, RouteSummary, VehicleId,
 };
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
 use tracing::{debug, warn};
@@ -67,16 +67,18 @@ enum Step {
 async fn serve(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeState>) {
     let mut changes = realtime.subscribe_live();
     let mut bounds: Option<Bounds> = None;
+    let mut trail = 0;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
     'connection: loop {
         let step = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => match parse(&text) {
-                    Ok(LiveRequest::Subscribe { bounds: new }) => {
+                    Ok(LiveRequest::Subscribe { bounds: new, trail: points }) => {
                         // Changes from before the snapshot are in it already.
                         changes = changes.resubscribe();
                         bounds = Some(new);
+                        trail = points;
                         Step::Snapshot
                     }
                     Err(message) => Step::Error(message),
@@ -108,7 +110,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realti
         match step {
             Step::Snapshot => {
                 if let Some(bounds) = bounds {
-                    let vehicles = enrich(&state, realtime.live_positions(&bounds)).await;
+                    let vehicles = enrich(&state, realtime.live_positions(&bounds, trail)).await;
                     replies.push(LiveMessage::Snapshot { vehicles });
                 }
             }
@@ -143,16 +145,18 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
 fn parse(text: &str) -> Result<LiveRequest, String> {
     let request: LiveRequest =
         serde_json::from_str(text).map_err(|error| format!("invalid request: {error}"))?;
-    let LiveRequest::Subscribe { bounds } = &request;
+    let LiveRequest::Subscribe { bounds, trail } = &request;
     let valid = coordinate(bounds.min_lat, bounds.min_lon).is_ok()
         && coordinate(bounds.max_lat, bounds.max_lon).is_ok()
         && bounds.min_lat <= bounds.max_lat
         && bounds.min_lon <= bounds.max_lon;
-    if valid {
-        Ok(request)
-    } else {
-        Err("bounds must be WGS84 coordinates with minimums not above maximums".to_owned())
+    if !valid {
+        return Err("bounds must be WGS84 coordinates with minimums not above maximums".to_owned());
     }
+    if *trail > MAX_LIVE_TRAIL {
+        return Err(format!("trail must be at most {MAX_LIVE_TRAIL}"));
+    }
+    Ok(request)
 }
 
 /// What a subscriber with `bounds` should hear about a batch: the vehicles
@@ -338,6 +342,7 @@ mod tests {
                 mode: None,
                 line: None,
                 color: None,
+                trail: Vec::new(),
             },
             run: None,
         }

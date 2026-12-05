@@ -5,14 +5,14 @@
 //! scheduled trip. Older reports never overwrite newer ones.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     sync::{Arc, PoisonError, RwLock},
 };
 
 use jiff::{SignedDuration, Timestamp, civil::Date};
 
-use rovapi_models::{LivePosition, VehicleId};
+use rovapi_models::{LivePosition, VehicleId, Waypoint};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -37,6 +37,12 @@ const FORGET_CHANGED_JOURNEY_AFTER: SignedDuration = SignedDuration::from_hours(
 const FORGET_OPEN_MESSAGE_AFTER: SignedDuration = SignedDuration::from_hours(24 * 7);
 /// Minimum movement for a new heading, to ignore GPS jitter at standstill.
 const MIN_HEADING_DISTANCE_METRES: f64 = 15.0;
+/// Positions remembered per vehicle, for trails and history.
+const HISTORY_POINTS: usize = 1024;
+/// Runs remembered per vehicle.
+const HISTORY_RUNS: usize = 256;
+/// Positions older than this are forgotten, even for vehicles still seen.
+const HISTORY_AGE: SignedDuration = SignedDuration::from_hours(6);
 /// Batches of live changes a subscriber may fall behind by before it is
 /// told it lagged (and then gets a fresh snapshot).
 const LIVE_CHANNEL_CAPACITY: usize = 1024;
@@ -201,6 +207,108 @@ struct Inner {
     train_runs: HashMap<(u32, Date), TrainRun>,
     /// Latest position per train number.
     train_positions: HashMap<u32, TrainPosition>,
+    /// Recent positions and runs per vehicle and train; kept after the
+    /// vehicle itself is forgotten, until they age out.
+    history: HashMap<VehicleId, History>,
+}
+
+/// What is remembered about a vehicle across its trips, oldest first.
+#[derive(Debug, Default)]
+struct History {
+    points: VecDeque<Point>,
+    runs: VecDeque<RunSpan>,
+}
+
+/// A run a vehicle was on, from its first to its last report on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunSpan {
+    pub run: LiveRun,
+    pub from: Timestamp,
+    pub until: Timestamp,
+}
+
+/// A vehicle's remembered positions and runs, oldest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VehicleHistory {
+    pub positions: Vec<Waypoint>,
+    pub runs: Vec<RunSpan>,
+}
+
+impl History {
+    fn remember(&mut self, position: (f64, f64), at: Timestamp) {
+        self.points.push_back(Point::new(position, at));
+        if self.points.len() > HISTORY_POINTS {
+            self.points.pop_front();
+        }
+    }
+
+    fn note_run(&mut self, run: LiveRun, at: Timestamp) {
+        match self.runs.back_mut() {
+            Some(span) if span.run == run => span.until = span.until.max(at),
+            _ => {
+                self.runs.push_back(RunSpan {
+                    run,
+                    from: at,
+                    until: at,
+                });
+                if self.runs.len() > HISTORY_RUNS {
+                    self.runs.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Forgets what happened before `oldest`; false when nothing is left.
+    fn prune(&mut self, oldest: Timestamp) -> bool {
+        let oldest_second = oldest.as_second();
+        while self
+            .points
+            .front()
+            .is_some_and(|point| point.at < oldest_second)
+        {
+            self.points.pop_front();
+        }
+        while self.runs.front().is_some_and(|span| span.until < oldest) {
+            self.runs.pop_front();
+        }
+        !self.points.is_empty() || !self.runs.is_empty()
+    }
+
+    /// The last `count` positions.
+    fn trail(&self, count: usize) -> Vec<Waypoint> {
+        self.points
+            .iter()
+            .skip(self.points.len().saturating_sub(count))
+            .map(|point| point.waypoint())
+            .collect()
+    }
+}
+
+/// A remembered position, compactly: microdegrees and Unix seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Point {
+    latitude: i32,
+    longitude: i32,
+    at: i64,
+}
+
+impl Point {
+    fn new((latitude, longitude): (f64, f64), at: Timestamp) -> Self {
+        let micro = |degrees: f64| (degrees * 1e6).round() as i32;
+        Self {
+            latitude: micro(latitude),
+            longitude: micro(longitude),
+            at: at.as_second(),
+        }
+    }
+
+    fn waypoint(self) -> Waypoint {
+        Waypoint(
+            f64::from(self.latitude) / 1e6,
+            f64::from(self.longitude) / 1e6,
+            Timestamp::from_second(self.at).unwrap_or(Timestamp::UNIX_EPOCH),
+        )
+    }
 }
 
 /// What survives a restart: state that is only sent when it changes.
@@ -251,6 +359,7 @@ impl RealtimeState {
     pub fn live_positions(
         &self,
         bounds: &rovapi_models::Bounds,
+        trail: usize,
     ) -> Vec<(LivePosition, Option<LiveRun>)> {
         let inner = self.read();
         let vehicles = inner.vehicles.iter().filter_map(|(key, vehicle)| {
@@ -269,7 +378,26 @@ impl RealtimeState {
         vehicles
             .chain(trains)
             .filter(|(live, _)| bounds.contains(live.latitude, live.longitude))
+            .map(|(mut live, run)| {
+                if trail > 0
+                    && let Some(history) = inner.history.get(&live.id)
+                {
+                    live.trail = history.trail(trail);
+                }
+                (live, run)
+            })
             .collect()
+    }
+
+    /// Where a vehicle or train has been and on which runs, across trips
+    /// and also after it is no longer tracked, for up to six hours.
+    pub fn vehicle_history(&self, id: &VehicleId) -> Option<VehicleHistory> {
+        let inner = self.read();
+        let history = inner.history.get(id)?;
+        Some(VehicleHistory {
+            positions: history.trail(usize::MAX),
+            runs: history.runs.iter().cloned().collect(),
+        })
     }
 
     /// Records that a message from `data_owner` was received at `now`.
@@ -333,6 +461,14 @@ impl RealtimeState {
                     continue;
                 }
                 let previous = known.map(|known| (known.position, known.heading));
+                let history = inner
+                    .history
+                    .entry(train_vehicle_id(position.train_number))
+                    .or_default();
+                history.note_run(LiveRun::Train(position.train_number), position.timestamp);
+                if previous.is_none_or(|(known, _)| known != position.position) {
+                    history.remember(position.position, position.timestamp);
+                }
                 if previous != Some((position.position, position.heading)) {
                     changes.push(LiveChange::Moved {
                         previous: previous.map(|(position, _)| position),
@@ -573,6 +709,8 @@ impl RealtimeState {
                 .published_at
                 .is_none_or(|at| now.duration_since(at) < FORGET_OPEN_MESSAGE_AFTER),
         });
+        let oldest = now - HISTORY_AGE;
+        inner.history.retain(|_, history| history.prune(oldest));
         drop(inner);
         self.publish(forgotten);
     }
@@ -597,6 +735,7 @@ fn vehicle_position(
         mode: None,
         line: None,
         color: None,
+        trail: Vec::new(),
     }
 }
 
@@ -621,6 +760,7 @@ fn train_position(train: &TrainPosition) -> LivePosition {
         mode: None,
         line: None,
         color: None,
+        trail: Vec::new(),
     }
 }
 
@@ -683,6 +823,7 @@ impl Inner {
             return None;
         }
         let before = (vehicle.position, vehicle.bearing);
+        let mut moved = false;
         vehicle.observed_at = event.timestamp;
         vehicle.last_kind = event.kind;
         vehicle.punctuality = punctuality;
@@ -697,7 +838,23 @@ impl Inner {
                 distance_metres(previous, position) >= MIN_HEADING_DISTANCE_METRES
             }) {
                 vehicle.position = Some(position);
+                moved = true;
             }
+        }
+        let history = self
+            .history
+            .entry(VehicleId::from(vehicle_key.to_string()))
+            .or_default();
+        // Every report names its run, the last one (END) included.
+        history.note_run(
+            LiveRun::Journey {
+                realtime_id: event.journey.realtime_id(),
+                date: event.journey.operating_day,
+            },
+            event.timestamp,
+        );
+        if moved && let Some(position) = vehicle.position {
+            history.remember(position, event.timestamp);
         }
         let position = vehicle.position?;
         ((vehicle.position, vehicle.bearing) != before).then(|| LiveChange::Moved {
@@ -878,6 +1035,97 @@ mod tests {
     }
 
     #[test]
+    fn history_outlives_the_vehicle_until_it_ages_out() {
+        let state = RealtimeState::new();
+        let id = VehicleId::from("GVB:2090".to_owned());
+        for step in 0..HISTORY_POINTS + 10 {
+            let at = Timestamp::from_second(1_796_378_400 + step as i64 * 10).unwrap();
+            let latitude = 52.0 + step as f64 * 0.001;
+            state.apply_kv6([event(
+                Kv6Kind::OnRoute,
+                &at.to_string(),
+                None,
+                Some((latitude, 5.0)),
+            )]);
+        }
+        let history = state.vehicle_history(&id).unwrap();
+        assert_eq!(history.positions.len(), HISTORY_POINTS);
+        let last = history.positions.last().unwrap();
+        assert_eq!((last.0, last.1), (53.033, 5.0));
+        let [span] = &history.runs[..] else {
+            panic!("expected one run, got {:?}", history.runs);
+        };
+        assert_eq!(span.until, last.2);
+
+        // The vehicle is forgotten after half an hour; its history stays.
+        let last_seen = last.2;
+        state.prune(last_seen + SignedDuration::from_hours(1));
+        assert_eq!(state.counts().1, 0);
+        assert!(state.vehicle_history(&id).is_some());
+        state.prune(last_seen + SignedDuration::from_hours(7));
+        assert_eq!(state.vehicle_history(&id), None);
+    }
+
+    #[test]
+    fn history_follows_the_vehicle_across_its_trips() {
+        let state = RealtimeState::new();
+        let mut first = event(
+            Kv6Kind::OnRoute,
+            "2026-12-04T10:00:00Z",
+            None,
+            Some((52.0, 5.0)),
+        );
+        let mut end = event(
+            Kv6Kind::End,
+            "2026-12-04T10:30:00Z",
+            None,
+            Some((52.1, 5.0)),
+        );
+        let mut next = event(
+            Kv6Kind::Departure,
+            "2026-12-04T10:40:00Z",
+            None,
+            Some((52.1, 5.001)),
+        );
+        next.journey.journey_number = 31486;
+        for report in [&mut first, &mut end, &mut next] {
+            report.user_stop_code = None;
+        }
+        state.apply_kv6([first, end, next]);
+        let history = state
+            .vehicle_history(&VehicleId::from("GVB:2090".to_owned()))
+            .unwrap();
+        let runs: Vec<_> = history
+            .runs
+            .iter()
+            .map(|span| match &span.run {
+                LiveRun::Journey { realtime_id, .. } => (
+                    realtime_id.as_str(),
+                    span.from.to_string(),
+                    span.until.to_string(),
+                ),
+                LiveRun::Train(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (
+                    "GVB:19:31484",
+                    "2026-12-04T10:00:00Z".to_owned(),
+                    "2026-12-04T10:30:00Z".to_owned()
+                ),
+                (
+                    "GVB:19:31486",
+                    "2026-12-04T10:40:00Z".to_owned(),
+                    "2026-12-04T10:40:00Z".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(history.positions.len(), 3);
+    }
+
+    #[test]
     fn moves_and_forgotten_vehicles_are_published() {
         let state = RealtimeState::new();
         let mut live = state.subscribe_live();
@@ -943,7 +1191,7 @@ mod tests {
             max_lat: 52.1,
             max_lon: 5.1,
         };
-        assert_eq!(state.live_positions(&bounds).len(), 1);
+        assert_eq!(state.live_positions(&bounds, 0).len(), 1);
 
         state.prune("2026-12-04T11:00:00Z".parse().unwrap());
         let batch = live.try_recv().unwrap();
@@ -954,7 +1202,7 @@ mod tests {
                 last: (52.001, 5.0)
             }]
         );
-        assert!(state.live_positions(&bounds).is_empty());
+        assert!(state.live_positions(&bounds, 0).is_empty());
     }
 
     #[test]

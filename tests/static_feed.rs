@@ -883,7 +883,7 @@ async fn live_positions_carry_their_route() {
         max_lat: 52.2,
         max_lon: 5.2,
     };
-    let request = serde_json::to_string(&LiveRequest::Subscribe { bounds }).unwrap();
+    let request = serde_json::to_string(&LiveRequest::Subscribe { bounds, trail: 0 }).unwrap();
     client.send(Message::text(request)).await.unwrap();
     let mut next = async || loop {
         let message = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())

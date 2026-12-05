@@ -268,6 +268,13 @@ vehicle's scheduled run and are absent when it is not in the schedule (trains
 are always `rail`). Invalid requests get an `error` message and the
 connection stays open; the server pings every 30 seconds.
 
+A subscribe can ask for `"trail": n` (up to 64): snapshot positions then carry
+the vehicle's last `n` positions as `trail`, `[lat, lon, observed_at]` triples
+ending with the current one, so a map can draw paths straight away. The server
+remembers up to 1024 positions per vehicle and the runs it was on, across
+trips and for up to six hours, also after the vehicle stops reporting; it
+lives in memory and starts over on a restart.
+
 A small example client, an egui map that draws the recent path of every
 vehicle in view, coloured by mode, lives in
 `examples/live-map`. Run it natively with `cargo run -p rovapi-live-map`

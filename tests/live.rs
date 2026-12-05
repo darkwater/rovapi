@@ -9,7 +9,7 @@ use rovapi::{
     realtime::{JourneyKey, Kv6Event, Kv6Kind, state::RealtimeState},
     router,
 };
-use rovapi_models::{Bounds, LiveMessage, LiveRequest};
+use rovapi_models::{Bounds, LiveMessage, LiveRequest, Waypoint};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
@@ -57,7 +57,11 @@ async fn receive(client: &mut Client) -> LiveMessage {
 }
 
 async fn subscribe(client: &mut Client, bounds: Bounds) {
-    let request = serde_json::to_string(&LiveRequest::Subscribe { bounds }).unwrap();
+    subscribe_with_trail(client, bounds, 0).await;
+}
+
+async fn subscribe_with_trail(client: &mut Client, bounds: Bounds, trail: usize) {
+    let request = serde_json::to_string(&LiveRequest::Subscribe { bounds, trail }).unwrap();
     client.send(Message::text(request)).await.unwrap();
 }
 
@@ -132,5 +136,48 @@ async fn pushes_snapshots_then_moves_within_the_bounds() {
     assert!(matches!(
         receive(&mut client).await,
         LiveMessage::Snapshot { .. }
+    ));
+}
+
+#[tokio::test]
+async fn snapshots_carry_the_trail_asked_for() {
+    let realtime = Arc::new(RealtimeState::new());
+    // Three positions far enough apart to be remembered, and one jitter.
+    realtime.apply_kv6([report(1, "2026-12-04T10:00:00Z", (52.090, 5.11))]);
+    realtime.apply_kv6([report(1, "2026-12-04T10:00:10Z", (52.091, 5.11))]);
+    realtime.apply_kv6([report(1, "2026-12-04T10:00:15Z", (52.09101, 5.11))]);
+    realtime.apply_kv6([report(1, "2026-12-04T10:00:20Z", (52.092, 5.11))]);
+    let (mut client, _) = connect_async(serve(Arc::clone(&realtime)).await)
+        .await
+        .unwrap();
+
+    subscribe_with_trail(&mut client, UTRECHT, 2).await;
+    let LiveMessage::Snapshot { vehicles } = receive(&mut client).await else {
+        panic!("expected a snapshot");
+    };
+    assert_eq!(
+        vehicles[0].trail,
+        [
+            Waypoint(52.091, 5.11, "2026-12-04T10:00:10Z".parse().unwrap()),
+            Waypoint(52.092, 5.11, "2026-12-04T10:00:20Z".parse().unwrap()),
+        ]
+    );
+
+    // Without asking, there is no trail; updates never carry one.
+    subscribe(&mut client, UTRECHT).await;
+    let LiveMessage::Snapshot { vehicles } = receive(&mut client).await else {
+        panic!("expected a snapshot");
+    };
+    assert!(vehicles[0].trail.is_empty());
+    realtime.apply_kv6([report(1, "2026-12-04T10:00:30Z", (52.093, 5.11))]);
+    let LiveMessage::Update { vehicles } = receive(&mut client).await else {
+        panic!("expected an update");
+    };
+    assert!(vehicles[0].trail.is_empty());
+
+    subscribe_with_trail(&mut client, UTRECHT, 65).await;
+    assert!(matches!(
+        receive(&mut client).await,
+        LiveMessage::Error { .. }
     ));
 }

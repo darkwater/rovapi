@@ -859,8 +859,21 @@ impl Bounds {
 pub enum LiveRequest {
     /// Follow the vehicles inside `bounds`. Send again whenever the viewport
     /// changes; the server answers each with a fresh snapshot.
-    Subscribe { bounds: Bounds },
+    Subscribe {
+        bounds: Bounds,
+        /// How many recent positions to send per vehicle in snapshots, as
+        /// its `trail`; up to [`MAX_LIVE_TRAIL`].
+        #[serde(default)]
+        trail: usize,
+    },
 }
+
+/// The longest `trail` a live subscription can ask for.
+pub const MAX_LIVE_TRAIL: usize = 64;
+
+/// A past position: `[latitude, longitude, observed_at]` on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waypoint(pub f64, pub f64, pub Timestamp);
 
 /// A message from the server on the `/vehicles/live` WebSocket, as JSON text.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -896,4 +909,8 @@ pub struct LivePosition {
     pub line: Option<String>,
     /// The route's colour as hex RGB without `#`, when the operator has one.
     pub color: Option<String>,
+    /// In snapshots, when asked for: the vehicle's last positions, oldest
+    /// first and ending with this one. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trail: Vec<Waypoint>,
 }
