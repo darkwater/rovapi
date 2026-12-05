@@ -11,6 +11,8 @@ use walkers::{Projector, lat_lon};
 pub const MAX_POINTS: usize = 8;
 /// Each older segment is drawn this much more transparent than the next.
 const FADE: f32 = 0.7;
+/// Pieces per segment, so the transparency fades smoothly along it.
+const PIECES: usize = 4;
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
 /// that was gone for a while; its path starts over.
 const MAX_STEP_DEGREES: f64 = 0.02;
@@ -146,13 +148,20 @@ impl Tracks {
             if !screen.iter().any(|point| visible.contains(*point)) {
                 continue;
             }
-            let mut alpha = 1.0;
-            for segment in screen.windows(2).rev() {
-                painter.line_segment(
-                    [segment[0], segment[1]],
-                    Stroke::new(LINE_WIDTH, colour.gamma_multiply(alpha)),
-                );
-                alpha *= FADE;
+            // Segment `age` 0 is the newest; opacity falls off continuously
+            // from 1 at the vehicle, by FADE per segment.
+            for (age, segment) in screen.windows(2).rev().enumerate() {
+                let [older, newer] = [segment[0], segment[1]];
+                for piece in 0..PIECES {
+                    let start = piece as f32 / PIECES as f32;
+                    let end = (piece + 1) as f32 / PIECES as f32;
+                    let middle = (start + end) / 2.0;
+                    let alpha = FADE.powf(age as f32 + middle);
+                    painter.line_segment(
+                        [newer.lerp(older, start), newer.lerp(older, end)],
+                        Stroke::new(LINE_WIDTH, colour.gamma_multiply(alpha)),
+                    );
+                }
             }
             let Some(&last) = screen.last() else {
                 continue;
