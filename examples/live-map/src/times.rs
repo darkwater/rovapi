@@ -7,7 +7,7 @@ use eframe::egui::Color32;
 pub const LATE: Color32 = Color32::from_rgb(0xf0, 0x84, 0x6c);
 pub const EARLY: Color32 = Color32::from_rgb(0x6c, 0xa8, 0xf0);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Style {
     /// `12:34`
     Planned,
@@ -39,7 +39,8 @@ impl Style {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Format {
     pub style: Style,
     /// `HH:MM:SS` and `+M:SS` instead of whole minutes.

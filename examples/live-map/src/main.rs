@@ -79,6 +79,7 @@ enum Connection {
 #[serde(default)]
 struct Saved {
     map: Option<MapView>,
+    times: Option<times::Format>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -132,7 +133,7 @@ impl LiveMap {
             retry_delay: RETRY_MIN,
             subscribed: None,
             last_subscribed_at: f64::NEG_INFINITY,
-            tracks: Tracks::default(),
+            tracks: Tracks::with_times(saved.times.unwrap_or_default()),
             stream: StreamStats::default(),
             debug: Debug::default(),
             selection: None,
@@ -329,6 +330,7 @@ impl eframe::App for LiveMap {
                 longitude: centre.x(),
                 zoom: self.memory.zoom(),
             }),
+            times: Some(self.tracks.settings.times),
         };
         eframe::set_value(storage, eframe::APP_KEY, &saved);
     }
@@ -371,11 +373,10 @@ impl eframe::App for LiveMap {
                 })
                 .inner;
             if let Some(live) = selection.live()
-                && (portrait || !selection.centred)
+                && selection.following
             {
-                let at = lat_lon(live.latitude, live.longitude);
-                self.memory.center_at(at);
-                selection.centred = true;
+                self.memory
+                    .center_at(lat_lon(live.latitude, live.longitude));
             }
             if !open {
                 self.selection = None;
@@ -406,7 +407,7 @@ impl eframe::App for LiveMap {
 
         let tracks = &self.tracks;
         let selected = self.selection.as_ref().map(|selection| &selection.id);
-        let (viewport, painted, map_rect) = Map::new(
+        let map = Map::new(
             Some(&mut self.tiles),
             &mut self.memory,
             lat_lon(START.0, START.1),
@@ -420,7 +421,6 @@ impl eframe::App for LiveMap {
             // dot on top.
             let painter = ui.painter().with_clip_rect(projector.map_rect());
             painter.extend(std::mem::take(&mut painted.others));
-            painter.extend(painted.selected_trail.take());
             route::paint(
                 &painter,
                 projector,
@@ -432,14 +432,24 @@ impl eframe::App for LiveMap {
             painter.extend(std::mem::take(&mut painted.selected_dot));
             painter.extend(std::mem::take(&mut painted.overlay));
             (viewport(projector), painted, projector.map_rect())
-        })
-        .inner;
+        });
+        let (viewport, painted, map_rect) = map.inner;
+        // Panning by hand stops following; pinching to zoom does not.
+        let panned = map.response.dragged() && context.multi_touch().is_none();
+        if panned && let Some(selection) = &mut self.selection {
+            selection.following = false;
+        }
         self.follow(&context, viewport, now);
         match painted.tapped {
             Some(Some(id)) if self.selection.as_ref().is_none_or(|old| old.id != id) => {
                 self.selection = Some(Selection::new(id));
             }
-            Some(Some(_)) => {}
+            // Tapping the selected vehicle again follows it again.
+            Some(Some(_)) => {
+                if let Some(selection) = &mut self.selection {
+                    selection.following = true;
+                }
+            }
             Some(None) => self.selection = None,
             None => {}
         }

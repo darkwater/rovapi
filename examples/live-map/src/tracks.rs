@@ -102,7 +102,7 @@ impl Default for Settings {
             // minutes).
             points: 32,
             fade_seconds: 8.0 * 60.0,
-            taper: false,
+            taper: true,
             line_width: 3.5,
             dot_radius: 3.5,
             times: crate::times::Format::default(),
@@ -123,7 +123,6 @@ pub struct PaintStats {
 pub struct Painted {
     /// Paths (under) and dots of the vehicles not selected.
     pub others: Vec<egui::Shape>,
-    pub selected_trail: Option<egui::Shape>,
     /// The selected vehicle's dot and the ring marking it.
     pub selected_dot: Vec<egui::Shape>,
     /// Highlights that go over everything, such as the hovered vehicle's ring.
@@ -159,6 +158,13 @@ pub struct Tracks {
 }
 
 impl Tracks {
+    /// Tracks drawn with default settings, times shown as `times`.
+    pub fn with_times(times: crate::times::Format) -> Self {
+        let mut tracks = Self::default();
+        tracks.settings.times = times;
+        tracks
+    }
+
     pub fn len(&self) -> usize {
         self.tracks.len()
     }
@@ -248,7 +254,6 @@ impl Tracks {
             .then(|| response.interact_pointer_pos())
             .flatten();
         let mut tapped: Option<(f32, &VehicleId)> = None;
-        let mut selected_trail = Mesh::default();
         let mut selected_dot = Vec::new();
         let mut stats = PaintStats::default();
         let now = unix_seconds(Timestamp::now());
@@ -276,11 +281,8 @@ impl Tracks {
                 continue;
             }
             let is_selected = selected == Some(&track.latest.id);
-            // With a vehicle selected, only its path is drawn.
-            if is_selected {
-                fade(&screen, now, colour, settings, &mut path);
-                add_path(&mut selected_trail, &path, feather, spacing);
-            } else if selected.is_none() {
+            // With a vehicle selected, its route shows instead of any paths.
+            if selected.is_none() {
                 fade(&screen, now, colour, settings, &mut path);
                 add_path(&mut paths, &path, feather, spacing);
             }
@@ -315,14 +317,13 @@ impl Tracks {
                 }
             }
         }
-        stats.vertices = paths.vertices.len() + selected_trail.vertices.len();
-        stats.triangles = (paths.indices.len() + selected_trail.indices.len()) / 3;
+        stats.vertices = paths.vertices.len();
+        stats.triangles = paths.indices.len() / 3;
         // Paths below dots.
         let mut others = vec![egui::Shape::mesh(paths)];
         others.extend(dots);
         let mut painted = Painted {
             others,
-            selected_trail: (!selected_trail.is_empty()).then(|| egui::Shape::mesh(selected_trail)),
             selected_dot,
             overlay: Vec::new(),
             stats,
@@ -620,7 +621,10 @@ mod tests {
     #[test]
     fn paths_end_where_they_fade_out() {
         let now = 10_000.0;
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            taper: false,
+            ..Settings::default()
+        };
         let fade_seconds = settings.fade_seconds;
         let screen = [
             (Pos2::new(0.0, 0.0), now),

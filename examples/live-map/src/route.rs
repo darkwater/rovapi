@@ -56,6 +56,6 @@ pub fn paint(
         } else {
             colour
         };
-        painter.circle(at, STOP_RADIUS, STOP_FILL, Stroke::new(1.5, ring));
+        painter.circle(at, STOP_RADIUS, STOP_FILL, Stroke::new(2.25, ring));
     }
 }

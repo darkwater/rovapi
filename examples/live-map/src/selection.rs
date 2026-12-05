@@ -25,8 +25,8 @@ pub struct Selection {
     trip_fetched: Option<(TripId, f64)>,
     /// The trip whose stop list has been scrolled to where the vehicle is.
     scrolled: Option<TripId>,
-    /// Whether the map has been centred on the vehicle since it was chosen.
-    pub centred: bool,
+    /// Whether the map keeps the vehicle in its centre; until panned by hand.
+    pub following: bool,
 }
 
 enum Details {
@@ -45,7 +45,7 @@ impl Selection {
             trip: Arc::new(Mutex::new(None)),
             trip_fetched: None,
             scrolled: None,
-            centred: false,
+            following: true,
         }
     }
 
