@@ -84,6 +84,16 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
     let stops = this_call.map(|(visits, index)| visits[index].1.as_slice());
     let passage = stops.and_then(|stops| stops.iter().find_map(|stop| journey.passage(stop)));
     let prediction = stops.and_then(|stops| stops.iter().find_map(|stop| journey.prediction(stop)));
+    // KV8 only sends what changes, so a stop whose forecast never moved (or
+    // moved before we listened) has none: the nearest earlier forecast is the
+    // best guess for it.
+    let carried = this_call.and_then(|(visits, index)| {
+        visits[..index].iter().rev().find_map(|(_, stops)| {
+            stops
+                .iter()
+                .find_map(|stop| journey.prediction(stop)?.delay())
+        })
+    });
     // KV6 places the vehicle; GOVI's view fills in before it reports.
     let status = this_call
         .and_then(|(visits, index)| call_status(&journey, visits, index))
@@ -93,6 +103,7 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
         status,
         passage,
         prediction,
+        carried,
         scheduled_arrival,
         scheduled_departure,
     );
@@ -129,20 +140,40 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
 /// its delay. For calls passed: what the vehicle reported there (KV6),
 /// else what GOVI recorded, else nothing, as the current delay says nothing
 /// about them. For calls ahead: GOVI's prediction (KV8), which has vehicles
-/// make up time, else the current delay carried on.
+/// make up time; else the delay GOVI predicts for the nearest earlier stop
+/// (`carried`); else the current delay carried on.
+#[allow(clippy::too_many_arguments)]
 fn call_times(
     journey: &JourneyStatus,
     status: Option<CallStatus>,
     passage: Option<&StopPassage>,
     prediction: Option<&StopPrediction>,
+    carried: Option<i32>,
     scheduled_arrival: Option<Timestamp>,
     scheduled_departure: Option<Timestamp>,
 ) -> (Option<Timestamp>, Option<Timestamp>, Option<i32>) {
     if status == Some(CallStatus::Skipped) {
         return (None, None, journey.punctuality);
     }
-    let (projected_arrival, projected_departure) =
-        expected_times(journey, scheduled_arrival, scheduled_departure);
+    // Without a forecast here, an earlier stop's forecast delay carries on;
+    // like the current delay, an early vehicle is expected to wait.
+    let (projected_arrival, projected_departure, projected_delay) = match carried {
+        Some(delay) => {
+            let shift = |at: Option<Timestamp>, seconds: i32| {
+                at.map(|at| at + jiff::SignedDuration::from_secs(seconds.into()))
+            };
+            (
+                shift(scheduled_arrival, delay),
+                shift(scheduled_departure, delay.max(0)),
+                Some(delay),
+            )
+        }
+        None => {
+            let (arrival, departure) =
+                expected_times(journey, scheduled_arrival, scheduled_departure);
+            (arrival, departure, journey.punctuality)
+        }
+    };
     let observed_arrival = passage.and_then(|passage| passage.arrived_at);
     let observed_departure = passage.and_then(|passage| passage.departed_at);
     let recorded_arrival = prediction.and_then(|prediction| prediction.recorded_arrival);
@@ -180,7 +211,7 @@ fn call_times(
             let departure = predicted_departure.or(projected_departure);
             let delay = match predicted_departure {
                 Some(_) => delay(None, departure),
-                None => journey.punctuality,
+                None => projected_delay,
             };
             (arrival, departure, delay)
         }
@@ -190,7 +221,7 @@ fn call_times(
                 predicted_departure,
                 delay(predicted_arrival, predicted_departure),
             ),
-            _ => (projected_arrival, projected_departure, journey.punctuality),
+            _ => (projected_arrival, projected_departure, projected_delay),
         },
     }
 }
@@ -863,6 +894,7 @@ mod tests {
                 Some(status),
                 passage,
                 None,
+                None,
                 scheduled.0,
                 scheduled.1,
             )
@@ -913,6 +945,8 @@ mod tests {
             expected_departure: Some(at("2026-12-04T10:13:00Z")),
             recorded_arrival: None,
             recorded_departure: None,
+            target_arrival: Some(at("2026-12-04T10:10:00Z")),
+            target_departure: Some(at("2026-12-04T10:10:00Z")),
             updated_at: at("2026-12-04T10:05:00Z"),
         };
         let times = |status, passage, prediction| {
@@ -921,6 +955,7 @@ mod tests {
                 Some(status),
                 passage,
                 prediction,
+                None,
                 scheduled.0,
                 scheduled.1,
             )
@@ -967,6 +1002,44 @@ mod tests {
             Some(CallStatus::Skipped)
         );
         assert_eq!(pass_status(PassStatus::Arrived), Some(CallStatus::AtStop));
+    }
+
+    #[test]
+    fn stops_without_a_forecast_take_the_nearest_earlier_one() {
+        let at = |value: &str| -> Timestamp { value.parse().unwrap() };
+        let mut journey = journey(Some(("B", 0)), Kv6Kind::Departure);
+        journey.punctuality = Some(87);
+        let scheduled = Some(at("2026-12-04T10:30:00Z"));
+        // GOVI has it caught up (+3 s) a few stops earlier, and never sent
+        // this stop: not the current +87.
+        let times = call_times(
+            &journey,
+            Some(CallStatus::Upcoming),
+            None,
+            None,
+            Some(3),
+            scheduled,
+            scheduled,
+        );
+        assert_eq!(
+            times,
+            (
+                Some(at("2026-12-04T10:30:03Z")),
+                Some(at("2026-12-04T10:30:03Z")),
+                Some(3)
+            )
+        );
+        // Ahead of schedule, it is expected to wait before leaving.
+        let times = call_times(
+            &journey,
+            Some(CallStatus::Upcoming),
+            None,
+            None,
+            Some(-20),
+            scheduled,
+            scheduled,
+        );
+        assert_eq!(times.1, scheduled);
     }
 
     #[test]

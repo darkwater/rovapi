@@ -155,7 +155,22 @@ pub struct StopPrediction {
     pub expected_departure: Option<Timestamp>,
     pub recorded_arrival: Option<Timestamp>,
     pub recorded_departure: Option<Timestamp>,
+    #[serde(default)]
+    pub target_arrival: Option<Timestamp>,
+    #[serde(default)]
+    pub target_departure: Option<Timestamp>,
     pub updated_at: Timestamp,
+}
+
+impl StopPrediction {
+    /// How far GOVI expects the journey to be from its schedule here.
+    pub fn delay(&self) -> Option<i32> {
+        let late = |expected: Option<Timestamp>, target: Option<Timestamp>| {
+            i32::try_from(expected?.duration_since(target?).as_secs()).ok()
+        };
+        late(self.expected_departure, self.target_departure)
+            .or_else(|| late(self.expected_arrival, self.target_arrival))
+    }
 }
 
 /// When a journey arrived at and departed from one visit to a stop, and how
@@ -217,6 +232,8 @@ impl JourneyStatus {
             expected_departure: pass.expected_departure,
             recorded_arrival: pass.recorded_arrival,
             recorded_departure: pass.recorded_departure,
+            target_arrival: pass.target_arrival,
+            target_departure: pass.target_departure,
             updated_at: pass.updated_at,
         };
         let known = self.predictions.iter().position(|known| {
@@ -1174,6 +1191,8 @@ mod tests {
                 expected_departure: Some(expected.parse().unwrap()),
                 recorded_arrival: None,
                 recorded_departure: None,
+                target_arrival: None,
+                target_departure: None,
                 updated_at: updated.parse().unwrap(),
             };
         // A loop calling at A twice, and an older update that must not win.

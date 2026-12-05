@@ -39,6 +39,9 @@ pub struct Kv8Pass {
     pub expected_departure: Option<Timestamp>,
     pub recorded_arrival: Option<Timestamp>,
     pub recorded_departure: Option<Timestamp>,
+    /// The scheduled times, as GOVI has them.
+    pub target_arrival: Option<Timestamp>,
+    pub target_departure: Option<Timestamp>,
     pub updated_at: Timestamp,
 }
 
@@ -106,6 +109,8 @@ fn row(values: &[&str], columns: &HashMap<&str, usize>, zone: &TimeZone) -> Opti
         expected_departure: departure("ExpectedDepartureTime"),
         recorded_arrival: arrival("RecordedArrivalTime"),
         recorded_departure: departure("RecordedDepartureTime"),
+        target_arrival: arrival("TargetArrivalTime"),
+        target_departure: departure("TargetDepartureTime"),
         updated_at: field("LastUpdateTimeStamp")?.parse().ok()?,
     })
 }
@@ -155,6 +160,7 @@ mod tests {
         // Running early: expected 20:11:35 for a scheduled 20:17:11.
         assert_eq!(driving.expected_arrival, at("2026-12-05T19:11:35Z"));
         assert_eq!(driving.recorded_departure, None);
+        assert_eq!(driving.target_arrival, at("2026-12-05T19:17:11Z"));
         assert_eq!(driving.updated_at, "2026-12-05T19:11:26Z".parse().unwrap());
 
         // The last stop has no departure, though KV8 writes 00:00:00.
