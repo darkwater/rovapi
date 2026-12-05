@@ -2,16 +2,19 @@
 //! WebSocket. Runs natively (`cargo run -p rovapi-live-map`) and in the
 //! browser (`trunk serve` in this directory).
 //!
+//! The background is CARTO Dark Matter (see `basemap`).
+//!
 //! The API defaults to `wss://rovapi.fbk.red/vehicles/live`. Point it
 //! elsewhere with `?api=ws://127.0.0.1:3000/vehicles/live` on the web, or
 //! the `ROVAPI_LIVE_URL` environment variable natively.
 
+mod basemap;
 mod tracks;
 
 use eframe::egui;
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
 use rovapi_models::{Bounds, LiveMessage, LiveRequest};
-use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon, sources::OpenStreetMap};
+use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
 use tracks::Tracks;
 
@@ -63,7 +66,7 @@ impl LiveMap {
         memory.set_zoom(13.0).ok();
         Self {
             url,
-            tiles: HttpTiles::new(OpenStreetMap, context.clone()),
+            tiles: HttpTiles::new(basemap::DarkMatter, context.clone()),
             memory,
             connection: Connection::Waiting {
                 retry_at: 0.0,
@@ -254,6 +257,13 @@ impl eframe::App for LiveMap {
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 10.0))
             .show(&context, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(self.status()));
+            });
+        egui::Area::new(egui::Id::unique("credits"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-6.0, -6.0))
+            .show(&context, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, basemap::credits);
             });
     }
 }
