@@ -115,8 +115,16 @@ pub struct PaintStats {
     pub triangles: usize,
 }
 
-/// What a frame drew, and what was tapped.
+/// What a frame draws, in layers for the caller to stack: with a vehicle
+/// selected, its route goes between its trail and its dot.
 pub struct Painted {
+    /// Paths (under) and dots of the vehicles not selected.
+    pub others: Vec<egui::Shape>,
+    pub selected_trail: Option<egui::Shape>,
+    /// The selected vehicle's dot and the ring marking it.
+    pub selected_dot: Vec<egui::Shape>,
+    /// Highlights that go over everything, such as the hovered vehicle's ring.
+    pub overlay: Vec<egui::Shape>,
     pub stats: PaintStats,
     /// `Some` when the map was tapped: the vehicle nearest the tap, or
     /// `None` when none was close.
@@ -237,11 +245,10 @@ impl Tracks {
             .then(|| response.interact_pointer_pos())
             .flatten();
         let mut tapped: Option<(f32, &VehicleId)> = None;
-        let mut selected_dot = None;
+        let mut selected_trail = Mesh::default();
+        let mut selected_dot = Vec::new();
         let mut stats = PaintStats::default();
         let now = unix_seconds(Timestamp::now());
-        // Within the map, not over panels beside it.
-        let painter = ui.painter().with_clip_rect(projector.map_rect());
         let visible = projector.map_rect().expand(50.0);
         let pointer = response.hover_pos();
         // One physical pixel of anti-aliasing, as egui does for its strokes.
@@ -265,8 +272,12 @@ impl Tracks {
             if !screen.iter().any(|(point, _)| visible.contains(*point)) {
                 continue;
             }
+            let is_selected = selected == Some(&track.latest.id);
             // With a vehicle selected, only its path is drawn.
-            if selected.is_none_or(|selected| *selected == track.latest.id) {
+            if is_selected {
+                fade(&screen, now, colour, settings, &mut path);
+                add_path(&mut selected_trail, &path, feather, spacing);
+            } else if selected.is_none() {
                 fade(&screen, now, colour, settings, &mut path);
                 add_path(&mut paths, &path, feather, spacing);
             }
@@ -275,13 +286,16 @@ impl Tracks {
             let Some(&(last, _)) = screen.first() else {
                 continue;
             };
-            dots.push(egui::Shape::circle_filled(
-                last,
-                settings.dot_radius,
-                colour,
-            ));
-            if selected == Some(&track.latest.id) {
-                selected_dot = Some(last);
+            let dot = egui::Shape::circle_filled(last, settings.dot_radius, colour);
+            if is_selected {
+                selected_dot.push(dot);
+                selected_dot.push(egui::Shape::circle_stroke(
+                    last,
+                    settings.dot_radius + 4.0,
+                    Stroke::new(3.0, Color32::WHITE),
+                ));
+            } else {
+                dots.push(dot);
             }
             if let Some(tap) = tap {
                 let distance = last.distance_sq(tap);
@@ -298,19 +312,16 @@ impl Tracks {
                 }
             }
         }
-        stats.vertices = paths.vertices.len();
-        stats.triangles = paths.indices.len() / 3;
+        stats.vertices = paths.vertices.len() + selected_trail.vertices.len();
+        stats.triangles = (paths.indices.len() + selected_trail.indices.len()) / 3;
         // Paths below dots.
-        painter.add(egui::Shape::mesh(paths));
-        painter.extend(dots);
-        if let Some(dot) = selected_dot {
-            painter.circle_stroke(
-                dot,
-                settings.dot_radius + 4.0,
-                Stroke::new(3.0, Color32::WHITE),
-            );
-        }
-        let painted = Painted {
+        let mut others = vec![egui::Shape::mesh(paths)];
+        others.extend(dots);
+        let mut painted = Painted {
+            others,
+            selected_trail: (!selected_trail.is_empty()).then(|| egui::Shape::mesh(selected_trail)),
+            selected_dot,
+            overlay: Vec::new(),
             stats,
             tapped: tap.map(|_| tapped.map(|(_, id)| id.clone())),
         };
@@ -321,11 +332,11 @@ impl Tracks {
         if distance > TAP_RADIUS * TAP_RADIUS || Some(&track.latest.id) == selected {
             return painted;
         }
-        painter.circle_stroke(
+        painted.overlay.push(egui::Shape::circle_stroke(
             dot,
             settings.dot_radius + 3.0,
             Stroke::new(2.0, ui.visuals().strong_text_color()),
-        );
+        ));
         egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, dot)
             .gap(settings.dot_radius + 6.0)
             .show(|ui| describe(ui, &track.latest));

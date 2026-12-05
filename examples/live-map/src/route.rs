@@ -8,7 +8,7 @@ use crate::tracks::{self, Settings};
 
 /// The route is drawn this much narrower than vehicle paths.
 const SHAPE_WIDTH_SHARE: f32 = 0.6;
-const STOP_RADIUS: f32 = 3.0;
+const STOP_RADIUS: f32 = 3.75;
 const STOP_FILL: Color32 = Color32::from_gray(24);
 
 pub fn paint(

@@ -364,8 +364,13 @@ impl eframe::App for LiveMap {
         // The wheel zooms, as on most web maps; dragging pans.
         .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
-            // Within the map, not over panels beside it.
+            let mut painted = tracks.paint(ui, response, projector, selected);
+            // Within the map, not over panels beside it. Other vehicles go
+            // lowest; the selected one's trail, its route and stops, and its
+            // dot on top.
             let painter = ui.painter().with_clip_rect(projector.map_rect());
+            painter.extend(std::mem::take(&mut painted.others));
+            painter.extend(painted.selected_trail.take());
             route::paint(
                 &painter,
                 projector,
@@ -374,7 +379,8 @@ impl eframe::App for LiveMap {
                 route_colour,
                 &tracks.settings,
             );
-            let painted = tracks.paint(ui, response, projector, selected);
+            painter.extend(std::mem::take(&mut painted.selected_dot));
+            painter.extend(std::mem::take(&mut painted.overlay));
             (viewport(projector), painted, projector.map_rect())
         })
         .inner;
