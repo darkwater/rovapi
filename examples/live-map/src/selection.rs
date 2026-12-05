@@ -13,8 +13,10 @@ use crate::{api, tracks};
 
 /// Seconds between refreshing the details while selected.
 const REFRESH_SECONDS: f64 = 15.0;
+/// Times read `HH:MM (+M)`: the planned time, then the delay in whole
+/// minutes when there is one, red when late and blue when early.
 const LATE: Color32 = Color32::from_rgb(0xf0, 0x84, 0x6c);
-const EARLY: Color32 = Color32::from_rgb(0x7c, 0xc9, 0x8a);
+const EARLY: Color32 = Color32::from_rgb(0x6c, 0xa8, 0xf0);
 
 pub struct Selection {
     pub id: VehicleId,
@@ -204,22 +206,23 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool) {
         .show(ui, |ui| {
             for call in &trip.calls {
                 let status = call.realtime.as_ref().and_then(|live| live.status);
-                let (time, delay) = call_time(call);
+                let (planned, delay) = call_time(call);
                 let style = |text: RichText| match status {
                     Some(CallStatus::Departed) => text.weak(),
                     Some(CallStatus::Skipped) => text.weak().strikethrough(),
                     Some(CallStatus::AtStop) => text.strong(),
                     _ => text,
                 };
-                let mut time = style(RichText::new(time).monospace());
-                if status != Some(CallStatus::Departed) {
-                    if delay >= 60 {
-                        time = time.color(LATE);
-                    } else if delay <= -60 {
-                        time = time.color(EARLY);
-                    }
-                }
-                let row = ui.label(time);
+                let row = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(style(RichText::new(planned).monospace()));
+                        if let Some((text, late)) = delay_minutes(delay) {
+                            let colour = if late { LATE } else { EARLY };
+                            ui.label(style(RichText::new(text).monospace().color(colour)));
+                        }
+                    })
+                    .response;
                 ui.label(style(RichText::new(&call.stop.name)));
                 ui.end_row();
                 if !scrolled && status != Some(CallStatus::Departed) {
@@ -230,8 +233,19 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool) {
         });
 }
 
-/// A call's local clock time, expected where known, and how far that is
-/// from the timetable in seconds.
+/// A delay as `(+M)` or `(-M)` in whole minutes, and whether it is late;
+/// `None` when it rounds to no delay.
+fn delay_minutes(seconds: i64) -> Option<(String, bool)> {
+    let minutes = (seconds as f64 / 60.0).round() as i64;
+    match minutes {
+        0 => None,
+        1.. => Some((format!("(+{minutes})"), true)),
+        _ => Some((format!("({minutes})"), false)),
+    }
+}
+
+/// A call's planned local clock time, and how far the expected time is
+/// from it in seconds.
 fn call_time(call: &StopCall) -> (String, i64) {
     let Some(planned) = call.departure_seconds.or(call.arrival_seconds) else {
         return (String::new(), 0);
@@ -245,7 +259,7 @@ fn call_time(call: &StopCall) -> (String, i64) {
             Some(expected.duration_since(scheduled).as_secs())
         })
         .unwrap_or(0);
-    (clock(i64::from(planned) + delay), delay)
+    (clock(i64::from(planned)), delay)
 }
 
 /// Seconds into a service day as `HH:MM`, past midnight wrapping round.
@@ -332,6 +346,13 @@ mod tests {
     fn service_day_times_read_as_clock_times() {
         assert_eq!(clock(8 * 3600 + 5 * 60), "08:05");
         assert_eq!(clock(25 * 3600 + 30 * 60 + 59), "01:30");
+    }
+
+    #[test]
+    fn delays_read_in_whole_minutes() {
+        assert_eq!(delay_minutes(20), None);
+        assert_eq!(delay_minutes(150), Some(("(+3)".to_owned(), true)));
+        assert_eq!(delay_minutes(-60), Some(("(-1)".to_owned(), false)));
     }
 
     #[test]
