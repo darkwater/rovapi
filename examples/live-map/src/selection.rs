@@ -205,10 +205,8 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, seconds: bool) {
         .map(|call| {
             let status = call.realtime.as_ref().and_then(|live| live.status);
             let (planned, delay) = call_time(call, seconds);
-            // Only the current delay is known: it says nothing about stops
-            // already passed.
-            let passed = matches!(status, Some(CallStatus::Departed | CallStatus::Skipped));
-            let delay = (!passed).then(|| times::delay(delay, seconds)).flatten();
+            // Passed stops come with what happened there, or nothing.
+            let delay = delay.and_then(|delay| times::delay(delay, seconds));
             (call, status, planned, delay)
         })
         .collect();
@@ -270,21 +268,22 @@ fn text_width(ui: &egui::Ui, text: RichText) -> f32 {
     galley.size().x
 }
 
-/// A call's planned local clock time, and how far the expected time is
-/// from it in seconds.
-fn call_time(call: &StopCall, seconds: bool) -> (String, i64) {
+/// A call's planned local clock time, and how far the expected (or, once
+/// passed, actual) time is from it in seconds: departures compared with
+/// departures, arrivals with arrivals.
+fn call_time(call: &StopCall, seconds: bool) -> (String, Option<i64>) {
     let Some(planned) = call.departure_seconds.or(call.arrival_seconds) else {
-        return (String::new(), 0);
+        return (String::new(), None);
     };
-    let delay = call
-        .realtime
-        .as_ref()
-        .and_then(|live| {
-            let expected = live.expected_departure.or(live.expected_arrival)?;
-            let scheduled = call.departure.or(call.arrival)?;
-            Some(expected.duration_since(scheduled).as_secs())
-        })
-        .unwrap_or(0);
+    let delay = call.realtime.as_ref().and_then(|live| {
+        let pairs = [
+            (live.expected_departure, call.departure),
+            (live.expected_arrival, call.arrival),
+        ];
+        pairs
+            .into_iter()
+            .find_map(|(expected, scheduled)| Some(expected?.duration_since(scheduled?).as_secs()))
+    });
     (times::clock(i64::from(planned), seconds), delay)
 }
 
