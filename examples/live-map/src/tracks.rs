@@ -238,8 +238,9 @@ impl Tracks {
         let mut selected_dot = None;
         let mut stats = PaintStats::default();
         let now = unix_seconds(Timestamp::now());
-        let painter = ui.painter();
-        let visible = painter.clip_rect().expand(50.0);
+        // Within the map, not over panels beside it.
+        let painter = ui.painter().with_clip_rect(projector.map_rect());
+        let visible = projector.map_rect().expand(50.0);
         let pointer = response.hover_pos();
         // One physical pixel of anti-aliasing, as egui does for its strokes.
         let feather = 1.0 / ui.ctx().pixels_per_point();

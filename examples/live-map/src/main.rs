@@ -371,7 +371,9 @@ impl eframe::App for LiveMap {
                         projector.project(lat_lon(latitude, longitude)).to_pos2()
                     })
                     .collect();
-                ui.painter().add(egui::Shape::line(
+                // Within the map, not over panels beside it.
+                let painter = ui.painter().with_clip_rect(projector.map_rect());
+                painter.add(egui::Shape::line(
                     points,
                     egui::Stroke::new(SHAPE_WIDTH, shape_colour.gamma_multiply(SHAPE_OPACITY)),
                 ));
