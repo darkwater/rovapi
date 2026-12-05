@@ -1,0 +1,201 @@
+//! A debug window, hidden until asked for: statistics about drawing and the
+//! live stream, and the drawing settings.
+
+use eframe::egui;
+use rovapi_models::{Bounds, LiveMessage, MAX_LIVE_TRAIL};
+
+use crate::tracks::{PaintStats, Settings};
+
+/// Fingers touching at once that toggle the window.
+const TOGGLE_TOUCHES: usize = 5;
+
+#[derive(Default)]
+pub struct Debug {
+    open: bool,
+    /// Whether the gesture was held last frame, to toggle once per press.
+    held: bool,
+}
+
+/// What came in over the live stream on this page.
+#[derive(Default)]
+pub struct StreamStats {
+    pub messages: u64,
+    pub bytes: u64,
+    pub subscriptions: u64,
+    pub snapshots: u64,
+    pub last_snapshot: Option<(usize, usize)>,
+    pub updates: u64,
+    pub updated_vehicles: u64,
+    pub removed_vehicles: u64,
+}
+
+impl StreamStats {
+    pub fn received(&mut self, message: &LiveMessage, bytes: usize) {
+        self.messages += 1;
+        self.bytes += bytes as u64;
+        match message {
+            LiveMessage::Snapshot { vehicles } => {
+                self.snapshots += 1;
+                self.last_snapshot = Some((vehicles.len(), bytes));
+            }
+            LiveMessage::Update { vehicles } => {
+                self.updates += 1;
+                self.updated_vehicles += vehicles.len() as u64;
+            }
+            LiveMessage::Remove { ids } => self.removed_vehicles += ids.len() as u64,
+            LiveMessage::Error { .. } => {}
+        }
+    }
+}
+
+pub struct Stats<'a> {
+    /// CPU time of the previous frame, where the platform reports it.
+    pub cpu_seconds: Option<f32>,
+    pub paint: PaintStats,
+    pub vehicles: usize,
+    pub points: usize,
+    pub stream: &'a StreamStats,
+    pub zoom: f64,
+    pub subscribed: Option<Bounds>,
+    pub url: &'a str,
+}
+
+impl Debug {
+    /// Toggles the window when Ctrl+Shift+Alt are all held, or five fingers
+    /// touch the screen.
+    pub fn toggle_on_gesture(&mut self, context: &egui::Context) {
+        let held = context.input(|input| {
+            let keys = input.modifiers.ctrl && input.modifiers.shift && input.modifiers.alt;
+            let touches = input
+                .multi_touch()
+                .is_some_and(|touch| touch.num_touches >= TOGGLE_TOUCHES);
+            keys || touches
+        });
+        if held && !self.held {
+            self.open = !self.open;
+        }
+        self.held = held;
+    }
+
+    pub fn show(&mut self, context: &egui::Context, settings: &mut Settings, stats: &Stats) {
+        egui::Window::new("Debug")
+            .open(&mut self.open)
+            .default_pos([10.0, 50.0])
+            .resizable(false)
+            .show(context, |ui| {
+                ui.heading("Drawing");
+                egui::Grid::new("drawing").num_columns(2).show(ui, |ui| {
+                    row(
+                        ui,
+                        "CPU per frame",
+                        match stats.cpu_seconds {
+                            Some(seconds) => format!("{:.2} ms", seconds * 1000.0),
+                            None => "not reported".to_owned(),
+                        },
+                    );
+                    row(
+                        ui,
+                        "Frame interval",
+                        format!("{:.0} ms", ui.input(|input| input.stable_dt) * 1000.0),
+                    );
+                    row(
+                        ui,
+                        "Pixels per point",
+                        format!("{:.2}", context.pixels_per_point()),
+                    );
+                    row(ui, "Zoom", format!("{:.2}", stats.zoom));
+                    row(
+                        ui,
+                        "Vehicles drawn",
+                        format!("{} of {}", stats.paint.vehicles, stats.vehicles),
+                    );
+                    row(ui, "Positions held", stats.points.to_string());
+                    row(
+                        ui,
+                        "Path mesh",
+                        format!(
+                            "{} vertices, {} triangles",
+                            stats.paint.vertices, stats.paint.triangles
+                        ),
+                    );
+                });
+
+                ui.separator();
+                ui.heading("Live stream");
+                let stream = stats.stream;
+                egui::Grid::new("stream").num_columns(2).show(ui, |ui| {
+                    row(ui, "Server", stats.url.to_owned());
+                    row(
+                        ui,
+                        "Messages",
+                        format!("{} ({})", stream.messages, size(stream.bytes as usize)),
+                    );
+                    row(ui, "Subscriptions", stream.subscriptions.to_string());
+                    row(
+                        ui,
+                        "Last snapshot",
+                        match stream.last_snapshot {
+                            Some((vehicles, bytes)) => {
+                                format!("{vehicles} vehicles, {}", size(bytes))
+                            }
+                            None => "none yet".to_owned(),
+                        },
+                    );
+                    row(
+                        ui,
+                        "Updates",
+                        format!(
+                            "{} messages, {} positions",
+                            stream.updates, stream.updated_vehicles
+                        ),
+                    );
+                    row(ui, "Removals", stream.removed_vehicles.to_string());
+                    row(
+                        ui,
+                        "Subscribed area",
+                        match stats.subscribed {
+                            Some(bounds) => format!(
+                                "{:.3},{:.3} – {:.3},{:.3}",
+                                bounds.min_lat, bounds.min_lon, bounds.max_lat, bounds.max_lon
+                            ),
+                            None => "none".to_owned(),
+                        },
+                    );
+                });
+
+                ui.separator();
+                ui.heading("Trails");
+                ui.add(
+                    egui::Slider::new(&mut settings.points, 2..=MAX_LIVE_TRAIL)
+                        .text("positions per vehicle"),
+                );
+                let mut minutes = settings.fade_seconds / 60.0;
+                if ui
+                    .add(egui::Slider::new(&mut minutes, 0.5..=30.0).text("fade out after (min)"))
+                    .changed()
+                {
+                    settings.fade_seconds = minutes * 60.0;
+                }
+                ui.checkbox(&mut settings.taper, "Narrow with the fade");
+                ui.add(egui::Slider::new(&mut settings.line_width, 0.5..=12.0).text("line width"));
+                ui.add(egui::Slider::new(&mut settings.dot_radius, 0.0..=10.0).text("dot radius"));
+                if ui.button("Defaults").clicked() {
+                    *settings = Settings::default();
+                }
+            });
+    }
+}
+
+fn row(ui: &mut egui::Ui, label: &str, value: String) {
+    ui.label(label);
+    ui.label(value);
+    ui.end_row();
+}
+
+fn size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}

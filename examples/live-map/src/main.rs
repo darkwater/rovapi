@@ -4,18 +4,23 @@
 //!
 //! The background is CARTO Dark Matter (see `basemap`).
 //!
+//! Holding Ctrl+Shift+Alt, or touching with five fingers, toggles a debug
+//! window with statistics and drawing options.
+//!
 //! The API defaults to `wss://rovapi.dark.red/vehicles/live`. Point it
 //! elsewhere with `?api=ws://127.0.0.1:3000/vehicles/live` on the web, or
 //! the `ROVAPI_LIVE_URL` environment variable natively.
 
 mod basemap;
+mod debug;
 mod tracks;
 
 use eframe::egui;
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
-use rovapi_models::{Bounds, LiveMessage, LiveRequest};
+use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_LIVE_TRAIL};
 use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
+use debug::{Debug, StreamStats};
 use tracks::Tracks;
 
 const DEFAULT_URL: &str = "wss://rovapi.dark.red/vehicles/live";
@@ -58,6 +63,8 @@ struct LiveMap {
     subscribed: Option<Bounds>,
     last_subscribed_at: f64,
     tracks: Tracks,
+    stream: StreamStats,
+    debug: Debug,
 }
 
 impl LiveMap {
@@ -76,6 +83,8 @@ impl LiveMap {
             subscribed: None,
             last_subscribed_at: f64::NEG_INFINITY,
             tracks: Tracks::default(),
+            stream: StreamStats::default(),
+            debug: Debug::default(),
         }
     }
 
@@ -125,7 +134,10 @@ impl LiveMap {
                 WsEvent::Opened => *opened = true,
                 WsEvent::Message(WsMessage::Text(text)) => {
                     match serde_json::from_str::<LiveMessage>(&text) {
-                        Ok(message) => self.tracks.apply(message),
+                        Ok(message) => {
+                            self.stream.received(&message, text.len());
+                            self.tracks.apply(message);
+                        }
                         Err(error) => log::warn!("unexpected message: {error}"),
                     }
                 }
@@ -179,8 +191,9 @@ impl LiveMap {
         let bounds = expand(&viewport, MARGIN);
         let request = LiveRequest::Subscribe {
             bounds,
-            trail: tracks::MAX_POINTS,
+            trail: self.tracks.settings.points.min(MAX_LIVE_TRAIL),
         };
+        self.stream.subscriptions += 1;
         sender.send(WsMessage::Text(
             serde_json::to_string(&request).expect("requests serialize"),
         ));
@@ -236,15 +249,16 @@ fn expand(bounds: &Bounds, fraction: f64) -> Bounds {
 }
 
 impl eframe::App for LiveMap {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
         let now = ui.input(|input| input.time);
         self.poll(&context, now);
         // Paths keep fading with age, also when nothing new arrives.
         context.request_repaint_after_secs(1.0);
+        self.debug.toggle_on_gesture(&context);
 
         let tracks = &self.tracks;
-        let viewport = Map::new(
+        let (viewport, paint) = Map::new(
             Some(&mut self.tiles),
             &mut self.memory,
             lat_lon(START.0, START.1),
@@ -252,11 +266,33 @@ impl eframe::App for LiveMap {
         // The wheel zooms, as on most web maps; dragging pans.
         .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
-            tracks.paint(ui, response, projector);
-            viewport(projector)
+            let paint = tracks.paint(ui, response, projector);
+            (viewport(projector), paint)
         })
         .inner;
         self.follow(&context, viewport, now);
+
+        let before = self.tracks.settings.clone();
+        let zoom = self.memory.zoom();
+        let (vehicles, points) = (self.tracks.len(), self.tracks.points());
+        self.debug.show(
+            &context,
+            &mut self.tracks.settings,
+            &debug::Stats {
+                cpu_seconds: frame.info().cpu_usage,
+                paint,
+                vehicles,
+                points,
+                stream: &self.stream,
+                zoom,
+                subscribed: self.subscribed,
+                url: &self.url,
+            },
+        );
+        if self.tracks.settings.points != before.points {
+            // Ask again, for trails of the new length.
+            self.subscribed = None;
+        }
 
         egui::Area::new(egui::Id::unique("status"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 10.0))

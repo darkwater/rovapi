@@ -6,18 +6,9 @@ use eframe::egui::{self, Color32, Mesh, Pos2, Response, RichText, Stroke, Ui};
 use rovapi_models::{LiveMessage, LivePosition, Mode, Timestamp, VehicleId};
 use walkers::{Projector, lat_lon};
 
-/// Positions kept per vehicle, and asked of the server on subscribing: about
-/// five minutes for most vehicles (measured: trains report every 10 s; nine
-/// in ten buses moved at most 29 times in five minutes).
-pub const MAX_POINTS: usize = 32;
-/// Paths fade linearly with the age of each stretch, to nothing at this
-/// many seconds old.
-const FADE_SECONDS: f64 = 8.0 * 60.0;
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
 /// that was gone for a while; its path starts over.
 const MAX_STEP_DEGREES: f64 = 0.02;
-const LINE_WIDTH: f32 = 3.5;
-const DOT_RADIUS: f32 = 3.5;
 /// How close (in points) the pointer must be to a dot to describe it.
 const HOVER_RADIUS: f32 = 12.0;
 
@@ -82,6 +73,43 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
+/// How paths and vehicles are drawn; adjustable in the debug window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// Positions kept per vehicle, and asked of the server on subscribing.
+    pub points: usize,
+    /// Paths fade linearly with the age of each stretch, to nothing at this
+    /// many seconds old.
+    pub fade_seconds: f64,
+    /// Narrow paths along with their fade, to nothing where they end.
+    pub taper: bool,
+    pub line_width: f32,
+    pub dot_radius: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            // About five minutes for most vehicles (measured: trains report
+            // every 10 s; nine in ten buses moved at most 29 times in five
+            // minutes).
+            points: 32,
+            fade_seconds: 8.0 * 60.0,
+            taper: false,
+            line_width: 3.5,
+            dot_radius: 3.5,
+        }
+    }
+}
+
+/// What the last frame drew.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaintStats {
+    pub vehicles: usize,
+    pub vertices: usize,
+    pub triangles: usize,
+}
+
 struct Track {
     /// Oldest first.
     points: VecDeque<Point>,
@@ -103,11 +131,17 @@ fn unix_seconds(at: Timestamp) -> f64 {
 #[derive(Default)]
 pub struct Tracks {
     tracks: HashMap<VehicleId, Track>,
+    pub settings: Settings,
 }
 
 impl Tracks {
     pub fn len(&self) -> usize {
         self.tracks.len()
+    }
+
+    /// Positions held, over all vehicles.
+    pub fn points(&self) -> usize {
+        self.tracks.values().map(|track| track.points.len()).sum()
     }
 
     pub fn clear(&mut self) {
@@ -154,6 +188,7 @@ impl Tracks {
                 latest: vehicle.clone(),
             });
         track.latest = vehicle;
+        let limit = self.settings.points;
         if !trail.is_empty() {
             // The server's memory of the path replaces ours; it ends here.
             track.points.clear();
@@ -163,15 +198,17 @@ impl Tracks {
                     longitude: waypoint.1,
                     at: unix_seconds(waypoint.2),
                 };
-                extend(&mut track.points, point);
+                extend(&mut track.points, point, limit);
             }
         }
-        extend(&mut track.points, point);
+        extend(&mut track.points, point, limit);
     }
 
     /// Draws each vehicle as a dot at its last position, trailing its path
     /// faded by age, and describes the vehicle nearest the pointer.
-    pub fn paint(&self, ui: &Ui, response: &Response, projector: &Projector) {
+    pub fn paint(&self, ui: &Ui, response: &Response, projector: &Projector) -> PaintStats {
+        let settings = &self.settings;
+        let mut stats = PaintStats::default();
         let now = unix_seconds(Timestamp::now());
         let painter = ui.painter();
         let visible = painter.clip_rect().expand(50.0);
@@ -181,7 +218,7 @@ impl Tracks {
         let mut paths = Mesh::default();
         let mut dots = Vec::new();
         let mut nearest: Option<(f32, egui::Pos2, &Track)> = None;
-        let mut path = Vec::with_capacity(MAX_POINTS);
+        let mut path = Vec::with_capacity(settings.points + 1);
         for track in self.tracks.values() {
             let colour = colour(&track.latest);
             let screen: Vec<_> = track
@@ -196,13 +233,18 @@ impl Tracks {
             if !screen.iter().any(|(point, _)| visible.contains(*point)) {
                 continue;
             }
-            fade(&screen, now, colour, &mut path);
-            add_path(&mut paths, &path, LINE_WIDTH, feather);
+            fade(&screen, now, colour, settings, &mut path);
+            add_path(&mut paths, &path, feather);
+            stats.vehicles += 1;
 
             let Some(&(last, _)) = screen.first() else {
                 continue;
             };
-            dots.push(egui::Shape::circle_filled(last, DOT_RADIUS, colour));
+            dots.push(egui::Shape::circle_filled(
+                last,
+                settings.dot_radius,
+                colour,
+            ));
             if let Some(pointer) = pointer {
                 let distance = last.distance_sq(pointer);
                 if nearest.is_none_or(|(closest, _, _)| distance < closest) {
@@ -210,77 +252,98 @@ impl Tracks {
                 }
             }
         }
+        stats.vertices = paths.vertices.len();
+        stats.triangles = paths.indices.len() / 3;
         // Paths below dots.
         painter.add(egui::Shape::mesh(paths));
         painter.extend(dots);
 
         let Some((distance, dot, track)) = nearest else {
-            return;
+            return stats;
         };
         if distance > HOVER_RADIUS * HOVER_RADIUS {
-            return;
+            return stats;
         }
         painter.circle_stroke(
             dot,
-            DOT_RADIUS + 3.0,
+            settings.dot_radius + 3.0,
             Stroke::new(2.0, ui.visuals().strong_text_color()),
         );
         egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, dot)
-            .gap(DOT_RADIUS + 6.0)
+            .gap(settings.dot_radius + 6.0)
             .show(|ui| describe(ui, &track.latest));
+        stats
     }
 }
 
+/// A point of a path as drawn: where, in which colour, and how wide.
+type PathPoint = (Pos2, Color32, f32);
+
 /// The visible part of a path, `screen` being its points newest first with
-/// when the vehicle was there: each point as opaque as it is recent, ending
-/// where the path has faded out, part way along a segment.
-fn fade(screen: &[(Pos2, f64)], now: f64, colour: Color32, path: &mut Vec<(Pos2, Color32)>) {
+/// when the vehicle was there: each point as opaque (and, tapering, as
+/// wide) as it is recent, ending where the path has faded out, part way
+/// along a segment.
+fn fade(
+    screen: &[(Pos2, f64)],
+    now: f64,
+    colour: Color32,
+    settings: &Settings,
+    path: &mut Vec<PathPoint>,
+) {
     path.clear();
-    let opacity = |at: f64| (1.0 - (now - at) / FADE_SECONDS) as f32;
+    let opacity = |at: f64| (1.0 - (now - at) / settings.fade_seconds) as f32;
+    let width = |alpha: f32| {
+        if settings.taper {
+            settings.line_width * alpha
+        } else {
+            settings.line_width
+        }
+    };
     let mut newer: Option<(Pos2, f32)> = None;
     for &(position, at) in screen {
         let alpha = opacity(at);
         if alpha > 0.0 {
-            path.push((position, colour.gamma_multiply(alpha.min(1.0))));
+            let alpha = alpha.min(1.0);
+            path.push((position, colour.gamma_multiply(alpha), width(alpha)));
             newer = Some((position, alpha));
             continue;
         }
         if let Some((newer, newer_alpha)) = newer {
             let cut = newer_alpha / (newer_alpha - alpha);
-            path.push((newer.lerp(position, cut), Color32::TRANSPARENT));
+            path.push((newer.lerp(position, cut), Color32::TRANSPARENT, width(0.0)));
         }
         break;
     }
 }
 
-/// Adds a path to `mesh` as a strip `width` wide, each point in its own
-/// colour (blended along the way), with edges fading out over `feather` for
+/// Adds a path to `mesh` as a strip, each point in its own colour and
+/// width (blended along the way), with edges fading out over `feather` for
 /// anti-aliasing.
-fn add_path(mesh: &mut Mesh, path: &[(Pos2, Color32)], width: f32, feather: f32) {
+fn add_path(mesh: &mut Mesh, path: &[PathPoint], feather: f32) {
     // Drop points on top of each other; they have no direction.
-    let mut points: Vec<(Pos2, Color32)> = Vec::with_capacity(path.len());
-    for &(position, colour) in path {
+    let mut points: Vec<PathPoint> = Vec::with_capacity(path.len());
+    for &point in path {
         if points
             .last()
-            .is_none_or(|(last, _)| last.distance_sq(position) > 0.01)
+            .is_none_or(|(last, _, _)| last.distance_sq(point.0) > 0.01)
         {
-            points.push((position, colour));
+            points.push(point);
         }
     }
     if points.len() < 2 {
         return;
     }
     let normal = |from: Pos2, to: Pos2| (to - from).normalized().rot90();
-    let inner = (width - feather).max(0.0) / 2.0;
-    let outer = (width + feather) / 2.0;
     let first = mesh.vertices.len() as u32;
     mesh.reserve_vertices(points.len() * 4);
     mesh.reserve_triangles((points.len() - 1) * 6);
-    for (index, &(position, colour)) in points.iter().enumerate() {
+    for (index, &(position, colour, width)) in points.iter().enumerate() {
+        let inner = (width - feather).max(0.0) / 2.0;
+        let outer = (width + feather) / 2.0;
         let before = index.checked_sub(1).map(|i| normal(points[i].0, position));
         let after = points
             .get(index + 1)
-            .map(|&(next, _)| normal(position, next));
+            .map(|&(next, _, _)| normal(position, next));
         // Mitred joins, limited so sharp turns do not spike out.
         let offset = match (before, after) {
             (Some(before), Some(after)) => {
@@ -307,7 +370,7 @@ fn add_path(mesh: &mut Mesh, path: &[(Pos2, Color32)], width: f32, feather: f32)
 
 /// Adds a position to a path, unless the path already ends there. A big
 /// jump starts the path over.
-fn extend(points: &mut VecDeque<Point>, point: Point) {
+fn extend(points: &mut VecDeque<Point>, point: Point, limit: usize) {
     match points.back() {
         Some(last) if (last.latitude, last.longitude) == (point.latitude, point.longitude) => {
             return;
@@ -321,7 +384,7 @@ fn extend(points: &mut VecDeque<Point>, point: Point) {
         _ => {}
     }
     points.push_back(point);
-    if points.len() > MAX_POINTS {
+    while points.len() > limit.max(1) {
         points.pop_front();
     }
 }
@@ -387,17 +450,15 @@ mod tests {
     #[test]
     fn paths_grow_with_distinct_positions_up_to_a_limit() {
         let mut tracks = Tracks::default();
-        for step in 0..MAX_POINTS + 4 {
+        let limit = Settings::default().points;
+        for step in 0..limit + 4 {
             let latitude = 52.0 + step as f64 * 0.001;
             let update = vec![at("A:1", latitude, 5.0), at("A:1", latitude, 5.0)];
             tracks.apply(LiveMessage::Update { vehicles: update });
         }
         let path = track(&tracks, "A:1");
-        assert_eq!(path.len(), MAX_POINTS);
-        assert_eq!(
-            path.last(),
-            Some(&(52.0 + (MAX_POINTS + 3) as f64 * 0.001, 5.0))
-        );
+        assert_eq!(path.len(), limit);
+        assert_eq!(path.last(), Some(&(52.0 + (limit + 3) as f64 * 0.001, 5.0)));
 
         // A vehicle that reappears far away starts a new path.
         tracks.apply(LiveMessage::Update {
@@ -467,26 +528,39 @@ mod tests {
     #[test]
     fn paths_end_where_they_fade_out() {
         let now = 10_000.0;
+        let mut settings = Settings::default();
+        let fade_seconds = settings.fade_seconds;
         let screen = [
             (Pos2::new(0.0, 0.0), now),
-            (Pos2::new(10.0, 0.0), now - FADE_SECONDS / 2.0),
+            (Pos2::new(10.0, 0.0), now - fade_seconds / 2.0),
             // Fades out halfway to this one.
-            (Pos2::new(20.0, 0.0), now - FADE_SECONDS * 1.5),
-            (Pos2::new(30.0, 0.0), now - FADE_SECONDS * 2.0),
+            (Pos2::new(20.0, 0.0), now - fade_seconds * 1.5),
+            (Pos2::new(30.0, 0.0), now - fade_seconds * 2.0),
         ];
         let mut path = Vec::new();
-        fade(&screen, now, Color32::WHITE, &mut path);
-        let positions: Vec<_> = path.iter().map(|(position, _)| position.x).collect();
+        fade(&screen, now, Color32::WHITE, &settings, &mut path);
+        let positions: Vec<_> = path.iter().map(|(position, _, _)| position.x).collect();
         assert_eq!(positions, [0.0, 10.0, 15.0]);
         assert_eq!(path[0].1, Color32::WHITE);
         assert_eq!(path[2].1, Color32::TRANSPARENT);
 
         let mut mesh = Mesh::default();
-        add_path(&mut mesh, &path, 4.0, 1.0);
+        add_path(&mut mesh, &path, 1.0);
         assert_eq!(mesh.vertices.len(), 3 * 4);
         assert_eq!(mesh.indices.len(), 2 * 6 * 3);
         // A single point, or points on top of each other, draw nothing.
-        add_path(&mut mesh, &[(Pos2::ZERO, Color32::WHITE); 2], 4.0, 1.0);
+        add_path(&mut mesh, &[(Pos2::ZERO, Color32::WHITE, 4.0); 2], 1.0);
         assert_eq!(mesh.vertices.len(), 3 * 4);
+
+        // Tapering, widths follow the fade down to nothing.
+        let widths: Vec<_> = path.iter().map(|(_, _, width)| *width).collect();
+        assert_eq!(widths, [settings.line_width; 3]);
+        settings.taper = true;
+        fade(&screen, now, Color32::WHITE, &settings, &mut path);
+        let widths: Vec<_> = path.iter().map(|(_, _, width)| *width).collect();
+        assert_eq!(
+            widths,
+            [settings.line_width, settings.line_width / 2.0, 0.0]
+        );
     }
 }

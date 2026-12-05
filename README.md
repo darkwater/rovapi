@@ -282,7 +282,9 @@ vehicle in view, coloured by mode, lives in
 in the browser with `trunk serve` in that directory (`?api=` to override the
 URL). Its background is CARTO's Dark Matter, using the key in
 `examples/live-map/src/basemap.rs` (`CARTO_API_KEY` at build time overrides
-it). The `Live map` workflow publishes it on GitHub Pages.
+it). Holding Ctrl+Shift+Alt, or touching with five fingers, opens a debug
+window with drawing and stream statistics and trail settings. The `Live map`
+workflow publishes it on GitHub Pages.
 
 ## Rust API models
 
