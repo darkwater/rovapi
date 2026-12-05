@@ -198,6 +198,10 @@ impl Debug {
                 ui.checkbox(&mut settings.taper, "Narrow with the fade");
                 ui.add(egui::Slider::new(&mut settings.line_width, 0.5..=12.0).text("line width"));
                 ui.add(egui::Slider::new(&mut settings.dot_radius, 0.0..=10.0).text("dot radius"));
+
+                ui.separator();
+                ui.heading("Display");
+                ui.checkbox(&mut settings.seconds, "Show seconds in times");
                 if ui.button("Defaults").clicked() {
                     *settings = Settings::default();
                 }

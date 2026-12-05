@@ -90,6 +90,8 @@ pub struct Settings {
     pub taper: bool,
     pub line_width: f32,
     pub dot_radius: f32,
+    /// Show times to the second, `HH:MM:SS (+M:SS)`.
+    pub seconds: bool,
 }
 
 impl Default for Settings {
@@ -103,6 +105,7 @@ impl Default for Settings {
             taper: false,
             line_width: 3.5,
             dot_radius: 3.5,
+            seconds: false,
         }
     }
 }
