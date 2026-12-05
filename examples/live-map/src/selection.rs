@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use eframe::egui::{self, RichText};
 use rovapi_models::{
     CallStatus, Date, LivePosition, Mode, StopCall, Timestamp, TripDetails, TripId, Vehicle,
-    VehicleActivity, VehicleId,
+    VehicleActivity, VehicleDay, VehicleId,
 };
 
 use crate::{api, times, tracks};
@@ -22,6 +22,8 @@ pub struct Selection {
     fetched_at: f64,
     /// Its trip with live times per stop, and which trip was last asked for.
     trip: Arc<Mutex<Option<Arc<TripDetails>>>>,
+    /// The trips it ran and those planned for it.
+    day: Arc<Mutex<Option<VehicleDay>>>,
     trip_fetched: Option<(TripId, f64)>,
     /// The trip whose stop list has been scrolled to where the vehicle is.
     scrolled: Option<TripId>,
@@ -43,6 +45,7 @@ impl Selection {
             details: Arc::new(Mutex::new(Details::Loading)),
             fetched_at: f64::NEG_INFINITY,
             trip: Arc::new(Mutex::new(None)),
+            day: Arc::new(Mutex::new(None)),
             trip_fetched: None,
             scrolled: None,
             following: true,
@@ -81,6 +84,16 @@ impl Selection {
                 if matches!(fetched, Details::Loaded(_)) || !matches!(*details, Details::Loaded(_))
                 {
                     *details = fetched;
+                }
+            });
+            let day = Arc::clone(&self.day);
+            let url = format!(
+                "{api}/vehicles/{}/trips",
+                rovapi_models::encode_path_segment(self.id.as_str())
+            );
+            api::fetch_json::<VehicleDay>(context, url, move |result| {
+                if let Ok(fetched) = result {
+                    *day.lock().unwrap_or_else(PoisonError::into_inner) = Some(fetched);
                 }
             });
         }
@@ -197,6 +210,12 @@ impl Selection {
             stops(ui, &trip, scroll, times);
             self.scrolled = Some(trip.trip.id.clone());
         }
+        let day = self.day.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(day) = day.as_ref().filter(|day| day.trips.len() > 1) {
+            ui.separator();
+            let line = self.live.as_ref().and_then(|live| live.line.as_deref());
+            day_trips(ui, day, line, times);
+        }
         open
     }
 }
@@ -305,6 +324,99 @@ fn text_width(ui: &egui::Ui, text: RichText) -> f32 {
     );
     galley.size().x
 }
+
+/// The vehicle's other trips: earlier ones dimmed, the current one bold,
+/// each with its planned departure, its line where that differs from the
+/// current one, and where it goes.
+fn day_trips(
+    ui: &mut egui::Ui,
+    day: &VehicleDay,
+    current_line: Option<&str>,
+    times: times::Format,
+) {
+    ui.label(RichText::new("Trips of this vehicle").weak());
+    let plain = times::Format {
+        style: times::Style::Planned,
+        ..times
+    };
+    let rows: Vec<_> = day
+        .trips
+        .iter()
+        .map(|trip| {
+            let time = trip
+                .departure_seconds
+                .map(|seconds| plain.show(i64::from(seconds), None).time.0)
+                .unwrap_or_default();
+            let line = trip
+                .route
+                .as_ref()
+                .and_then(|route| route.short_name.clone())
+                .filter(|line| Some(line.as_str()) != current_line);
+            (trip, time, line)
+        })
+        .collect();
+    let time_width = rows
+        .iter()
+        .map(|(_, time, _)| text_width(ui, RichText::new(time)))
+        .fold(0.0, f32::max);
+    let line_width = rows
+        .iter()
+        .filter_map(|(_, _, line)| line.as_ref())
+        .map(|line| text_width(ui, RichText::new(line)))
+        .fold(0.0, f32::max);
+    // A day can hold dozens of short trips: show those around the current
+    // one (or the latest run), and count the rest.
+    let anchor = rows
+        .iter()
+        .position(|(trip, ..)| trip.current)
+        .or_else(|| rows.iter().rposition(|(trip, ..)| trip.driven.is_some()))
+        .unwrap_or(0);
+    let first = anchor.saturating_sub(TRIPS_BEFORE);
+    let last = (anchor + TRIPS_AFTER + 1).min(rows.len());
+    if first > 0 {
+        ui.label(RichText::new(format!("{first} earlier")).weak().italics());
+    }
+    let later = rows.len() - last;
+    for (trip, time, line) in rows.into_iter().skip(first).take(last - first) {
+        let done = trip.driven.is_some() && !trip.current;
+        let style = |text: RichText| {
+            if trip.current {
+                text.strong()
+            } else if done {
+                text.weak()
+            } else {
+                text
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            column(ui, time_width, |ui| {
+                ui.label(style(RichText::new(time)));
+            });
+            if line_width > 0.0 {
+                column(ui, line_width, |ui| {
+                    if let Some(line) = &line {
+                        ui.label(style(RichText::new(line)));
+                    }
+                });
+            }
+            let name = match &trip.destination {
+                Some(stop) => place_name(ui, &stop.name, stop.town.as_deref(), style),
+                None => place_name(ui, "Not in the timetable", None, |text| {
+                    style(text).italics()
+                }),
+            };
+            ui.add(egui::Label::new(name).truncate());
+        });
+    }
+    if later > 0 {
+        ui.label(RichText::new(format!("{later} later")).weak().italics());
+    }
+}
+
+/// How many of the vehicle's trips to list before and after its current one.
+const TRIPS_BEFORE: usize = 2;
+const TRIPS_AFTER: usize = 6;
 
 /// A call's planned time in seconds into the service day, and how far the
 /// expected (or, once passed, actual) time is from it in seconds:
