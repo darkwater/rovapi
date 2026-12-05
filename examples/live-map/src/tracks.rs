@@ -6,9 +6,10 @@ use eframe::egui::{self, Color32, Response, RichText, Stroke, Ui};
 use rovapi_models::{LiveMessage, LivePosition, Mode, Timestamp, VehicleId};
 use walkers::{Projector, lat_lon};
 
-/// Positions kept per vehicle, and asked of the server on subscribing. With
-/// reports about once a minute or more often, this covers the fade.
-pub const MAX_POINTS: usize = 16;
+/// Positions kept per vehicle, and asked of the server on subscribing: about
+/// five minutes for most vehicles (measured: trains report every 10 s; nine
+/// in ten buses moved at most 29 times in five minutes).
+pub const MAX_POINTS: usize = 32;
 /// Paths fade linearly with the age of each stretch, to nothing at this
 /// many seconds old.
 const FADE_SECONDS: f64 = 8.0 * 60.0;
@@ -303,14 +304,17 @@ mod tests {
     #[test]
     fn paths_grow_with_distinct_positions_up_to_a_limit() {
         let mut tracks = Tracks::default();
-        for step in 0..20 {
-            let latitude = 52.0 + f64::from(step) * 0.001;
+        for step in 0..MAX_POINTS + 4 {
+            let latitude = 52.0 + step as f64 * 0.001;
             let update = vec![at("A:1", latitude, 5.0), at("A:1", latitude, 5.0)];
             tracks.apply(LiveMessage::Update { vehicles: update });
         }
         let path = track(&tracks, "A:1");
         assert_eq!(path.len(), MAX_POINTS);
-        assert_eq!(path.last(), Some(&(52.019, 5.0)));
+        assert_eq!(
+            path.last(),
+            Some(&(52.0 + (MAX_POINTS + 3) as f64 * 0.001, 5.0))
+        );
 
         // A vehicle that reappears far away starts a new path.
         tracks.apply(LiveMessage::Update {
