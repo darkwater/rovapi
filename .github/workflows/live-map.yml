@@ -1,6 +1,5 @@
 # Builds the example live map client and publishes it on GitHub Pages.
-# Needs Settings → Pages → Source: "GitHub Actions", and a CARTO_API_KEY
-# repository secret for the map tiles.
+# Needs Settings → Pages → Source: "GitHub Actions".
 name: Live map
 
 on:
@@ -36,9 +35,6 @@ jobs:
           tool: trunk
       - name: Build
         working-directory: examples/live-map
-        env:
-          # A browser key for CARTO's map tiles; it ends up in the built app.
-          CARTO_API_KEY: ${{ secrets.CARTO_API_KEY }}
         run: trunk build --release --public-url ./
       - uses: actions/upload-pages-artifact@v3
         with:

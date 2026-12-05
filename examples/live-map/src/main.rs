@@ -62,9 +62,6 @@ struct LiveMap {
 
 impl LiveMap {
     fn new(context: &egui::Context, url: String) -> Self {
-        if !basemap::DarkMatter::has_key() {
-            log::warn!("built without CARTO_API_KEY; map tiles will be watermarked");
-        }
         let mut memory = MapMemory::default();
         memory.set_zoom(13.0).ok();
         Self {

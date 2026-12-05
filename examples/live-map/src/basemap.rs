@@ -1,36 +1,28 @@
 //! The background map: CARTO's Dark Matter raster tiles, drawn from
 //! OpenStreetMap data.
 //!
-//! CARTO wants a (free) key; without one every tile says so. The key is
-//! taken from `CARTO_API_KEY` at build time, so it stays out of the
-//! repository; it is still visible to anyone using the built app.
+//! CARTO wants a (free) key; without one every tile says so. A browser key
+//! is public anyway, so it lives here; `CARTO_API_KEY` at build time
+//! overrides it.
 
 use walkers::{
     TileId,
     sources::{Attribution, TileUrls},
 };
 
-const API_KEY: Option<&str> = option_env!("CARTO_API_KEY");
+const API_KEY: &str = match option_env!("CARTO_API_KEY") {
+    Some(key) => key,
+    None => "cb1_5l9f_1_1e9f400eb074fa3e103fa49d",
+};
 
 pub struct DarkMatter;
 
-impl DarkMatter {
-    pub fn has_key() -> bool {
-        API_KEY.is_some_and(|key| !key.is_empty())
-    }
-}
-
 impl TileUrls for DarkMatter {
     fn tile_url(&self, tile: TileId) -> String {
-        let mut url = format!(
-            "https://basemaps.cartocdn.com/rastertiles/dark_all/{}/{}/{}.png",
+        format!(
+            "https://basemaps.cartocdn.com/rastertiles/dark_all/{}/{}/{}.png?key={API_KEY}",
             tile.zoom, tile.x, tile.y
-        );
-        if let Some(key) = API_KEY.filter(|key| !key.is_empty()) {
-            url.push_str("?key=");
-            url.push_str(key);
-        }
-        url
+        )
     }
 
     fn attribution(&self) -> Attribution {
