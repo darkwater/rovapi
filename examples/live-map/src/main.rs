@@ -240,6 +240,8 @@ impl eframe::App for LiveMap {
         let context = ui.ctx().clone();
         let now = ui.input(|input| input.time);
         self.poll(&context, now);
+        // Paths keep fading with age, also when nothing new arrives.
+        context.request_repaint_after_secs(1.0);
 
         let tracks = &self.tracks;
         let viewport = Map::new(

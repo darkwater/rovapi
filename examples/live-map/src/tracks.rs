@@ -6,11 +6,12 @@ use eframe::egui::{self, Color32, Response, RichText, Stroke, Ui};
 use rovapi_models::{LiveMessage, LivePosition, Mode, Timestamp, VehicleId};
 use walkers::{Projector, lat_lon};
 
-/// Positions kept per vehicle, and asked of the server on subscribing: the
-/// path is drawn as this many minus one segments.
-pub const MAX_POINTS: usize = 8;
-/// Each older segment is drawn this much more transparent than the next.
-const FADE: f32 = 0.7;
+/// Positions kept per vehicle, and asked of the server on subscribing. With
+/// reports about once a minute or more often, this covers the fade.
+pub const MAX_POINTS: usize = 16;
+/// Paths fade linearly with the age of each stretch, to nothing at this
+/// many seconds old.
+const FADE_SECONDS: f64 = 8.0 * 60.0;
 /// Pieces per segment, so the transparency fades smoothly along it.
 const PIECES: usize = 4;
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
@@ -63,9 +64,21 @@ fn mode_name(mode: Mode) -> &'static str {
 }
 
 struct Track {
-    /// Oldest first, as `(latitude, longitude)`.
-    points: VecDeque<(f64, f64)>,
+    /// Oldest first.
+    points: VecDeque<Point>,
     latest: LivePosition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Point {
+    latitude: f64,
+    longitude: f64,
+    /// When the vehicle was here, in Unix seconds.
+    at: f64,
+}
+
+fn unix_seconds(at: Timestamp) -> f64 {
+    at.as_millisecond() as f64 / 1000.0
 }
 
 #[derive(Default)]
@@ -108,7 +121,11 @@ impl Tracks {
     }
 
     fn push(&mut self, mut vehicle: LivePosition) {
-        let point = (vehicle.latitude, vehicle.longitude);
+        let point = Point {
+            latitude: vehicle.latitude,
+            longitude: vehicle.longitude,
+            at: unix_seconds(vehicle.observed_at),
+        };
         let trail = std::mem::take(&mut vehicle.trail);
         let track = self
             .tracks
@@ -122,16 +139,21 @@ impl Tracks {
             // The server's memory of the path replaces ours; it ends here.
             track.points.clear();
             for waypoint in trail {
-                extend(&mut track.points, (waypoint.0, waypoint.1));
+                let point = Point {
+                    latitude: waypoint.0,
+                    longitude: waypoint.1,
+                    at: unix_seconds(waypoint.2),
+                };
+                extend(&mut track.points, point);
             }
         }
         extend(&mut track.points, point);
     }
 
     /// Draws each vehicle as a dot at its last position, trailing its path
-    /// with the newest segment strongest, and describes the vehicle nearest
-    /// the pointer.
+    /// faded by age, and describes the vehicle nearest the pointer.
     pub fn paint(&self, ui: &Ui, response: &Response, projector: &Projector) {
+        let now = unix_seconds(Timestamp::now());
         let painter = ui.painter();
         let visible = painter.clip_rect().expand(50.0);
         let pointer = response.hover_pos();
@@ -141,29 +163,36 @@ impl Tracks {
             let screen: Vec<_> = track
                 .points
                 .iter()
-                .map(|&(latitude, longitude)| {
-                    projector.project(lat_lon(latitude, longitude)).to_pos2()
+                .map(|point| {
+                    let position = lat_lon(point.latitude, point.longitude);
+                    (projector.project(position).to_pos2(), point.at)
                 })
                 .collect();
-            if !screen.iter().any(|point| visible.contains(*point)) {
+            if !screen.iter().any(|(point, _)| visible.contains(*point)) {
                 continue;
             }
-            // Segment `age` 0 is the newest; opacity falls off continuously
-            // from 1 at the vehicle, by FADE per segment.
-            for (age, segment) in screen.windows(2).rev().enumerate() {
-                let [older, newer] = [segment[0], segment[1]];
+            // Newest first; each piece is as opaque as its stretch is recent.
+            for segment in screen.windows(2).rev() {
+                let [(older, older_at), (newer, newer_at)] = [segment[0], segment[1]];
+                if now - newer_at >= FADE_SECONDS {
+                    break;
+                }
                 for piece in 0..PIECES {
                     let start = piece as f32 / PIECES as f32;
                     let end = (piece + 1) as f32 / PIECES as f32;
-                    let middle = (start + end) / 2.0;
-                    let alpha = FADE.powf(age as f32 + middle);
+                    let middle = f64::from((start + end) / 2.0);
+                    let at = newer_at + (older_at - newer_at) * middle;
+                    let alpha = (1.0 - (now - at) / FADE_SECONDS).clamp(0.0, 1.0) as f32;
+                    if alpha <= 0.0 {
+                        break;
+                    }
                     painter.line_segment(
                         [newer.lerp(older, start), newer.lerp(older, end)],
                         Stroke::new(LINE_WIDTH, colour.gamma_multiply(alpha)),
                     );
                 }
             }
-            let Some(&last) = screen.last() else {
+            let Some(&(last, _)) = screen.last() else {
                 continue;
             };
             painter.circle_filled(last, DOT_RADIUS, colour);
@@ -194,12 +223,14 @@ impl Tracks {
 
 /// Adds a position to a path, unless the path already ends there. A big
 /// jump starts the path over.
-fn extend(points: &mut VecDeque<(f64, f64)>, point: (f64, f64)) {
+fn extend(points: &mut VecDeque<Point>, point: Point) {
     match points.back() {
-        Some(&last) if last == point => return,
-        Some(&(latitude, longitude))
-            if (latitude - point.0).abs() > MAX_STEP_DEGREES
-                || (longitude - point.1).abs() > MAX_STEP_DEGREES =>
+        Some(last) if (last.latitude, last.longitude) == (point.latitude, point.longitude) => {
+            return;
+        }
+        Some(last)
+            if (last.latitude - point.latitude).abs() > MAX_STEP_DEGREES
+                || (last.longitude - point.longitude).abs() > MAX_STEP_DEGREES =>
         {
             points.clear();
         }
@@ -262,20 +293,24 @@ mod tests {
     }
 
     fn track(tracks: &Tracks, id: &str) -> Vec<(f64, f64)> {
-        tracks.tracks[id].points.iter().copied().collect()
+        tracks.tracks[id]
+            .points
+            .iter()
+            .map(|point| (point.latitude, point.longitude))
+            .collect()
     }
 
     #[test]
     fn paths_grow_with_distinct_positions_up_to_a_limit() {
         let mut tracks = Tracks::default();
-        for step in 0..12 {
+        for step in 0..20 {
             let latitude = 52.0 + f64::from(step) * 0.001;
             let update = vec![at("A:1", latitude, 5.0), at("A:1", latitude, 5.0)];
             tracks.apply(LiveMessage::Update { vehicles: update });
         }
         let path = track(&tracks, "A:1");
         assert_eq!(path.len(), MAX_POINTS);
-        assert_eq!(path.last(), Some(&(52.011, 5.0)));
+        assert_eq!(path.last(), Some(&(52.019, 5.0)));
 
         // A vehicle that reappears far away starts a new path.
         tracks.apply(LiveMessage::Update {
