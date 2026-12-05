@@ -7,6 +7,7 @@ description = "Example ROVAPI client: a map of live vehicle positions"
 
 [dependencies]
 eframe = "0.38"
+ehttp = "0.8"
 ewebsock = "0.8"
 log = "0.4"
 rovapi-models = { path = "../../crates/rovapi-models" }

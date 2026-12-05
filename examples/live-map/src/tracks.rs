@@ -11,6 +11,9 @@ use walkers::{Projector, lat_lon};
 const MAX_STEP_DEGREES: f64 = 0.02;
 /// How close (in points) the pointer must be to a dot to describe it.
 const HOVER_RADIUS: f32 = 12.0;
+/// How close (in points) a tap must be to a vehicle to select it: generous,
+/// for fingers.
+const TAP_RADIUS: f32 = 64.0;
 
 /// The least intensity (0 black, 1 white) a vehicle is drawn with. Some
 /// line colours, night buses' especially, are black or navy and vanish on
@@ -110,6 +113,14 @@ pub struct PaintStats {
     pub triangles: usize,
 }
 
+/// What a frame drew, and what was tapped.
+pub struct Painted {
+    pub stats: PaintStats,
+    /// `Some` when the map was tapped: the vehicle nearest the tap, or
+    /// `None` when none was close.
+    pub tapped: Option<Option<VehicleId>>,
+}
+
 struct Track {
     /// Oldest first.
     points: VecDeque<Point>,
@@ -137,6 +148,11 @@ pub struct Tracks {
 impl Tracks {
     pub fn len(&self) -> usize {
         self.tracks.len()
+    }
+
+    /// The latest position of a vehicle in view.
+    pub fn latest(&self, id: &VehicleId) -> Option<&LivePosition> {
+        self.tracks.get(id).map(|track| &track.latest)
     }
 
     /// Positions held, over all vehicles.
@@ -206,8 +222,20 @@ impl Tracks {
 
     /// Draws each vehicle as a dot at its last position, trailing its path
     /// faded by age, and describes the vehicle nearest the pointer.
-    pub fn paint(&self, ui: &Ui, response: &Response, projector: &Projector) -> PaintStats {
+    pub fn paint(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        projector: &Projector,
+        selected: Option<&VehicleId>,
+    ) -> Painted {
         let settings = &self.settings;
+        let tap = response
+            .clicked()
+            .then(|| response.interact_pointer_pos())
+            .flatten();
+        let mut tapped: Option<(f32, &VehicleId)> = None;
+        let mut selected_dot = None;
         let mut stats = PaintStats::default();
         let now = unix_seconds(Timestamp::now());
         let painter = ui.painter();
@@ -245,6 +273,17 @@ impl Tracks {
                 settings.dot_radius,
                 colour,
             ));
+            if selected == Some(&track.latest.id) {
+                selected_dot = Some(last);
+            }
+            if let Some(tap) = tap {
+                let distance = last.distance_sq(tap);
+                if distance <= TAP_RADIUS * TAP_RADIUS
+                    && tapped.is_none_or(|(closest, _)| distance < closest)
+                {
+                    tapped = Some((distance, &track.latest.id));
+                }
+            }
             if let Some(pointer) = pointer {
                 let distance = last.distance_sq(pointer);
                 if nearest.is_none_or(|(closest, _, _)| distance < closest) {
@@ -257,12 +296,23 @@ impl Tracks {
         // Paths below dots.
         painter.add(egui::Shape::mesh(paths));
         painter.extend(dots);
+        if let Some(dot) = selected_dot {
+            painter.circle_stroke(
+                dot,
+                settings.dot_radius + 4.0,
+                Stroke::new(3.0, Color32::WHITE),
+            );
+        }
+        let painted = Painted {
+            stats,
+            tapped: tap.map(|_| tapped.map(|(_, id)| id.clone())),
+        };
 
         let Some((distance, dot, track)) = nearest else {
-            return stats;
+            return painted;
         };
-        if distance > HOVER_RADIUS * HOVER_RADIUS {
-            return stats;
+        if distance > HOVER_RADIUS * HOVER_RADIUS || Some(&track.latest.id) == selected {
+            return painted;
         }
         painter.circle_stroke(
             dot,
@@ -272,7 +322,7 @@ impl Tracks {
         egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, dot)
             .gap(settings.dot_radius + 6.0)
             .show(|ui| describe(ui, &track.latest));
-        stats
+        painted
     }
 }
 
@@ -389,21 +439,42 @@ fn extend(points: &mut VecDeque<Point>, point: Point, limit: usize) {
     }
 }
 
-fn describe(ui: &mut Ui, vehicle: &LivePosition) {
-    let (operator, number) = vehicle
+/// The operator code and number in a vehicle ID, such as `GVB` and `2090`.
+fn operator_and_number(vehicle: &LivePosition) -> (&str, &str) {
+    vehicle
         .id
         .as_str()
         .split_once(':')
-        .unwrap_or(("", vehicle.id.as_str()));
-    let title = match (vehicle.mode, vehicle.line.as_deref()) {
+        .unwrap_or(("", vehicle.id.as_str()))
+}
+
+/// What riders would call the vehicle: "Bus 12", "Intercity 583".
+pub fn title(vehicle: &LivePosition) -> String {
+    let (_, number) = operator_and_number(vehicle);
+    match (vehicle.mode, vehicle.line.as_deref()) {
         // Train "lines" are the service, such as Intercity; add the number.
         (Some(Mode::Rail), Some(service)) => format!("{service} {number}"),
         (Some(Mode::Rail), None) => format!("Train {number}"),
         (Some(mode), Some(line)) => format!("{} {line}", mode_name(mode)),
         (Some(mode), None) => mode_name(mode).to_owned(),
         (None, _) => "Not on a scheduled trip".to_owned(),
+    }
+}
+
+/// Background and text colours for a badge with the vehicle's line.
+pub fn badge_colours(vehicle: &LivePosition) -> (Color32, Color32) {
+    let background = colour(vehicle);
+    let text = if background.intensity() > 0.5 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
     };
-    ui.label(RichText::new(title).strong());
+    (background, text)
+}
+
+fn describe(ui: &mut Ui, vehicle: &LivePosition) {
+    let (operator, number) = operator_and_number(vehicle);
+    ui.label(RichText::new(title(vehicle)).strong());
     if vehicle.mode == Some(Mode::Rail) {
         ui.label(operator);
     } else {

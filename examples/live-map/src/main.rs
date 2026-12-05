@@ -4,6 +4,10 @@
 //!
 //! The background is CARTO Dark Matter (see `basemap`).
 //!
+//! Tapping a vehicle selects it: a panel shows its details, on the right
+//! in landscape or below the map in portrait, where the map then follows
+//! the vehicle.
+//!
 //! Holding Ctrl+Shift+Alt, or touching with five fingers, toggles a debug
 //! window with statistics and drawing options.
 //!
@@ -13,6 +17,7 @@
 
 mod basemap;
 mod debug;
+mod selection;
 mod tracks;
 
 use eframe::egui;
@@ -21,6 +26,7 @@ use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_LIVE_TRAIL};
 use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
 use debug::{Debug, StreamStats};
+use selection::Selection;
 use tracks::Tracks;
 
 const DEFAULT_URL: &str = "wss://rovapi.dark.red/vehicles/live";
@@ -36,6 +42,11 @@ const MARGIN: f64 = 0.5;
 const MAX_OVERSIZE: f64 = 16.0;
 /// Minimum seconds between subscriptions while the map moves.
 const SUBSCRIBE_INTERVAL: f64 = 0.3;
+
+/// The width of the details panel in landscape, and the share of the
+/// height it takes in portrait.
+const SIDE_PANEL_WIDTH: f32 = 340.0;
+const BOTTOM_PANEL_SHARE: f32 = 0.55;
 
 /// Seconds to wait before reconnecting, doubling up to the maximum.
 const RETRY_MIN: f64 = 1.0;
@@ -55,6 +66,8 @@ enum Connection {
 
 struct LiveMap {
     url: String,
+    /// The HTTP API next to the live stream, for details.
+    api: String,
     tiles: HttpTiles,
     memory: MapMemory,
     connection: Connection,
@@ -65,6 +78,7 @@ struct LiveMap {
     tracks: Tracks,
     stream: StreamStats,
     debug: Debug,
+    selection: Option<Selection>,
 }
 
 impl LiveMap {
@@ -72,6 +86,7 @@ impl LiveMap {
         let mut memory = MapMemory::default();
         memory.set_zoom(13.0).ok();
         Self {
+            api: http_base(&url),
             url,
             tiles: HttpTiles::new(basemap::DarkMatter, context.clone()),
             memory,
@@ -85,6 +100,7 @@ impl LiveMap {
             tracks: Tracks::default(),
             stream: StreamStats::default(),
             debug: Debug::default(),
+            selection: None,
         }
     }
 
@@ -212,6 +228,23 @@ impl LiveMap {
     }
 }
 
+/// The HTTP API serving the live stream at `url`: the same host, without
+/// the stream's path.
+fn http_base(url: &str) -> String {
+    let url = url
+        .strip_prefix("wss://")
+        .map(|rest| format!("https://{rest}"))
+        .or_else(|| {
+            url.strip_prefix("ws://")
+                .map(|rest| format!("http://{rest}"))
+        })
+        .unwrap_or_else(|| url.to_owned());
+    url.strip_suffix("/vehicles/live")
+        .unwrap_or(&url)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
 /// The area the map shows.
 fn viewport(projector: &Projector) -> Bounds {
     let rect = projector.map_rect();
@@ -256,9 +289,45 @@ impl eframe::App for LiveMap {
         // Paths keep fading with age, also when nothing new arrives.
         context.request_repaint_after_secs(1.0);
         self.debug.toggle_on_gesture(&context);
+        if context.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.selection = None;
+        }
+
+        // The selected vehicle's details: beside the map when there is room,
+        // below it on tall screens, where the map then follows the vehicle.
+        let portrait = ui.available_height() > ui.available_width();
+        if let Some(selection) = &mut self.selection {
+            selection.refresh(&context, &self.api, now);
+            let live = self.tracks.latest(&selection.id);
+            let panel = if portrait {
+                egui::Panel::bottom("vehicle")
+                    .exact_size(ui.available_height() * BOTTOM_PANEL_SHARE)
+            } else {
+                egui::Panel::right("vehicle").exact_size(SIDE_PANEL_WIDTH)
+            };
+            let open = panel
+                .resizable(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .show(ui, |ui| selection.show(ui, live))
+                        .inner
+                })
+                .inner;
+            if let Some(live) = live
+                && (portrait || !selection.centred)
+            {
+                self.memory
+                    .center_at(lat_lon(live.latitude, live.longitude));
+                selection.centred = true;
+            }
+            if !open {
+                self.selection = None;
+            }
+        }
 
         let tracks = &self.tracks;
-        let (viewport, paint) = Map::new(
+        let selected = self.selection.as_ref().map(|selection| &selection.id);
+        let (viewport, painted) = Map::new(
             Some(&mut self.tiles),
             &mut self.memory,
             lat_lon(START.0, START.1),
@@ -266,11 +335,20 @@ impl eframe::App for LiveMap {
         // The wheel zooms, as on most web maps; dragging pans.
         .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
-            let paint = tracks.paint(ui, response, projector);
-            (viewport(projector), paint)
+            let painted = tracks.paint(ui, response, projector, selected);
+            (viewport(projector), painted)
         })
         .inner;
         self.follow(&context, viewport, now);
+        match painted.tapped {
+            Some(Some(id)) if self.selection.as_ref().is_none_or(|old| old.id != id) => {
+                self.selection = Some(Selection::new(id));
+            }
+            Some(Some(_)) => {}
+            Some(None) => self.selection = None,
+            None => {}
+        }
+        let paint = painted.stats;
 
         let before = self.tracks.settings.clone();
         let zoom = self.memory.zoom();
@@ -380,5 +458,17 @@ mod tests {
             MARGIN,
         );
         assert_eq!((world.min_lat, world.max_lon), (-90.0, 180.0));
+    }
+
+    #[test]
+    fn the_http_api_sits_beside_the_stream() {
+        assert_eq!(
+            http_base("wss://rovapi.dark.red/vehicles/live"),
+            "https://rovapi.dark.red"
+        );
+        assert_eq!(
+            http_base("ws://127.0.0.1:3000/vehicles/live"),
+            "http://127.0.0.1:3000"
+        );
     }
 }
