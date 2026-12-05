@@ -201,7 +201,13 @@ impl Debug {
 
                 ui.separator();
                 ui.heading("Display");
-                ui.checkbox(&mut settings.seconds, "Show seconds in times");
+                ui.label("Times");
+                ui.horizontal_wrapped(|ui| {
+                    for style in crate::times::Style::ALL {
+                        ui.radio_value(&mut settings.times.style, style, style.example());
+                    }
+                });
+                ui.checkbox(&mut settings.times.seconds, "Show seconds");
                 if ui.button("Defaults").clicked() {
                     *settings = Settings::default();
                 }

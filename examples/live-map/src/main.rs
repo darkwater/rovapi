@@ -352,7 +352,7 @@ impl eframe::App for LiveMap {
         // The selected vehicle's details: beside the map when there is room,
         // below it on tall screens, where the map then follows the vehicle.
         let portrait = ui.available_height() > ui.available_width();
-        let seconds = self.tracks.settings.seconds;
+        let times = self.tracks.settings.times;
         if let Some(selection) = &mut self.selection {
             selection.refresh(&context, &self.api, now);
             selection.remember(self.tracks.latest(&selection.id));
@@ -366,7 +366,7 @@ impl eframe::App for LiveMap {
                 .resizable(false)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .show(ui, |ui| selection.show(ui, seconds))
+                        .show(ui, |ui| selection.show(ui, times))
                         .inner
                 })
                 .inner;

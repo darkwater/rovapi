@@ -135,7 +135,7 @@ impl Selection {
 
     /// The panel's contents, times with seconds or not. Returns false when
     /// it was closed.
-    pub fn show(&mut self, ui: &mut egui::Ui, seconds: bool) -> bool {
+    pub fn show(&mut self, ui: &mut egui::Ui, times: times::Format) -> bool {
         let mut open = true;
         let live = self.live.as_ref();
         // The close button first, from the right, so a long title truncates
@@ -186,7 +186,7 @@ impl Selection {
         if let Some(trip) = self.trip() {
             ui.separator();
             let scroll = self.scrolled.as_ref() != Some(&trip.trip.id);
-            stops(ui, &trip, scroll, seconds);
+            stops(ui, &trip, scroll, times);
             self.scrolled = Some(trip.trip.id.clone());
         }
         open
@@ -197,25 +197,26 @@ impl Selection {
 /// list scrolled once to where the vehicle is. Each row is the planned
 /// time, a slot as wide as the widest delay, and the stop's name, cut short
 /// with an ellipsis when it does not fit.
-fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, seconds: bool) {
+fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, times: times::Format) {
     let mut scrolled = !scroll;
     let rows: Vec<_> = trip
         .calls
         .iter()
         .map(|call| {
             let status = call.realtime.as_ref().and_then(|live| live.status);
-            let (planned, delay) = call_time(call, seconds);
             // Passed stops come with what happened there, or nothing.
-            let delay = delay.and_then(|delay| times::delay(delay, seconds));
-            (call, status, planned, delay)
+            let shown = call_time(call)
+                .map(|(planned, delay)| times.show(planned, delay))
+                .unwrap_or_default();
+            (call, status, shown)
         })
         .collect();
     let delay_width = rows
         .iter()
-        .filter_map(|(.., delay)| delay.as_ref())
+        .filter_map(|(_, _, shown)| shown.delay.as_ref())
         .map(|(text, _)| text_width(ui, RichText::new(text)))
         .fold(0.0, f32::max);
-    for (call, status, planned, delay) in rows {
+    for (call, status, shown) in rows {
         let style = |text: RichText| match status {
             Some(CallStatus::Departed) => text.weak(),
             Some(CallStatus::Skipped) => text.weak().strikethrough(),
@@ -225,12 +226,16 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, seconds: bool) {
         let row = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(style(RichText::new(planned)));
+                let (time, colour) = &shown.time;
+                let mut time = style(RichText::new(time));
+                if let Some(colour) = colour {
+                    time = time.color(*colour);
+                }
+                ui.label(time);
                 if delay_width > 0.0 {
                     column(ui, delay_width, |ui| {
-                        if let Some((text, late)) = &delay {
-                            let colour = if *late { times::LATE } else { times::EARLY };
-                            ui.label(style(RichText::new(text).color(colour)));
+                        if let Some((text, colour)) = &shown.delay {
+                            ui.label(style(RichText::new(text).color(*colour)));
                         }
                     });
                 }
@@ -268,13 +273,11 @@ fn text_width(ui: &egui::Ui, text: RichText) -> f32 {
     galley.size().x
 }
 
-/// A call's planned local clock time, and how far the expected (or, once
-/// passed, actual) time is from it in seconds: departures compared with
-/// departures, arrivals with arrivals.
-fn call_time(call: &StopCall, seconds: bool) -> (String, Option<i64>) {
-    let Some(planned) = call.departure_seconds.or(call.arrival_seconds) else {
-        return (String::new(), None);
-    };
+/// A call's planned time in seconds into the service day, and how far the
+/// expected (or, once passed, actual) time is from it in seconds:
+/// departures compared with departures, arrivals with arrivals.
+fn call_time(call: &StopCall) -> Option<(i64, Option<i64>)> {
+    let planned = call.departure_seconds.or(call.arrival_seconds)?;
     let delay = call.realtime.as_ref().and_then(|live| {
         let pairs = [
             (live.expected_departure, call.departure),
@@ -284,7 +287,7 @@ fn call_time(call: &StopCall, seconds: bool) -> (String, Option<i64>) {
             .into_iter()
             .find_map(|(expected, scheduled)| Some(expected?.duration_since(scheduled?).as_secs()))
     });
-    (times::clock(i64::from(planned), seconds), delay)
+    Some((i64::from(planned), delay))
 }
 
 fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {

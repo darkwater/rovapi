@@ -90,8 +90,8 @@ pub struct Settings {
     pub taper: bool,
     pub line_width: f32,
     pub dot_radius: f32,
-    /// Show times to the second, `HH:MM:SS (+M:SS)`.
-    pub seconds: bool,
+    /// How times are shown.
+    pub times: crate::times::Format,
 }
 
 impl Default for Settings {
@@ -105,7 +105,7 @@ impl Default for Settings {
             taper: false,
             line_width: 3.5,
             dot_radius: 3.5,
-            seconds: false,
+            times: crate::times::Format::default(),
         }
     }
 }
