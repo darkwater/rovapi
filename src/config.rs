@@ -21,6 +21,10 @@ pub struct Config {
     /// (`ROVAPI_INFOPLUS_ENDPOINT`), the best-effort stream by default; `off`
     /// disables it.
     pub infoplus_endpoint: Option<String>,
+    /// KV78Turbo ZeroMQ endpoint for GOVI's per-stop predictions
+    /// (`ROVAPI_KV78_ENDPOINT`), the best-effort stream by default; `off`
+    /// disables it.
+    pub kv78_endpoint: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -70,6 +74,11 @@ impl Config {
                 Ok(value) => Some(value),
                 Err(_) => Some(crate::realtime::bison::INFOPLUS_BEST_EFFORT_ENDPOINT.to_owned()),
             },
+            kv78_endpoint: match env::var("ROVAPI_KV78_ENDPOINT") {
+                Ok(value) if value == "off" => None,
+                Ok(value) => Some(value),
+                Err(_) => Some(crate::realtime::bison::KV78_BEST_EFFORT_ENDPOINT.to_owned()),
+            },
         })
     }
 
@@ -98,6 +107,7 @@ impl Default for Config {
             keep_schedules: DEFAULT_KEEP_SCHEDULES as usize,
             bison_endpoint: None,
             infoplus_endpoint: None,
+            kv78_endpoint: None,
         }
     }
 }

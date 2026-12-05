@@ -15,10 +15,11 @@ use crate::{
     error::ApiError,
     realtime::{
         Kv6Kind,
+        kv8::PassStatus,
         kv15::StopMessage,
         state::{
-            JourneyProgress, JourneyStatus, RealtimeState, STALE_AFTER, StopPassage, VehicleKey,
-            VehicleStatus, expected_times,
+            JourneyProgress, JourneyStatus, RealtimeState, STALE_AFTER, StopPassage,
+            StopPrediction, VehicleKey, VehicleStatus, expected_times,
         },
     },
 };
@@ -80,17 +81,18 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
             .position(|(call, _)| call == sequence)
             .map(|index| (visits, index))
     });
-    let status = this_call.and_then(|(visits, index)| call_status(&journey, visits, index));
-    let passage = this_call.and_then(|(visits, index)| {
-        visits[index]
-            .1
-            .iter()
-            .find_map(|stop| journey.passage(stop))
-    });
+    let stops = this_call.map(|(visits, index)| visits[index].1.as_slice());
+    let passage = stops.and_then(|stops| stops.iter().find_map(|stop| journey.passage(stop)));
+    let prediction = stops.and_then(|stops| stops.iter().find_map(|stop| journey.prediction(stop)));
+    // KV6 places the vehicle; GOVI's view fills in before it reports.
+    let status = this_call
+        .and_then(|(visits, index)| call_status(&journey, visits, index))
+        .or_else(|| prediction.and_then(|prediction| pass_status(prediction.status)));
     let (expected_arrival, expected_departure, delay_seconds) = call_times(
         &journey,
         status,
         passage,
+        prediction,
         scheduled_arrival,
         scheduled_departure,
     );
@@ -124,13 +126,15 @@ pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option
 }
 
 /// A call's expected (or, once passed, actual) arrival and departure, and
-/// its delay. What was reported at the stop wins; calls ahead assume the
-/// current delay persists; passed calls with no report there are unknown,
-/// as the current delay says nothing about them.
+/// its delay. For calls passed: what the vehicle reported there (KV6),
+/// else what GOVI recorded, else nothing, as the current delay says nothing
+/// about them. For calls ahead: GOVI's prediction (KV8), which has vehicles
+/// make up time, else the current delay carried on.
 fn call_times(
     journey: &JourneyStatus,
     status: Option<CallStatus>,
     passage: Option<&StopPassage>,
+    prediction: Option<&StopPrediction>,
     scheduled_arrival: Option<Timestamp>,
     scheduled_departure: Option<Timestamp>,
 ) -> (Option<Timestamp>, Option<Timestamp>, Option<i32>) {
@@ -141,16 +145,64 @@ fn call_times(
         expected_times(journey, scheduled_arrival, scheduled_departure);
     let observed_arrival = passage.and_then(|passage| passage.arrived_at);
     let observed_departure = passage.and_then(|passage| passage.departed_at);
-    let observed_delay =
-        passage.and_then(|passage| passage.departure_delay.or(passage.arrival_delay));
+    let recorded_arrival = prediction.and_then(|prediction| prediction.recorded_arrival);
+    let recorded_departure = prediction.and_then(|prediction| prediction.recorded_departure);
+    let predicted_arrival = prediction.and_then(|prediction| prediction.expected_arrival);
+    let predicted_departure = prediction.and_then(|prediction| prediction.expected_departure);
+    let delay = |arrival: Option<Timestamp>, departure: Option<Timestamp>| {
+        let late = |actual: Option<Timestamp>, scheduled: Option<Timestamp>| {
+            i32::try_from(actual?.duration_since(scheduled?).as_secs()).ok()
+        };
+        late(departure, scheduled_departure).or_else(|| late(arrival, scheduled_arrival))
+    };
     match status {
-        Some(CallStatus::Departed) => (observed_arrival, observed_departure, observed_delay),
-        Some(CallStatus::AtStop) => (
-            observed_arrival.or(projected_arrival),
-            projected_departure,
-            journey.punctuality,
-        ),
-        _ => (projected_arrival, projected_departure, journey.punctuality),
+        Some(CallStatus::Departed) => {
+            // KV6's own report wins, with its delay as reported there.
+            if let Some(passage) = passage {
+                let reported = passage.departure_delay.or(passage.arrival_delay);
+                let arrival = observed_arrival.or(recorded_arrival);
+                let departure = observed_departure.or(recorded_departure);
+                return (
+                    arrival,
+                    departure,
+                    reported.or_else(|| delay(arrival, departure)),
+                );
+            }
+            let arrival = recorded_arrival;
+            let departure = recorded_departure;
+            (arrival, departure, delay(arrival, departure))
+        }
+        Some(CallStatus::AtStop) => {
+            let arrival = observed_arrival
+                .or(recorded_arrival)
+                .or(predicted_arrival)
+                .or(projected_arrival);
+            let departure = predicted_departure.or(projected_departure);
+            let delay = match predicted_departure {
+                Some(_) => delay(None, departure),
+                None => journey.punctuality,
+            };
+            (arrival, departure, delay)
+        }
+        _ => match prediction {
+            Some(_) if predicted_arrival.is_some() || predicted_departure.is_some() => (
+                predicted_arrival,
+                predicted_departure,
+                delay(predicted_arrival, predicted_departure),
+            ),
+            _ => (projected_arrival, projected_departure, journey.punctuality),
+        },
+    }
+}
+
+/// A call's status as GOVI sees it.
+fn pass_status(status: PassStatus) -> Option<CallStatus> {
+    match status {
+        PassStatus::Passed => Some(CallStatus::Departed),
+        PassStatus::Arrived => Some(CallStatus::AtStop),
+        PassStatus::Driving | PassStatus::Planned => Some(CallStatus::Upcoming),
+        PassStatus::Cancelled => Some(CallStatus::Skipped),
+        PassStatus::Unknown => None,
     }
 }
 
@@ -805,8 +857,16 @@ mod tests {
             departed_at: Some(at("2026-12-04T10:01:40Z")),
             departure_delay: Some(40),
         };
-        let times =
-            |status, passage| call_times(&journey, Some(status), passage, scheduled.0, scheduled.1);
+        let times = |status, passage| {
+            call_times(
+                &journey,
+                Some(status),
+                passage,
+                None,
+                scheduled.0,
+                scheduled.1,
+            )
+        };
 
         // Passed and reported: what happened there.
         assert_eq!(
@@ -833,6 +893,80 @@ mod tests {
                 Some(120)
             )
         );
+    }
+
+    #[test]
+    fn calls_ahead_follow_govi_and_passed_ones_prefer_kv6() {
+        let at = |value: &str| -> Timestamp { value.parse().unwrap() };
+        let mut journey = journey(Some(("B", 0)), Kv6Kind::Departure);
+        journey.punctuality = Some(240);
+        let scheduled = (
+            Some(at("2026-12-04T10:10:00Z")),
+            Some(at("2026-12-04T10:10:00Z")),
+        );
+        // GOVI has it making up time: three minutes late here, not four.
+        let prediction = StopPrediction {
+            user_stop_code: "C".to_owned(),
+            order: 3,
+            status: PassStatus::Driving,
+            expected_arrival: Some(at("2026-12-04T10:13:00Z")),
+            expected_departure: Some(at("2026-12-04T10:13:00Z")),
+            recorded_arrival: None,
+            recorded_departure: None,
+            updated_at: at("2026-12-04T10:05:00Z"),
+        };
+        let times = |status, passage, prediction| {
+            call_times(
+                &journey,
+                Some(status),
+                passage,
+                prediction,
+                scheduled.0,
+                scheduled.1,
+            )
+        };
+        assert_eq!(
+            times(CallStatus::Upcoming, None, Some(&prediction)),
+            (
+                prediction.expected_arrival,
+                prediction.expected_departure,
+                Some(180)
+            )
+        );
+        // Without a prediction, the current delay carries on.
+        assert_eq!(times(CallStatus::Upcoming, None, None).2, Some(240));
+
+        // Passed: KV6's report wins over GOVI's record, which fills in.
+        let recorded = StopPrediction {
+            status: PassStatus::Passed,
+            recorded_arrival: Some(at("2026-12-04T10:12:00Z")),
+            recorded_departure: Some(at("2026-12-04T10:12:30Z")),
+            ..prediction.clone()
+        };
+        assert_eq!(
+            times(CallStatus::Departed, None, Some(&recorded)),
+            (
+                recorded.recorded_arrival,
+                recorded.recorded_departure,
+                Some(150)
+            )
+        );
+        let passage = StopPassage {
+            arrived_at: Some(at("2026-12-04T10:12:10Z")),
+            arrival_delay: Some(130),
+            departed_at: Some(at("2026-12-04T10:12:20Z")),
+            departure_delay: Some(140),
+        };
+        assert_eq!(
+            times(CallStatus::Departed, Some(&passage), Some(&recorded)),
+            (passage.arrived_at, passage.departed_at, Some(140))
+        );
+        // GOVI's own statuses map onto calls.
+        assert_eq!(
+            pass_status(PassStatus::Cancelled),
+            Some(CallStatus::Skipped)
+        );
+        assert_eq!(pass_status(PassStatus::Arrived), Some(CallStatus::AtStop));
     }
 
     #[test]

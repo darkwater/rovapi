@@ -11,6 +11,7 @@ pub mod infoplus;
 pub mod kv15;
 pub mod kv17;
 pub mod kv6;
+pub mod kv8;
 pub mod rd;
 pub mod state;
 
@@ -135,6 +136,25 @@ pub async fn run_infoplus(endpoint: String, state: std::sync::Arc<state::Realtim
         };
         if let Err(error) = result {
             tracing::debug!(envelope = %message.envelope, %error, "skipping InfoPlus message");
+        }
+    }
+    collector.abort();
+}
+
+/// Feeds GOVI's per-stop predictions (KV8, from the KV78Turbo stream at
+/// `endpoint`) into `state` until the process ends.
+pub async fn run_kv78(endpoint: String, state: std::sync::Arc<state::RealtimeState>) {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1024);
+    let collector = tokio::spawn(bison::run(endpoint, sender));
+    while let Some(message) = receiver.recv().await {
+        // Envelopes look like `/GOVI/KV8passtimes/ARR`.
+        let owner = message.envelope.rsplit('/').next().unwrap_or("");
+        state.note_message(&format!("{owner} (KV8)"), Timestamp::now());
+        match kv8::parse(&message.body) {
+            Ok(passes) => state.apply_kv8(passes),
+            Err(error) => {
+                tracing::debug!(envelope = %message.envelope, %error, "skipping KV8 message");
+            }
         }
     }
     collector.abort();

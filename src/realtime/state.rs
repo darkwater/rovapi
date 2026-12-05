@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 use super::{
     JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation,
     infoplus::{TrainDeparture, TrainPosition, TrainRun},
+    kv8::{Kv8Pass, PassStatus},
     kv15::{Kv15Change, MessageKey, StopMessage},
 };
 
@@ -41,8 +42,11 @@ const MIN_HEADING_DISTANCE_METRES: f64 = 15.0;
 const HISTORY_POINTS: usize = 1024;
 /// Runs remembered per vehicle.
 const HISTORY_RUNS: usize = 256;
-/// Stop passages remembered per journey; far more than any trip has.
+/// Stop passages (and predictions) remembered per journey; far more than
+/// any trip has.
 const MAX_PASSAGES: usize = 300;
+/// Predictions of journeys not heard of for this long are dropped.
+const FORGET_PREDICTIONS_AFTER: SignedDuration = SignedDuration::from_mins(30);
 /// Positions older than this are forgotten, even for vehicles still seen.
 const HISTORY_AGE: SignedDuration = SignedDuration::from_hours(6);
 /// Batches of live changes a subscriber may fall behind by before it is
@@ -134,6 +138,24 @@ pub struct JourneyStatus {
     /// What was reported at each stop passed: (operator stop code, visit).
     #[serde(default)]
     pub passages: Vec<((String, u32), StopPassage)>,
+    /// GOVI's predictions per stop (KV8), in no particular order.
+    #[serde(default)]
+    pub predictions: Vec<StopPrediction>,
+}
+
+/// GOVI's view of one stop of a journey: expected times, and recorded ones
+/// once passed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StopPrediction {
+    pub user_stop_code: String,
+    /// The stop's place in the journey.
+    pub order: u32,
+    pub status: PassStatus,
+    pub expected_arrival: Option<Timestamp>,
+    pub expected_departure: Option<Timestamp>,
+    pub recorded_arrival: Option<Timestamp>,
+    pub recorded_departure: Option<Timestamp>,
+    pub updated_at: Timestamp,
 }
 
 /// When a journey arrived at and departed from one visit to a stop, and how
@@ -170,6 +192,43 @@ impl JourneyStatus {
             cancellation_at: None,
             kv6_at: None,
             passages: Vec::new(),
+            predictions: Vec::new(),
+        }
+    }
+
+    /// GOVI's prediction for a visit to a stop: the `visit`-th time the
+    /// journey calls at `code`, in journey order.
+    pub fn prediction(&self, (code, visit): &(String, u32)) -> Option<&StopPrediction> {
+        let mut visits: Vec<&StopPrediction> = self
+            .predictions
+            .iter()
+            .filter(|prediction| prediction.user_stop_code == *code)
+            .collect();
+        visits.sort_by_key(|prediction| prediction.order);
+        visits.get(*visit as usize).copied()
+    }
+
+    fn apply_prediction(&mut self, pass: Kv8Pass) {
+        let prediction = StopPrediction {
+            user_stop_code: pass.user_stop_code,
+            order: pass.order,
+            status: pass.status,
+            expected_arrival: pass.expected_arrival,
+            expected_departure: pass.expected_departure,
+            recorded_arrival: pass.recorded_arrival,
+            recorded_departure: pass.recorded_departure,
+            updated_at: pass.updated_at,
+        };
+        let known = self.predictions.iter().position(|known| {
+            known.order == prediction.order && known.user_stop_code == prediction.user_stop_code
+        });
+        match known {
+            Some(index) if self.predictions[index].updated_at <= prediction.updated_at => {
+                self.predictions[index] = prediction;
+            }
+            Some(_) => {}
+            None if self.predictions.len() < MAX_PASSAGES => self.predictions.push(prediction),
+            None => {}
         }
     }
 
@@ -578,6 +637,21 @@ impl RealtimeState {
             .collect()
     }
 
+    /// GOVI's per-stop predictions (KV8). They may arrive before the
+    /// vehicle reports anything.
+    pub fn apply_kv8(&self, passes: impl IntoIterator<Item = Kv8Pass>) {
+        let mut inner = self.write();
+        for pass in passes {
+            let key = (pass.journey.clone(), pass.reinforcement);
+            let journey = inner
+                .journeys
+                .entry(key)
+                .or_insert_with(|| JourneyStatus::new(pass.updated_at));
+            journey.observed_at = journey.observed_at.max(pass.updated_at);
+            journey.apply_prediction(pass);
+        }
+    }
+
     pub fn apply_kv15(&self, changes: impl IntoIterator<Item = Kv15Change>) {
         let mut inner = self.write();
         for change in changes {
@@ -766,6 +840,15 @@ impl RealtimeState {
         });
         let oldest = now - HISTORY_AGE;
         inner.history.retain(|_, history| history.prune(oldest));
+        // Predictions are for what is still to come; drop them from journeys
+        // that went quiet.
+        for journey in inner.journeys.values_mut() {
+            if !journey.predictions.is_empty()
+                && now.duration_since(journey.observed_at) > FORGET_PREDICTIONS_AFTER
+            {
+                journey.predictions = Vec::new();
+            }
+        }
         drop(inner);
         self.publish(forgotten);
     }
@@ -1075,6 +1158,51 @@ mod tests {
             position,
             distance_since_last_stop: None,
         }
+    }
+
+    #[test]
+    fn predictions_arrive_before_the_vehicle_and_match_by_visit() {
+        let state = RealtimeState::new();
+        let pass =
+            |order, code: &str, updated: &str, expected: &str| crate::realtime::kv8::Kv8Pass {
+                journey: journey(31484),
+                reinforcement: 0,
+                order,
+                user_stop_code: code.to_owned(),
+                status: PassStatus::Planned,
+                expected_arrival: Some(expected.parse().unwrap()),
+                expected_departure: Some(expected.parse().unwrap()),
+                recorded_arrival: None,
+                recorded_departure: None,
+                updated_at: updated.parse().unwrap(),
+            };
+        // A loop calling at A twice, and an older update that must not win.
+        state.apply_kv8([
+            pass(3, "A", "2026-12-04T10:00:00Z", "2026-12-04T10:20:00Z"),
+            pass(1, "A", "2026-12-04T10:00:00Z", "2026-12-04T10:10:00Z"),
+            pass(2, "B", "2026-12-04T10:00:00Z", "2026-12-04T10:15:00Z"),
+            pass(2, "B", "2026-12-04T09:59:00Z", "2026-12-04T10:16:00Z"),
+        ]);
+        let journey = state
+            .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
+            .unwrap();
+        let expected = |code: &str, visit| {
+            journey
+                .prediction(&(code.to_owned(), visit))
+                .and_then(|prediction| prediction.expected_arrival)
+                .map(|at| at.to_string())
+        };
+        assert_eq!(expected("A", 0).as_deref(), Some("2026-12-04T10:10:00Z"));
+        assert_eq!(expected("A", 1).as_deref(), Some("2026-12-04T10:20:00Z"));
+        assert_eq!(expected("B", 0).as_deref(), Some("2026-12-04T10:15:00Z"));
+        assert_eq!(expected("A", 2), None);
+
+        // Dropped once the journey has been quiet for a while.
+        state.prune("2026-12-04T11:00:00Z".parse().unwrap());
+        let journey = state
+            .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
+            .unwrap();
+        assert!(journey.predictions.is_empty());
     }
 
     #[test]

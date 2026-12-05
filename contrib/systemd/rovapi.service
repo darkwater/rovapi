@@ -32,6 +32,7 @@ Environment=RUST_LOG=rovapi=info,tower_http=warn
 # Environment=ROVAPI_KEEP_SCHEDULES=2
 # Environment=ROVAPI_BISON_ENDPOINT=tcp://pubsub.besteffort.ndovloket.nl:7658
 # Environment=ROVAPI_INFOPLUS_ENDPOINT=tcp://pubsub.besteffort.ndovloket.nl:7664
+# Environment=ROVAPI_KV78_ENDPOINT=tcp://pubsub.besteffort.ndovloket.nl:7817
 
 # The server drains connections for up to 10 s and stops background work
 # after 5 s on SIGTERM.

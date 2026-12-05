@@ -242,15 +242,22 @@ NS's change notices and travel tips, and marks stations the train no longer
 calls at as skipped. Train positions appear among the vehicles as
 `NS:{train number}`.
 
+Predictions per stop come from a third stream, KV78Turbo
+(`tcp://pubsub.besteffort.ndovloket.nl:7817`, `ROVAPI_KV78_ENDPOINT`, `off` to
+disable): GOVI's KV8 pass times, which have late vehicles make up time along
+the way, as passenger displays and apps such as OVinfo show. They are matched
+to journeys like KV6 and to stops by operator stop code and visit.
+
 Departures, route trips and dated trip calls carry a `realtime` object when the
 run has been reported: delay, expected arrival and departure, cancellation,
 progress, vehicle, the operator's explanations, and the call's `status`
 (upcoming, at stop, departed, or skipped) once the vehicle has reported a stop
 of the trip. Stop details and departure boards list the `alerts` in effect. Stops already passed carry the times and delay
-reported there (bus, tram and metro arrival and departure reports), or
-nothing when none came in; stops ahead assume the current delay persists,
-except that a vehicle running early is expected to wait at stops rather
-than depart early. Passages of journeys without KV17 changes are not in the
+reported there (bus, tram and metro arrival and departure reports, else
+GOVI's recorded times), or nothing when none came in; stops ahead take
+GOVI's prediction, or else assume the current delay persists, except that a
+vehicle running early is expected to wait at stops rather than depart
+early. Passages of journeys without KV17 changes are not in the
 checkpoint, so they start over after a restart. No
 `realtime` means no report, not "on time". Vehicle state is kept in memory and
 rebuilt within seconds after a restart; KV15 messages and KV17 changes, which

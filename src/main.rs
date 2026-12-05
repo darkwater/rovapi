@@ -240,7 +240,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     let mut realtime_tasks = Vec::new();
-    if config.bison_endpoint.is_some() || config.infoplus_endpoint.is_some() {
+    if config.bison_endpoint.is_some()
+        || config.infoplus_endpoint.is_some()
+        || config.kv78_endpoint.is_some()
+    {
         let realtime = Arc::new(rovapi::realtime::state::RealtimeState::new());
         state = state.with_realtime(Arc::clone(&realtime));
         let checkpoint = config.data_directory.join("state").join("realtime.json");
@@ -254,6 +257,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
         if let Some(endpoint) = &config.bison_endpoint {
             info!(%endpoint, "subscribing to BISON realtime data");
             realtime_tasks.push(tokio::spawn(rovapi::realtime::run(
+                endpoint.clone(),
+                Arc::clone(&realtime),
+            )));
+        }
+        if let Some(endpoint) = &config.kv78_endpoint {
+            info!(%endpoint, "subscribing to KV8 predictions");
+            realtime_tasks.push(tokio::spawn(rovapi::realtime::run_kv78(
                 endpoint.clone(),
                 Arc::clone(&realtime),
             )));

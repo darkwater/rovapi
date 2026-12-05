@@ -16,6 +16,8 @@ use zeromq::{Socket, SocketRecv, SubSocket, ZmqMessage};
 pub const BEST_EFFORT_ENDPOINT: &str = "tcp://pubsub.besteffort.ndovloket.nl:7658";
 /// The free best-effort NS InfoPlus stream (train departures, runs, positions).
 pub const INFOPLUS_BEST_EFFORT_ENDPOINT: &str = "tcp://pubsub.besteffort.ndovloket.nl:7664";
+/// GOVI's per-stop predictions (KV8), via OpenOV's KV78Turbo.
+pub const KV78_BEST_EFFORT_ENDPOINT: &str = "tcp://pubsub.besteffort.ndovloket.nl:7817";
 
 const SILENCE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const BACKOFF_START: Duration = Duration::from_secs(5);
