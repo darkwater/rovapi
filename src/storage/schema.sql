@@ -169,6 +169,8 @@ CREATE TABLE trips (
 ) STRICT;
 
 CREATE INDEX trips_by_service ON trips(service_id);
+-- A block is one vehicle's planned work: the trips it runs one after another.
+CREATE INDEX trips_by_block ON trips(block_id) WHERE block_id IS NOT NULL;
 CREATE INDEX trips_by_realtime_id ON trips(realtime_id) WHERE realtime_id IS NOT NULL;
 
 CREATE TABLE stop_times (

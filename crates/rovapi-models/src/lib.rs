@@ -919,6 +919,47 @@ mod tests {
     }
 }
 
+/// A vehicle's day: the trips it has run and those planned for it, by time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VehicleDay {
+    pub vehicle_id: VehicleId,
+    pub trips: Vec<VehicleDayTrip>,
+}
+
+/// One trip of a vehicle's day. Trips it ran come from its own reports
+/// (`driven`), kept for six hours; planned ones from the operator's block,
+/// the trips one vehicle is scheduled to run in turn (not every operator
+/// publishes blocks).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VehicleDayTrip {
+    pub service_date: Date,
+    /// The run's realtime ID, e.g. `GVB:19:31484`.
+    pub realtime_id: Option<String>,
+    /// Absent for runs that are not in the schedule.
+    pub trip: Option<TripSummary>,
+    pub route: Option<RouteSummary>,
+    pub origin: Option<StopRef>,
+    pub destination: Option<StopRef>,
+    /// Scheduled departure from the first stop and arrival at the last.
+    pub departure: Option<Timestamp>,
+    pub arrival: Option<Timestamp>,
+    /// The same as seconds into the service day, as in the timetable.
+    pub departure_seconds: Option<u32>,
+    pub arrival_seconds: Option<u32>,
+    /// When the vehicle reported being on this trip, if it did.
+    pub driven: Option<DrivenSpan>,
+    /// Whether the operator's block plans this trip for the vehicle.
+    pub planned: bool,
+    /// Whether the vehicle is on this trip now.
+    pub current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DrivenSpan {
+    pub first_report: Timestamp,
+    pub last_report: Timestamp,
+}
+
 /// Bounds for the live vehicle stream, in WGS84 degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bounds {

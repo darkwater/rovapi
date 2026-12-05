@@ -122,6 +122,7 @@ pub fn router(state: AppState) -> Router {
         .route("/vehicles/in-rect", get(vehicles::in_rect))
         .route("/vehicles/live", get(live::live))
         .route("/vehicles/{id}", get(vehicles::details))
+        .route("/vehicles/{id}/trips", get(vehicles::trips))
         .route("/realtime", get(vehicles::status))
         .route("/alerts", get(vehicles::all_alerts))
         .fallback(not_found)

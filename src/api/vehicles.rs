@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use axum::{Json, extract::State};
 use jiff::{Timestamp, civil::Date};
 use rovapi_models::{
-    Alert, CallRealtime, CallStatus, RealtimeSource, RealtimeStatus, RectQuery, StopId, TrainUnit,
-    TripProgress, Vehicle, VehicleActivity, VehicleTrip,
+    Alert, CallRealtime, CallStatus, DrivenSpan, RealtimeSource, RealtimeStatus, RectQuery, StopId,
+    TrainUnit, TripProgress, Vehicle, VehicleActivity, VehicleDay, VehicleDayTrip, VehicleId,
+    VehicleTrip,
 };
 
 use super::{PathParam, QueryParams, coordinate, path, query, run};
@@ -18,8 +19,8 @@ use crate::{
         kv8::PassStatus,
         kv15::StopMessage,
         state::{
-            JourneyProgress, JourneyStatus, RealtimeState, STALE_AFTER, StopPassage,
-            StopPrediction, VehicleKey, VehicleStatus, expected_times,
+            JourneyProgress, JourneyStatus, LiveRun, RealtimeState, RunSpan, STALE_AFTER,
+            StopPassage, StopPrediction, VehicleKey, VehicleStatus, expected_times,
         },
     },
 };
@@ -656,6 +657,178 @@ pub(crate) async fn details(
         .pop()
         .map(Json)
         .ok_or_else(|| ApiError::not_found("vehicle has not reported recently"))
+}
+
+/// `/vehicles/{id}/trips`: the trips the vehicle ran (from its reports,
+/// for six hours) and those its operator plans for it (from the block of
+/// its latest trip), merged and by time.
+pub(crate) async fn trips(
+    State(state): super::State,
+    id: PathParam,
+) -> Result<Json<VehicleDay>, ApiError> {
+    let id = path(id)?;
+    let key = VehicleKey::parse(&id)
+        .ok_or_else(|| ApiError::bad_request("vehicle IDs look like GVB:2090"))?;
+    let realtime = realtime(&state)?;
+    let vehicle_id = VehicleId::from(id);
+    let runs = realtime
+        .vehicle_history(&vehicle_id)
+        .map(|history| history.runs)
+        .unwrap_or_default();
+    if runs.is_empty() {
+        return Err(ApiError::not_found("no trips known for this vehicle"));
+    }
+    // The run it is on now: the one it last reported, if still in service.
+    let current = if key.data_owner == TRAIN_OPERATOR {
+        realtime
+            .train_position(key.number)
+            .and_then(|_| runs.last().map(|span| span.run.clone()))
+    } else {
+        realtime
+            .vehicle(&key)
+            .and_then(|vehicle| vehicle.journey)
+            .map(|(journey, _)| LiveRun::Journey {
+                realtime_id: journey.realtime_id(),
+                date: journey.operating_day,
+            })
+    };
+    let trips = run(&state, move |store, _| {
+        vehicle_day(store, &runs, current.as_ref())
+    })
+    .await?;
+    Ok(Json(VehicleDay { vehicle_id, trips }))
+}
+
+fn vehicle_day(
+    store: &crate::storage::SqliteStore,
+    runs: &[RunSpan],
+    current: Option<&LiveRun>,
+) -> Result<Vec<VehicleDayTrip>, crate::storage::StorageError> {
+    let today = Timestamp::now().to_zoned(store.timezone()?).date();
+    // A train's run is its number; its date is today's, or yesterday's
+    // after midnight.
+    let candidates = |run: &LiveRun| match run {
+        LiveRun::Journey { realtime_id, date } => vec![(realtime_id.clone(), *date)],
+        LiveRun::Train(number) => {
+            let realtime_id = format!("IFF:{number}");
+            let yesterday = today.yesterday().unwrap_or(today);
+            vec![(realtime_id.clone(), today), (realtime_id, yesterday)]
+        }
+    };
+    let keys: Vec<(String, Date)> = runs.iter().flat_map(|span| candidates(&span.run)).collect();
+    let scheduled = store.trips_by_realtime_id(&keys)?;
+
+    // Each run, with its scheduled trip where there is one.
+    struct Ran<'a> {
+        span: &'a RunSpan,
+        key: (String, Date),
+        trip: Option<String>,
+    }
+    let ran: Vec<Ran> = runs
+        .iter()
+        .map(|span| {
+            let options = candidates(&span.run);
+            let found = options
+                .iter()
+                .find_map(|key| Some((key.clone(), scheduled.get(key)?.0.id.to_string())));
+            match found {
+                Some((key, trip)) => Ran {
+                    span,
+                    key,
+                    trip: Some(trip),
+                },
+                None => Ran {
+                    span,
+                    key: options[0].clone(),
+                    trip: None,
+                },
+            }
+        })
+        .collect();
+    let is_current = |span: &RunSpan| current == Some(&span.run);
+
+    // The block of the latest scheduled trip: what is planned for the vehicle.
+    let planned: Vec<(String, Date)> = match ran.iter().rev().find(|ran| ran.trip.is_some()) {
+        Some(latest) => {
+            let date = latest.key.1;
+            let trip = latest.trip.as_deref().unwrap_or_default();
+            store
+                .block_trips(trip, date)?
+                .into_iter()
+                .map(|trip| (trip, date))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
+    // All scheduled trips involved, once each.
+    let mut wanted: Vec<(String, Date)> = planned.clone();
+    for ran in &ran {
+        if let Some(trip) = &ran.trip {
+            let key = (trip.clone(), ran.key.1);
+            if !wanted.contains(&key) {
+                wanted.push(key);
+            }
+        }
+    }
+    let mut day: Vec<VehicleDayTrip> = store
+        .day_trips(&wanted)?
+        .into_iter()
+        .map(|found| {
+            let key = (found.trip.id.to_string(), found.service_date);
+            let driven = ran
+                .iter()
+                .filter(|ran| ran.trip.as_ref() == Some(&key.0) && ran.key.1 == key.1)
+                .map(|ran| ran.span)
+                .collect::<Vec<_>>();
+            VehicleDayTrip {
+                service_date: found.service_date,
+                realtime_id: found.trip.realtime_id.clone(),
+                driven: span_of(&driven),
+                current: driven.iter().any(|span| is_current(span)),
+                planned: planned.contains(&key),
+                trip: Some(found.trip),
+                route: Some(found.route),
+                origin: found.origin,
+                destination: found.destination,
+                departure: found.departure,
+                arrival: found.arrival,
+                departure_seconds: found.departure_seconds,
+                arrival_seconds: found.arrival_seconds,
+            }
+        })
+        .collect();
+    // Runs not in the schedule (extra vehicles, for instance).
+    for ran in ran.iter().filter(|ran| ran.trip.is_none()) {
+        day.push(VehicleDayTrip {
+            service_date: ran.key.1,
+            realtime_id: Some(ran.key.0.clone()),
+            trip: None,
+            route: None,
+            origin: None,
+            destination: None,
+            departure: None,
+            arrival: None,
+            departure_seconds: None,
+            arrival_seconds: None,
+            driven: span_of(&[ran.span]),
+            planned: false,
+            current: is_current(ran.span),
+        });
+    }
+    day.sort_by_key(|trip| {
+        trip.departure
+            .or(trip.driven.map(|driven| driven.first_report))
+    });
+    Ok(day)
+}
+
+/// The first and last report over a trip's runs.
+fn span_of(spans: &[&RunSpan]) -> Option<DrivenSpan> {
+    Some(DrivenSpan {
+        first_report: spans.iter().map(|span| span.from).min()?,
+        last_report: spans.iter().map(|span| span.until).max()?,
+    })
 }
 
 pub(crate) async fn status(State(state): super::State) -> Json<RealtimeStatus> {

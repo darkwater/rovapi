@@ -34,6 +34,20 @@ const ROUTE_JOIN: &str = "LEFT JOIN agencies AS a ON a.id = r.agency_id";
 /// A scheduled trip run: the trip, its route and its final stop.
 pub type ScheduledRun = (TripSummary, RouteSummary, Option<StopRef>);
 
+/// A trip on a service date, with when and between where it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DayTrip {
+    pub service_date: Date,
+    pub trip: TripSummary,
+    pub route: RouteSummary,
+    pub origin: Option<StopRef>,
+    pub destination: Option<StopRef>,
+    pub departure: Option<Timestamp>,
+    pub arrival: Option<Timestamp>,
+    pub departure_seconds: Option<u32>,
+    pub arrival_seconds: Option<u32>,
+}
+
 /// A referenced entity that does not exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotFound(pub &'static str);
@@ -843,6 +857,78 @@ impl SqliteStore {
                 (realtime_id.clone(), *date),
                 (trip, routes.get(self, route_id)?, destination),
             );
+        }
+        Ok(found)
+    }
+
+    /// The trips in the same block as `trip` (its vehicle's planned work)
+    /// that run on `date`, by first departure; just `trip` itself when its
+    /// operator publishes no blocks.
+    pub fn block_trips(&self, trip: &str, date: Date) -> Result<Vec<String>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT other.source_id
+             FROM trips AS t
+             JOIN trips AS other ON other.block_id = t.block_id
+             JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = other.service_id
+             WHERE t.source_id = ?1 AND t.block_id IS NOT NULL
+             ORDER BY other.first_departure, other.source_id",
+        )?;
+        let trips = statement
+            .query_map(params![trip, service_day::compact(date)], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(trips)
+    }
+
+    /// Trips by ID on their service dates, with times and end stops. Unknown
+    /// trips are left out.
+    pub fn day_trips(&self, trips: &[(String, Date)]) -> Result<Vec<DayTrip>, StorageError> {
+        let timezone = self.timezone()?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
+                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed,
+                    t.route_id, t.first_sequence, t.last_sequence,
+                    t.first_departure, t.last_arrival
+             FROM trips AS t WHERE t.source_id = ?1",
+        )?;
+        let mut routes = RouteCache::default();
+        let mut found = Vec::with_capacity(trips.len());
+        for (source_id, date) in trips {
+            let Some((id, trip, route_id, first, last, departure, arrival)) = statement
+                .query_row([source_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        map_trip_summary(row, 1)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, Option<u32>>(10)?,
+                        row.get::<_, Option<u32>>(11)?,
+                        row.get::<_, Option<u32>>(12)?,
+                        row.get::<_, Option<u32>>(13)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let at = |seconds: Option<u32>| {
+                seconds.map(|seconds| service_day::timestamp(*date, seconds, &timezone))
+            };
+            found.push(DayTrip {
+                service_date: *date,
+                trip,
+                route: routes.get(self, route_id)?,
+                origin: first
+                    .map(|first| self.stop_ref_at(id, first))
+                    .transpose()?
+                    .flatten(),
+                destination: last
+                    .map(|last| self.stop_ref_at(id, last))
+                    .transpose()?
+                    .flatten(),
+                departure: at(departure),
+                arrival: at(arrival),
+                departure_seconds: departure,
+                arrival_seconds: arrival,
+            });
         }
         Ok(found)
     }

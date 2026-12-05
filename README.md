@@ -156,6 +156,7 @@ publications; to remember a trip run, use its `realtime_id` and service date.
 | `GET /vehicles/in-rect?min_lat=&min_lon=&max_lat=&max_lon=` | Live vehicles in a map viewport, with their trip and route |
 | `GET /vehicles/live` (WebSocket) | Vehicle positions pushed as they are received; see below |
 | `GET /vehicles/{operator}:{number}` | One live vehicle |
+| `GET /vehicles/{operator}:{number}/trips` | The vehicle's day: trips it ran (from its reports, six hours) and those its operator's block plans for it |
 | `GET /realtime` | Realtime feed status per operator |
 | `GET /alerts` | Operator messages to travellers in effect, with the stops they apply to |
 

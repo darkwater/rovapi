@@ -617,6 +617,33 @@ async fn realtime_reports_merge_into_departures_trips_and_vehicles() {
     assert_eq!(vehicle_trip.trip.as_ref().unwrap().id, "trip-day");
     assert_eq!(vehicle_trip.destination.as_ref().unwrap().id, "bus-north");
     let single: Vehicle = json(&app, "/vehicles/EX:4321").await;
+
+    // Its day: the trip it is on, and the rest of its block as planned.
+    let day: rovapi_models::VehicleDay = json(&app, "/vehicles/EX:4321/trips").await;
+    let trips: Vec<_> = day
+        .trips
+        .iter()
+        .map(|trip| {
+            (
+                trip.trip.as_ref().map(|trip| trip.id.as_str()),
+                trip.planned,
+                trip.driven.is_some(),
+                trip.current,
+            )
+        })
+        .collect();
+    assert_eq!(
+        trips,
+        // By departure: 01:30, 08:00, then 25:10 (after midnight).
+        [
+            (Some("trip-night"), true, false, false),
+            (Some("trip-day"), true, true, true),
+            (Some("trip-late"), true, false, false),
+        ]
+    );
+    assert_eq!(day.trips[1].destination.as_ref().unwrap().name, "Noordlaan");
+    let (status, _) = get(&app, "/vehicles/EX:9999/trips").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(single.trip.unwrap().realtime_id, "EX:8:100");
     assert_eq!(single.id, "EX:4321");
     let (status, _) = get(&app, "/vehicles/EX:9999").await;
