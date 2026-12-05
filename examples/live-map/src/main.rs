@@ -241,6 +241,8 @@ impl eframe::App for LiveMap {
             &mut self.memory,
             lat_lon(START.0, START.1),
         )
+        // The wheel zooms, as on most web maps; dragging pans.
+        .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
             tracks.paint(ui, response, projector);
             viewport(projector)
