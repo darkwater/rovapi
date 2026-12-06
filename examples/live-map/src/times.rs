@@ -3,6 +3,7 @@
 //! red, early blue.
 
 use eframe::egui::Color32;
+use rovapi_models::Timestamp;
 
 pub const LATE: Color32 = Color32::from_rgb(0xf0, 0x84, 0x6c);
 pub const EARLY: Color32 = Color32::from_rgb(0x6c, 0xa8, 0xf0);
@@ -65,7 +66,7 @@ impl Format {
             if self.seconds {
                 delay
             } else {
-                (delay as f64 / 60.0).round() as i64 * 60
+                whole_minutes(delay) * 60
             }
         });
         let colour = delay
@@ -105,9 +106,9 @@ impl Format {
         }
     }
 
-    /// Seconds into a service day as a clock time, past midnight wrapping
-    /// round.
-    fn clock(self, seconds: i64) -> String {
+    /// Seconds into a service day as a plain clock time, with seconds or
+    /// not, past midnight wrapping round.
+    pub fn clock(self, seconds: i64) -> String {
         let hours = seconds.div_euclid(3600).rem_euclid(24);
         let minutes = seconds.div_euclid(60).rem_euclid(60);
         if self.seconds {
@@ -115,6 +116,32 @@ impl Format {
         } else {
             format!("{hours:02}:{minutes:02}")
         }
+    }
+}
+
+/// Seconds rounded to the nearest whole minute.
+pub fn whole_minutes(seconds: i64) -> i64 {
+    (seconds as f64 / 60.0).round() as i64
+}
+
+/// A delay in words: "on time", "3 min late", "1 min early".
+pub fn delay_words(seconds: Option<i32>) -> String {
+    let Some(seconds) = seconds else {
+        return "unknown".to_owned();
+    };
+    match whole_minutes(i64::from(seconds)) {
+        0 => "on time".to_owned(),
+        minutes @ 1.. => format!("{minutes} min late"),
+        minutes => format!("{} min early", -minutes),
+    }
+}
+
+/// How long ago `at` was: "12 s ago", "3 min ago".
+pub fn ago(at: Timestamp) -> String {
+    let age = Timestamp::now().duration_since(at).as_secs().max(0);
+    match age {
+        0..60 => format!("{age} s ago"),
+        _ => format!("{} min ago", age / 60),
     }
 }
 
@@ -187,5 +214,13 @@ mod tests {
         );
         // Past midnight in the service day.
         assert_eq!(Format::default().clock(25 * 3600 + 5 * 60), "01:05");
+    }
+
+    #[test]
+    fn delays_read_naturally() {
+        assert_eq!(delay_words(None), "unknown");
+        assert_eq!(delay_words(Some(20)), "on time");
+        assert_eq!(delay_words(Some(150)), "3 min late");
+        assert_eq!(delay_words(Some(-60)), "1 min early");
     }
 }

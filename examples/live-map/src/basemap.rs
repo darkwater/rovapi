@@ -2,7 +2,7 @@
 //! OpenStreetMap data.
 //!
 //! Vehicle colours are adjusted to stand out on this dark map; a light map
-//! needs the opposite adjustment (see `tracks::MIN_INTENSITY`).
+//! needs the opposite adjustment (see `look::MIN_INTENSITY`).
 //!
 //! CARTO wants a (free) key; without one every tile says so. A browser key
 //! is public anyway, so it lives here; `CARTO_API_KEY` at build time

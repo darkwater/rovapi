@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use eframe::egui::{self, Color32, Mesh, Pos2, Response, RichText, Stroke, Ui};
-use rovapi_models::{LiveMessage, LivePosition, Mode, Timestamp, VehicleId};
+use eframe::egui::{self, Color32, Mesh, Pos2, Response, Stroke, Ui};
+use rovapi_models::{LiveMessage, LivePosition, Timestamp, VehicleId};
+
+use crate::look;
 use walkers::{Projector, lat_lon};
 
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
@@ -16,67 +18,6 @@ const TAP_RADIUS: f32 = 64.0;
 /// are skipped: tiny segments (roundabouts, seen from afar) overlap at
 /// their joins and show as bright specks.
 pub const MIN_SPACING_PIXELS: f32 = 2.0;
-
-/// The least intensity (0 black, 1 white) a vehicle is drawn with. Some
-/// line colours, night buses' especially, are black or navy and vanish on
-/// the dark map; they are lifted towards white until they reach this.
-///
-/// NOTE: this is tuned for the dark basemap (see `basemap`). When a light
-/// map is added, flip it into a maximum for that map, darkening colours
-/// that are too close to white.
-const MIN_INTENSITY: f32 = 0.3;
-
-/// `colour`, lightened just enough to stand out on the dark map.
-fn legible(colour: Color32) -> Color32 {
-    let intensity = colour.intensity();
-    if intensity >= MIN_INTENSITY {
-        return colour;
-    }
-    // Intensity is linear in the gamma-space mix with white.
-    let mix = (MIN_INTENSITY - intensity) / (1.0 - intensity);
-    colour.lerp_to_gamma(Color32::WHITE, mix)
-}
-
-/// The colour of a vehicle: its line's colour when the operator publishes
-/// one, otherwise a muted colour for its mode, so the two are not confused.
-fn colour(vehicle: &LivePosition) -> Color32 {
-    if let Some(colour) = vehicle.color.as_deref().and_then(parse_hex) {
-        return legible(colour);
-    }
-    match vehicle.mode {
-        Some(Mode::Bus | Mode::Trolleybus) => Color32::from_rgb(0x7d, 0x8a, 0xa3),
-        Some(Mode::Tram | Mode::CableTram) => Color32::from_rgb(0xa8, 0x7f, 0x86),
-        Some(Mode::Metro | Mode::Monorail) => Color32::from_rgb(0x94, 0x88, 0xad),
-        Some(Mode::Rail) => Color32::from_rgb(0xb0, 0xa0, 0x7a),
-        Some(Mode::Ferry) => Color32::from_rgb(0x7a, 0x9f, 0xa6),
-        // Runs that are not in the schedule, and rarer modes.
-        _ => Color32::from_rgb(0x8c, 0x8c, 0x8c),
-    }
-}
-
-/// `RRGGBB`, as GTFS route colours are written.
-fn parse_hex(hex: &str) -> Option<Color32> {
-    let value = u32::from_str_radix(hex, 16)
-        .ok()
-        .filter(|_| hex.len() == 6)?;
-    let [_, red, green, blue] = value.to_be_bytes();
-    Some(Color32::from_rgb(red, green, blue))
-}
-
-fn mode_name(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Bus => "Bus",
-        Mode::Trolleybus => "Trolleybus",
-        Mode::Tram | Mode::CableTram => "Tram",
-        Mode::Metro => "Metro",
-        Mode::Rail => "Train",
-        Mode::Ferry => "Ferry",
-        Mode::Monorail => "Monorail",
-        Mode::AerialLift => "Cable car",
-        Mode::Funicular => "Funicular",
-        Mode::Other => "Vehicle",
-    }
-}
 
 /// How paths and vehicles are drawn; adjustable in the debug window.
 #[derive(Clone, Debug, PartialEq)]
@@ -267,7 +208,7 @@ impl Tracks {
         let mut nearest: Option<(f32, egui::Pos2, &Track)> = None;
         let mut path = Vec::with_capacity(settings.points + 1);
         for track in self.tracks.values() {
-            let colour = colour(&track.latest);
+            let colour = look::colour(&track.latest);
             let screen: Vec<_> = track
                 .points
                 .iter()
@@ -343,7 +284,7 @@ impl Tracks {
         ));
         egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, dot)
             .gap(settings.dot_radius + 6.0)
-            .show(|ui| describe(ui, &track.latest));
+            .show(|ui| look::describe(ui, &track.latest));
         painted
     }
 }
@@ -461,51 +402,9 @@ fn extend(points: &mut VecDeque<Point>, point: Point, limit: usize) {
     }
 }
 
-/// What riders would call the vehicle: "Bus 12", "Intercity 583".
-pub fn title(vehicle: &LivePosition) -> String {
-    let number = vehicle.id.number();
-    match (vehicle.mode, vehicle.line.as_deref()) {
-        // Train "lines" are the service, such as Intercity; add the number.
-        (Some(Mode::Rail), Some(service)) => format!("{service} {number}"),
-        (Some(Mode::Rail), None) => format!("Train {number}"),
-        (Some(mode), Some(line)) => format!("{} {line}", mode_name(mode)),
-        (Some(mode), None) => mode_name(mode).to_owned(),
-        (None, _) => "Not on a scheduled trip".to_owned(),
-    }
-}
-
-/// Background and text colours for a badge with the vehicle's line.
-pub fn badge_colours(vehicle: &LivePosition) -> (Color32, Color32) {
-    let background = colour(vehicle);
-    let text = if background.intensity() > 0.5 {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    };
-    (background, text)
-}
-
-fn describe(ui: &mut Ui, vehicle: &LivePosition) {
-    let (operator, number) = (vehicle.id.operator().unwrap_or(""), vehicle.id.number());
-    ui.label(RichText::new(title(vehicle)).strong());
-    if vehicle.mode == Some(Mode::Rail) {
-        ui.label(operator);
-    } else {
-        ui.label(format!("{operator} · vehicle {number}"));
-    }
-    let age = Timestamp::now()
-        .duration_since(vehicle.observed_at)
-        .as_secs()
-        .max(0);
-    ui.label(match age {
-        0..60 => format!("Reported {age} s ago"),
-        _ => format!("Reported {} min ago", age / 60),
-    });
-}
-
 #[cfg(test)]
 mod tests {
-    use rovapi_models::Waypoint;
+    use rovapi_models::{Mode, Waypoint};
 
     use super::*;
 
@@ -569,17 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn line_colours_come_first_then_muted_mode_colours() {
-        let mut vehicle = at("A:1", 52.0, 5.0);
-        assert_eq!(colour(&vehicle), Color32::from_rgb(0x7d, 0x8a, 0xa3));
-        vehicle.color = Some("FF0010".to_owned());
-        assert_eq!(colour(&vehicle), Color32::from_rgb(0xff, 0x00, 0x10));
-        vehicle.color = Some("nonsense".to_owned());
-        assert_eq!(colour(&vehicle), Color32::from_rgb(0x7d, 0x8a, 0xa3));
-        assert_eq!(parse_hex("12345"), None);
-    }
-
-    #[test]
     fn server_trails_replace_the_path() {
         let mut tracks = Tracks::default();
         tracks.apply(LiveMessage::Update {
@@ -596,17 +484,6 @@ mod tests {
             track(&tracks, "A:1"),
             [(52.001, 5.0), (52.002, 5.0), (52.003, 5.0)]
         );
-    }
-
-    #[test]
-    fn dark_line_colours_are_lifted_and_others_kept() {
-        let navy = Color32::from_rgb(0x00, 0x33, 0x66);
-        let lifted = legible(navy);
-        assert!(lifted.intensity() >= MIN_INTENSITY - 0.01);
-        assert!(lifted.b() > lifted.r(), "keeps its hue: {lifted:?}");
-        assert!(legible(Color32::BLACK).intensity() >= MIN_INTENSITY - 0.01);
-        let red = Color32::from_rgb(0xed, 0x19, 0x44);
-        assert_eq!(legible(red), red);
     }
 
     #[test]

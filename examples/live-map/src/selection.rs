@@ -5,11 +5,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::{self, RichText};
 use rovapi_models::{
-    CallStatus, Date, LivePosition, Mode, StopCall, Timestamp, TripDetails, TripId, Vehicle,
-    VehicleActivity, VehicleDay, VehicleId,
+    CallStatus, Date, LivePosition, StopCall, TripDetails, TripId, Vehicle, VehicleActivity,
+    VehicleDay, VehicleId,
 };
 
-use crate::{api, times, tracks};
+use crate::{
+    api,
+    look::{self, VehicleLook},
+    times,
+};
 
 /// Seconds between refreshing the details while selected.
 const REFRESH_SECONDS: f64 = 15.0;
@@ -156,16 +160,21 @@ impl Selection {
         egui::Sides::new().shrink_left().truncate().show(
             ui,
             |ui| {
-                if let Some(live) = live {
-                    let (background, text) = tracks::badge_colours(live);
-                    let label = live.line.as_deref().unwrap_or("?");
-                    egui::Frame::new()
-                        .fill(background)
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| ui.label(RichText::new(label).strong().color(text)));
-                }
-                let title = live.map_or_else(|| self.id.to_string(), tracks::title);
+                let title = match live {
+                    Some(live) => {
+                        let look = VehicleLook::of(live);
+                        let label = live.line.as_deref().unwrap_or("?");
+                        egui::Frame::new()
+                            .fill(look.colour)
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(label).strong().color(look.text))
+                            });
+                        look.title
+                    }
+                    None => self.id.to_string(),
+                };
                 ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
             },
             |ui| {
@@ -335,17 +344,13 @@ fn day_trips(
     times: times::Format,
 ) {
     ui.label(RichText::new("Trips of this vehicle").weak());
-    let plain = times::Format {
-        style: times::Style::Planned,
-        ..times
-    };
     let rows: Vec<_> = day
         .trips
         .iter()
         .map(|trip| {
             let time = trip
                 .departure_seconds
-                .map(|seconds| plain.show(i64::from(seconds), None).time.0)
+                .map(|seconds| times.clock(i64::from(seconds)))
                 .unwrap_or_default();
             let line = trip
                 .route
@@ -428,16 +433,9 @@ fn call_time(call: &StopCall) -> Option<(i64, Option<i64>)> {
 fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
     let mut rows = Vec::new();
     let mut row = |label: &'static str, value: String| rows.push((label, value));
-    row("Delay", delay(vehicle.delay_seconds));
+    row("Delay", times::delay_words(vehicle.delay_seconds));
     row("Status", activity(vehicle.activity).to_owned());
-    let age = Timestamp::now()
-        .duration_since(vehicle.observed_at)
-        .as_secs()
-        .max(0);
-    let reported = match age {
-        0..60 => format!("{age} s ago"),
-        _ => format!("{} min ago", age / 60),
-    };
+    let reported = times::ago(vehicle.observed_at);
     row(
         "Last report",
         if vehicle.stale {
@@ -458,11 +456,11 @@ fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
                 .map_or(agency.to_string(), |(_, brand)| brand.to_owned())
         });
     row("Operator", operator);
-    if trip
+    let mode = trip
         .and_then(|trip| trip.route.as_ref())
-        .is_none_or(|route| route.mode != Mode::Rail)
-    {
-        row("Vehicle", vehicle.number.to_string());
+        .map(|route| route.mode);
+    if let Some(number) = look::vehicle_number(mode, vehicle.number) {
+        row("Vehicle", number.to_string());
     }
     let width = rows
         .iter()
@@ -476,18 +474,6 @@ fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
             });
             ui.add(egui::Label::new(value).truncate());
         });
-    }
-}
-
-fn delay(seconds: Option<i32>) -> String {
-    let Some(seconds) = seconds else {
-        return "unknown".to_owned();
-    };
-    let minutes = (f64::from(seconds) / 60.0).round() as i64;
-    match minutes {
-        0 => "on time".to_owned(),
-        1.. => format!("{minutes} min late"),
-        _ => format!("{} min early", -minutes),
     }
 }
 
@@ -529,13 +515,5 @@ mod tests {
             .clear();
         // The header and a loading spinner, nowhere near the screen's height.
         assert!(height < 120.0, "panel content is {height} high");
-    }
-
-    #[test]
-    fn delays_read_naturally() {
-        assert_eq!(delay(None), "unknown");
-        assert_eq!(delay(Some(20)), "on time");
-        assert_eq!(delay(Some(150)), "3 min late");
-        assert_eq!(delay(Some(-60)), "1 min early");
     }
 }

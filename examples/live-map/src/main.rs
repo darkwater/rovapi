@@ -18,6 +18,7 @@
 mod api;
 mod basemap;
 mod debug;
+mod look;
 mod route;
 mod selection;
 mod times;
@@ -380,7 +381,7 @@ impl eframe::App for LiveMap {
             .selection
             .as_ref()
             .and_then(Selection::live)
-            .map_or(egui::Color32::GRAY, |live| tracks::badge_colours(live).0);
+            .map_or(egui::Color32::GRAY, look::colour);
 
         let tracks = &self.tracks;
         let selected = self.selection.as_ref().map(|selection| &selection.id);
