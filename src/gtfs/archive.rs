@@ -12,13 +12,44 @@ use super::{
     TrainNumber, Transfer, Trip,
 };
 
-const REQUIRED_FILES: &[&str] = &[
-    "agency.txt",
-    "routes.txt",
-    "stops.txt",
-    "stop_times.txt",
-    "trips.txt",
-];
+/// A GTFS file and the record type of its rows.
+pub trait GtfsFile: DeserializeOwned {
+    const NAME: &'static str;
+    /// Whether every feed must contain the file. A feed also needs
+    /// calendar.txt or calendar_dates.txt, though neither on its own.
+    const REQUIRED: bool;
+}
+
+/// Implements [`GtfsFile`] for each record type and lists the required
+/// files, so the two cannot disagree.
+macro_rules! gtfs_files {
+    ($($record:ty => $name:literal, $required:literal;)*) => {
+        $(
+            impl GtfsFile for $record {
+                const NAME: &'static str = $name;
+                const REQUIRED: bool = $required;
+            }
+        )*
+
+        const FILES: &[(&str, bool)] = &[$(($name, $required)),*];
+    };
+}
+
+gtfs_files! {
+    Agency => "agency.txt", true;
+    Route => "routes.txt", true;
+    Stop => "stops.txt", true;
+    StopTime => "stop_times.txt", true;
+    Trip => "trips.txt", true;
+    Calendar => "calendar.txt", false;
+    CalendarDate => "calendar_dates.txt", false;
+    ShapePoint => "shapes.txt", false;
+    Transfer => "transfers.txt", false;
+    FeedInfo => "feed_info.txt", false;
+    // ROVAPI extensions.
+    StopCode => "stop_codes.txt", false;
+    TrainNumber => "train_numbers.txt", false;
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ImportLimits {
@@ -69,117 +100,33 @@ impl<R: Read + Seek> GtfsArchive<R> {
         Ok(Self { archive, files })
     }
 
-    pub fn visit_agencies<E>(
+    /// Streams the records of `T`'s file to `visitor`, returning how many
+    /// there were. An optional file that is absent has no records.
+    pub fn visit<T: GtfsFile, E: From<GtfsError>>(
         &mut self,
-        visitor: impl FnMut(Agency) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_file("agency.txt", visitor)
-    }
-
-    pub fn visit_stops<E>(&mut self, visitor: impl FnMut(Stop) -> Result<(), E>) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_file("stops.txt", visitor)
-    }
-
-    pub fn visit_routes<E>(&mut self, visitor: impl FnMut(Route) -> Result<(), E>) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_file("routes.txt", visitor)
-    }
-
-    pub fn visit_trips<E>(&mut self, visitor: impl FnMut(Trip) -> Result<(), E>) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_file("trips.txt", visitor)
-    }
-
-    pub fn visit_stop_times<E>(
-        &mut self,
-        visitor: impl FnMut(StopTime) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_file("stop_times.txt", visitor)
-    }
-
-    pub fn visit_calendars<E>(
-        &mut self,
-        visitor: impl FnMut(Calendar) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_optional_file("calendar.txt", visitor)
-    }
-
-    pub fn visit_calendar_dates<E>(
-        &mut self,
-        visitor: impl FnMut(CalendarDate) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_optional_file("calendar_dates.txt", visitor)
-    }
-
-    pub fn visit_shape_points<E>(
-        &mut self,
-        visitor: impl FnMut(ShapePoint) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_optional_file("shapes.txt", visitor)
-    }
-
-    pub fn visit_transfers<E>(
-        &mut self,
-        visitor: impl FnMut(Transfer) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_optional_file("transfers.txt", visitor)
-    }
-
-    /// ROVAPI extension: operator stop codes (`stop_id,data_owner,user_stop_code`).
-    pub fn visit_stop_codes<E>(
-        &mut self,
-        visitor: impl FnMut(StopCode) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_optional_file("stop_codes.txt", visitor)
-    }
-
-    /// ROVAPI extension: train numbers per stop range of a trip.
-    pub fn visit_train_numbers<E>(
-        &mut self,
-        visitor: impl FnMut(TrainNumber) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_optional_file("train_numbers.txt", visitor)
-    }
-
-    pub fn visit_feed_info<E>(
-        &mut self,
-        visitor: impl FnMut(FeedInfo) -> Result<(), E>,
-    ) -> Result<u64, E>
-    where
-        E: From<GtfsError>,
-    {
-        self.visit_optional_file("feed_info.txt", visitor)
+        mut visitor: impl FnMut(T) -> Result<(), E>,
+    ) -> Result<u64, E> {
+        if !T::REQUIRED && !self.files.contains(T::NAME) {
+            return Ok(0);
+        }
+        let file = self
+            .archive
+            .by_name(T::NAME)
+            .map_err(GtfsError::from)
+            .map_err(E::from)?;
+        let mut csv = csv::ReaderBuilder::new().flexible(true).from_reader(file);
+        let mut count = 0;
+        for row in csv.deserialize() {
+            let record = row
+                .map_err(|error| GtfsError::Csv {
+                    file: T::NAME.to_owned(),
+                    error,
+                })
+                .map_err(E::from)?;
+            visitor(record)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub(crate) fn file_has_records(&mut self, name: &str) -> Result<bool, GtfsError> {
@@ -197,43 +144,6 @@ impl<R: Read + Seek> GtfsArchive<R> {
                 error,
             })?;
         Ok(first.is_some())
-    }
-
-    fn visit_optional_file<T: DeserializeOwned, E: From<GtfsError>>(
-        &mut self,
-        name: &'static str,
-        visitor: impl FnMut(T) -> Result<(), E>,
-    ) -> Result<u64, E> {
-        if self.files.contains(name) {
-            self.visit_file(name, visitor)
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn visit_file<T: DeserializeOwned, E: From<GtfsError>>(
-        &mut self,
-        name: &'static str,
-        mut visitor: impl FnMut(T) -> Result<(), E>,
-    ) -> Result<u64, E> {
-        let file = self
-            .archive
-            .by_name(name)
-            .map_err(GtfsError::from)
-            .map_err(E::from)?;
-        let mut csv = csv::ReaderBuilder::new().flexible(true).from_reader(file);
-        let mut count = 0;
-        for row in csv.deserialize() {
-            let record = row
-                .map_err(|error| GtfsError::Csv {
-                    file: name.to_owned(),
-                    error,
-                })
-                .map_err(E::from)?;
-            visitor(record)?;
-            count += 1;
-        }
-        Ok(count)
     }
 }
 
@@ -267,12 +177,12 @@ fn validate_archive<R: Read + Seek>(
         }
     }
 
-    for &required in REQUIRED_FILES {
-        if !names.contains(required) {
-            return Err(GtfsError::MissingFile(required));
+    for &(name, required) in FILES {
+        if required && !names.contains(name) {
+            return Err(GtfsError::MissingFile(name));
         }
     }
-    if !names.contains("calendar.txt") && !names.contains("calendar_dates.txt") {
+    if !names.contains(Calendar::NAME) && !names.contains(CalendarDate::NAME) {
         return Err(GtfsError::MissingFile("calendar.txt or calendar_dates.txt"));
     }
     Ok(names)
@@ -370,7 +280,7 @@ mod tests {
         let mut records = Vec::new();
 
         let count = gtfs
-            .visit_stop_times(|record| {
+            .visit(|record: StopTime| {
                 records.push(record);
                 Ok::<_, GtfsError>(())
             })

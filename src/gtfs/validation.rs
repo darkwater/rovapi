@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
-use super::{GtfsArchive, GtfsError};
+use super::{
+    Agency, Calendar, CalendarDate, FeedInfo, GtfsArchive, GtfsError, Route, ShapePoint, Stop,
+    StopTime, Transfer, Trip,
+};
 
 const MAX_REPORTED_ISSUES: usize = 100;
 
@@ -68,7 +71,7 @@ pub fn validate<R: Read + Seek>(
                 .to_owned(),
         );
     }
-    report.counts.feed_info = archive.visit_feed_info(|feed| {
+    report.counts.feed_info = archive.visit(|feed: FeedInfo| {
         if feed.feed_publisher_name.is_empty()
             || feed.feed_publisher_url.is_empty()
             || feed.feed_lang.is_empty()
@@ -101,7 +104,7 @@ pub fn validate<R: Read + Seek>(
     }
 
     let mut agency_ids = HashSet::new();
-    report.counts.agencies = archive.visit_agencies(|agency| {
+    report.counts.agencies = archive.visit(|agency: Agency| {
         if agency.agency_name.is_empty()
             || agency.agency_url.is_empty()
             || agency.agency_timezone.is_empty()
@@ -137,7 +140,7 @@ pub fn validate<R: Read + Seek>(
 
     let mut stop_ids = HashSet::new();
     let mut stop_hierarchy = HashMap::new();
-    report.counts.stops = archive.visit_stops(|stop| {
+    report.counts.stops = archive.visit(|stop: Stop| {
         let stop_id = stop.stop_id.clone();
         if stop_id.is_empty() {
             report.issue(
@@ -243,7 +246,7 @@ pub fn validate<R: Read + Seek>(
     }
 
     let mut route_ids = HashSet::new();
-    report.counts.routes = archive.visit_routes(|route| {
+    report.counts.routes = archive.visit(|route: Route| {
         if route.route_id.is_empty() {
             report.issue(
                 "missing_route_id",
@@ -282,7 +285,7 @@ pub fn validate<R: Read + Seek>(
     })?;
 
     let mut service_ids = HashSet::new();
-    report.counts.calendars = archive.visit_calendars(|calendar| {
+    report.counts.calendars = archive.visit(|calendar: Calendar| {
         if !service_ids.insert(calendar.service_id.clone()) {
             report.issue(
                 "duplicate_calendar",
@@ -308,7 +311,7 @@ pub fn validate<R: Read + Seek>(
     })?;
 
     let mut calendar_date_keys = HashSet::new();
-    report.counts.calendar_dates = archive.visit_calendar_dates(|exception| {
+    report.counts.calendar_dates = archive.visit(|exception: CalendarDate| {
         service_ids.insert(exception.service_id.clone());
         if !calendar_date_keys.insert((exception.service_id.clone(), exception.date)) {
             report.issue(
@@ -329,7 +332,7 @@ pub fn validate<R: Read + Seek>(
 
     let mut shape_ids = HashSet::new();
     let mut last_shape_sequence = HashMap::new();
-    report.counts.shape_points = archive.visit_shape_points(|point| {
+    report.counts.shape_points = archive.visit(|point: ShapePoint| {
         shape_ids.insert(point.shape_id.clone());
         if !(-90.0..=90.0).contains(&point.shape_pt_lat)
             || !(-180.0..=180.0).contains(&point.shape_pt_lon)
@@ -368,7 +371,7 @@ pub fn validate<R: Read + Seek>(
 
     let mut trip_ids = HashSet::new();
     let mut trip_routes = HashMap::new();
-    report.counts.trips = archive.visit_trips(|trip| {
+    report.counts.trips = archive.visit(|trip: Trip| {
         if trip.trip_id.is_empty() || trip.route_id.is_empty() || trip.service_id.is_empty() {
             report.issue(
                 "incomplete_trip",
@@ -416,7 +419,7 @@ pub fn validate<R: Read + Seek>(
     })?;
 
     let mut transfer_keys = HashSet::new();
-    report.counts.transfers = archive.visit_transfers(|transfer| {
+    report.counts.transfers = archive.visit(|transfer: Transfer| {
         let record = format!(
             "{}:{}:{}:{}:{}:{}",
             transfer.from_stop_id,
@@ -551,7 +554,7 @@ pub fn validate<R: Read + Seek>(
     })?;
 
     let mut last_sequence_by_trip = HashMap::new();
-    report.counts.stop_times = archive.visit_stop_times(|stop_time| {
+    report.counts.stop_times = archive.visit(|stop_time: StopTime| {
         let record = format!("{}:{}", stop_time.trip_id, stop_time.stop_sequence);
         if stop_time.trip_id.is_empty() || stop_time.stop_id.is_empty() {
             report.issue(

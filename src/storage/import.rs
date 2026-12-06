@@ -11,7 +11,10 @@ use super::{
     bearing::{Bearings, Shape},
 };
 use crate::geo::LatLon;
-use crate::gtfs::{GtfsArchive, GtfsDate, service_day, validate};
+use crate::gtfs::{
+    Agency, Calendar, CalendarDate, FeedInfo, GtfsArchive, GtfsDate, Route, ShapePoint, Stop,
+    StopCode, StopTime, TrainNumber, Transfer, Trip, service_day, validate,
+};
 
 /// Rows imported per GTFS file, plus derived counts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -146,7 +149,7 @@ impl Importer<'_> {
                 start_date, end_date, source_version, contact_email, contact_url
              ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        self.summary.feed_info = archive.visit_feed_info(|feed| {
+        self.summary.feed_info = archive.visit(|feed: FeedInfo| {
             statement.execute(params![
                 feed.feed_publisher_name,
                 feed.feed_publisher_url,
@@ -173,7 +176,7 @@ impl Importer<'_> {
         )?;
         let mut timezone = None;
         let agencies = &mut self.agencies;
-        self.summary.agencies = archive.visit_agencies(|agency| {
+        self.summary.agencies = archive.visit(|agency: Agency| {
             statement.execute(params![
                 agency.agency_id,
                 agency.agency_name,
@@ -206,7 +209,7 @@ impl Importer<'_> {
         )?;
         let mut parents = Vec::new();
         let stops = &mut self.stops;
-        self.summary.stops = archive.visit_stops(|stop| {
+        self.summary.stops = archive.visit(|stop: Stop| {
             // Some feeds use (0, 0) for "unknown"; nothing in this feed is there.
             let position = stop
                 .stop_lat
@@ -264,7 +267,7 @@ impl Importer<'_> {
             .flatten();
         let agencies = &self.agencies;
         let routes = &mut self.routes;
-        self.summary.routes = archive.visit_routes(|route| {
+        self.summary.routes = archive.visit(|route: Route| {
             let agency = match route.agency_id.as_str() {
                 "" => only_agency,
                 id => Some(lookup(agencies, "agency", id)?),
@@ -292,7 +295,7 @@ impl Importer<'_> {
         archive: &mut GtfsArchive<R>,
     ) -> Result<(), StorageError> {
         let mut dates: HashMap<String, BTreeSet<u32>> = HashMap::new();
-        self.summary.calendars = archive.visit_calendars(|calendar| {
+        self.summary.calendars = archive.visit(|calendar: Calendar| {
             let service_dates = calendar.dates().map(service_day::compact);
             dates
                 .entry(calendar.service_id)
@@ -300,7 +303,7 @@ impl Importer<'_> {
                 .extend(service_dates);
             Ok::<_, StorageError>(())
         })?;
-        self.summary.calendar_dates = archive.visit_calendar_dates(|exception| {
+        self.summary.calendar_dates = archive.visit(|exception: CalendarDate| {
             let entry = dates.entry(exception.service_id).or_default();
             let date = service_day::compact(exception.date.to_civil());
             if exception.exception_type == 1 {
@@ -338,7 +341,7 @@ impl Importer<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         let shapes = &mut self.shapes;
-        self.summary.shape_points = archive.visit_shape_points(|point| {
+        self.summary.shape_points = archive.visit(|point: ShapePoint| {
             let shape = match shapes.entry(point.shape_id) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
@@ -375,7 +378,7 @@ impl Importer<'_> {
             &mut self.services,
             &mut self.trips,
         );
-        self.summary.trips = archive.visit_trips(|trip| {
+        self.summary.trips = archive.visit(|trip: Trip| {
             // A service without any dates is valid GTFS; its trips never run.
             let service = match services.entry(trip.service_id) {
                 Entry::Occupied(entry) => *entry.get(),
@@ -419,7 +422,7 @@ impl Importer<'_> {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let (trips, stops) = (&self.trips, &self.stops);
-        self.summary.stop_times = archive.visit_stop_times(|stop_time| {
+        self.summary.stop_times = archive.visit(|stop_time: StopTime| {
             statement.execute(params![
                 lookup(trips, "trip", &stop_time.trip_id)?,
                 stop_time.stop_sequence,
@@ -449,7 +452,7 @@ impl Importer<'_> {
             "INSERT OR IGNORE INTO stop_codes(data_owner, user_stop_code, stop_id) VALUES (?1, ?2, ?3)",
         )?;
         let stops = &self.stops;
-        self.summary.stop_codes = archive.visit_stop_codes(|code| {
+        self.summary.stop_codes = archive.visit(|code: StopCode| {
             statement.execute(params![
                 code.data_owner,
                 code.user_stop_code,
@@ -469,7 +472,7 @@ impl Importer<'_> {
              VALUES (?1, ?2, ?3, ?4)",
         )?;
         let trips = &self.trips;
-        archive.visit_train_numbers(|number| {
+        archive.visit(|number: TrainNumber| {
             statement.execute(params![
                 lookup(trips, "trip", &number.trip_id)?,
                 number.train_number,
@@ -492,7 +495,7 @@ impl Importer<'_> {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let (stops, routes, trips) = (&self.stops, &self.routes, &self.trips);
-        self.summary.transfers = archive.visit_transfers(|transfer| {
+        self.summary.transfers = archive.visit(|transfer: Transfer| {
             statement.execute(params![
                 optional_lookup(stops, "stop", &transfer.from_stop_id)?,
                 optional_lookup(stops, "stop", &transfer.to_stop_id)?,

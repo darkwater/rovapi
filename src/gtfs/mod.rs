@@ -5,7 +5,7 @@ pub mod service_day;
 mod time;
 mod validation;
 
-pub use archive::{GtfsArchive, GtfsError, ImportLimits};
+pub use archive::{GtfsArchive, GtfsError, GtfsFile, ImportLimits};
 pub use date::{GtfsDate, ParseGtfsDateError};
 pub use records::{
     Agency, Calendar, CalendarDate, FeedInfo, Route, ShapePoint, Stop, StopCode, StopTime,
