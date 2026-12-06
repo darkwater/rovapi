@@ -1,14 +1,19 @@
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    io::{Read, Seek},
+};
 
 use super::{
     Agency, Calendar, CalendarDate, FeedInfo, GtfsArchive, GtfsError, Route, ShapePoint, Stop,
     StopTime, Transfer, Trip,
 };
+use crate::geo::LatLon;
 
 const MAX_REPORTED_ISSUES: usize = 100;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Rows per GTFS file.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FeedCounts {
     pub feed_info: u64,
     pub agencies: u64,
@@ -41,569 +46,688 @@ impl ValidationReport {
         self.issues.is_empty() && self.omitted_issue_count == 0
     }
 
-    fn issue(&mut self, code: &'static str, record: String, message: String) {
+    fn issue(&mut self, code: &'static str, record: impl Into<String>, message: impl Into<String>) {
         if self.issues.len() < MAX_REPORTED_ISSUES {
             self.issues.push(ValidationIssue {
                 code,
-                record,
-                message,
+                record: record.into(),
+                message: message.into(),
             });
         } else {
             self.omitted_issue_count += 1;
         }
     }
+
+    /// Adds `key` to `seen`, reporting `code` when it was there already.
+    fn check_unique<K: Eq + Hash>(
+        &mut self,
+        seen: &mut HashSet<K>,
+        key: K,
+        code: &'static str,
+        record: impl Into<String>,
+        message: &'static str,
+    ) {
+        if !seen.insert(key) {
+            self.issue(code, record, message);
+        }
+    }
 }
+
+/// A stop's place in the station hierarchy.
+struct StopPlace {
+    location_type: u8,
+    parent_station: String,
+}
+
+/// Every stop's place in the hierarchy, by stop_id.
+type StopIndex = HashMap<String, StopPlace>;
+
+/// Every trip's route_id, by trip_id.
+type TripIndex = HashMap<String, String>;
 
 /// Validates identity and reference invariants across the core GTFS files.
 ///
 /// This intentionally runs before persistence. It keeps identifiers and the
 /// latest stop sequence per trip in memory, but streams the potentially very
 /// large stop-times table one row at a time.
+///
+/// Each file is checked by its own step, which returns the index later
+/// steps check references against. The order is fixed so that the first
+/// [`MAX_REPORTED_ISSUES`] issues are always the same ones.
 pub fn validate<R: Read + Seek>(
     archive: &mut GtfsArchive<R>,
 ) -> Result<ValidationReport, GtfsError> {
-    let mut report = ValidationReport::default();
-    if archive.file_has_records("frequencies.txt")? {
-        report.issue(
-            "unsupported_frequencies",
-            "frequencies.txt".to_owned(),
-            "frequency-based service is not supported; importing it would omit departures"
-                .to_owned(),
-        );
-    }
-    report.counts.feed_info = archive.visit(|feed: FeedInfo| {
-        if feed.feed_publisher_name.is_empty()
-            || feed.feed_publisher_url.is_empty()
-            || feed.feed_lang.is_empty()
-        {
-            report.issue(
-                "incomplete_feed_info",
-                "feed_info.txt".to_owned(),
-                "feed_publisher_name, feed_publisher_url, and feed_lang are required".to_owned(),
+    let mut validator = Validator {
+        archive,
+        report: ValidationReport::default(),
+    };
+    validator.frequencies()?;
+    validator.feed_info()?;
+    let agencies = validator.agencies()?;
+    let stops = validator.stops()?;
+    validator.stop_hierarchy(&stops);
+    let routes = validator.routes(&agencies)?;
+    let services = validator.services()?;
+    let shapes = validator.shapes()?;
+    let trips = validator.trips(&routes, &services, &shapes)?;
+    validator.transfers(&stops, &routes, &trips)?;
+    validator.stop_times(&stops, &trips)?;
+    Ok(validator.report)
+}
+
+struct Validator<'a, R> {
+    archive: &'a mut GtfsArchive<R>,
+    report: ValidationReport,
+}
+
+impl<R: Read + Seek> Validator<'_, R> {
+    fn frequencies(&mut self) -> Result<(), GtfsError> {
+        if self.archive.file_has_records("frequencies.txt")? {
+            self.report.issue(
+                "unsupported_frequencies",
+                "frequencies.txt",
+                "frequency-based service is not supported; importing it would omit departures",
             );
         }
-        if feed
-            .feed_start_date
-            .zip(feed.feed_end_date)
-            .is_some_and(|(start, end)| start > end)
-        {
-            report.issue(
-                "invalid_feed_date_range",
-                "feed_info.txt".to_owned(),
-                "feed_start_date must not be after feed_end_date".to_owned(),
-            );
-        }
-        Ok::<_, GtfsError>(())
-    })?;
-    if report.counts.feed_info > 1 {
-        report.issue(
-            "multiple_feed_info_records",
-            "feed_info.txt".to_owned(),
-            "feed_info.txt must contain exactly one record".to_owned(),
-        );
+        Ok(())
     }
 
-    let mut agency_ids = HashSet::new();
-    report.counts.agencies = archive.visit(|agency: Agency| {
-        if agency.agency_name.is_empty()
-            || agency.agency_url.is_empty()
-            || agency.agency_timezone.is_empty()
-        {
-            report.issue(
-                "incomplete_agency",
-                agency.agency_id.clone(),
-                "agency_name, agency_url, and agency_timezone are required".to_owned(),
-            );
-        }
-        if !agency_ids.insert(agency.agency_id.clone()) {
-            report.issue(
-                "duplicate_agency",
-                agency.agency_id,
-                "agency_id occurs more than once".to_owned(),
-            );
-        }
-        Ok::<_, GtfsError>(())
-    })?;
-    if agency_ids.is_empty() {
-        report.issue(
-            "missing_agency",
-            "agency.txt".to_owned(),
-            "at least one agency is required".to_owned(),
-        );
-    } else if agency_ids.len() > 1 && agency_ids.contains("") {
-        report.issue(
-            "missing_agency_id",
-            "agency.txt".to_owned(),
-            "agency_id is required when the feed contains multiple agencies".to_owned(),
-        );
-    }
-
-    let mut stop_ids = HashSet::new();
-    let mut stop_hierarchy = HashMap::new();
-    report.counts.stops = archive.visit(|stop: Stop| {
-        let stop_id = stop.stop_id.clone();
-        if stop_id.is_empty() {
-            report.issue(
-                "missing_stop_id",
-                "stops.txt".to_owned(),
-                "stop_id is required".to_owned(),
-            );
-        }
-        if !stop_ids.insert(stop_id.clone()) {
-            report.issue(
-                "duplicate_stop",
-                stop_id.clone(),
-                "stop_id occurs more than once".to_owned(),
-            );
-        }
-        stop_hierarchy
-            .entry(stop_id.clone())
-            .or_insert_with(|| (stop.location_type.unwrap_or(0), stop.parent_station.clone()));
-        match (stop.stop_lat, stop.stop_lon) {
-            (Some(latitude), Some(longitude))
-                if !(-90.0..=90.0).contains(&latitude)
-                    || !(-180.0..=180.0).contains(&longitude) =>
+    fn feed_info(&mut self) -> Result<(), GtfsError> {
+        let report = &mut self.report;
+        report.counts.feed_info = self.archive.visit(|feed: FeedInfo| {
+            if feed.feed_publisher_name.is_empty()
+                || feed.feed_publisher_url.is_empty()
+                || feed.feed_lang.is_empty()
             {
                 report.issue(
-                    "invalid_coordinates",
-                    stop_id,
-                    format!("coordinates are outside WGS84 bounds: {latitude}, {longitude}"),
+                    "incomplete_feed_info",
+                    "feed_info.txt",
+                    "feed_publisher_name, feed_publisher_url, and feed_lang are required",
                 );
             }
-            (Some(_), None) | (None, Some(_)) => report.issue(
-                "incomplete_coordinates",
-                stop_id,
-                "stop_lat and stop_lon must be supplied together".to_owned(),
-            ),
-            _ => {}
-        }
-        Ok::<_, GtfsError>(())
-    })?;
-
-    for (stop_id, (location_type, parent_id)) in &stop_hierarchy {
-        if *location_type > 4 {
+            if feed
+                .feed_start_date
+                .zip(feed.feed_end_date)
+                .is_some_and(|(start, end)| start > end)
+            {
+                report.issue(
+                    "invalid_feed_date_range",
+                    "feed_info.txt",
+                    "feed_start_date must not be after feed_end_date",
+                );
+            }
+            Ok::<_, GtfsError>(())
+        })?;
+        if report.counts.feed_info > 1 {
             report.issue(
-                "invalid_location_type",
-                stop_id.clone(),
-                format!("location_type {location_type} is not supported by GTFS"),
+                "multiple_feed_info_records",
+                "feed_info.txt",
+                "feed_info.txt must contain exactly one record",
             );
-            continue;
         }
+        Ok(())
+    }
 
+    /// Returns the agency_ids.
+    fn agencies(&mut self) -> Result<HashSet<String>, GtfsError> {
+        let report = &mut self.report;
+        let mut agency_ids = HashSet::new();
+        report.counts.agencies = self.archive.visit(|agency: Agency| {
+            if agency.agency_name.is_empty()
+                || agency.agency_url.is_empty()
+                || agency.agency_timezone.is_empty()
+            {
+                report.issue(
+                    "incomplete_agency",
+                    &agency.agency_id,
+                    "agency_name, agency_url, and agency_timezone are required",
+                );
+            }
+            report.check_unique(
+                &mut agency_ids,
+                agency.agency_id.clone(),
+                "duplicate_agency",
+                &agency.agency_id,
+                "agency_id occurs more than once",
+            );
+            Ok::<_, GtfsError>(())
+        })?;
+        if agency_ids.is_empty() {
+            report.issue(
+                "missing_agency",
+                "agency.txt",
+                "at least one agency is required",
+            );
+        } else if agency_ids.len() > 1 && agency_ids.contains("") {
+            report.issue(
+                "missing_agency_id",
+                "agency.txt",
+                "agency_id is required when the feed contains multiple agencies",
+            );
+        }
+        Ok(agency_ids)
+    }
+
+    fn stops(&mut self) -> Result<StopIndex, GtfsError> {
+        let report = &mut self.report;
+        let mut stop_ids = HashSet::new();
+        let mut stops = StopIndex::new();
+        report.counts.stops = self.archive.visit(|stop: Stop| {
+            if stop.stop_id.is_empty() {
+                report.issue("missing_stop_id", "stops.txt", "stop_id is required");
+            }
+            report.check_unique(
+                &mut stop_ids,
+                stop.stop_id.clone(),
+                "duplicate_stop",
+                &stop.stop_id,
+                "stop_id occurs more than once",
+            );
+            match (stop.stop_lat, stop.stop_lon) {
+                (Some(latitude), Some(longitude))
+                    if !LatLon::new(latitude, longitude).is_valid() =>
+                {
+                    report.issue(
+                        "invalid_coordinates",
+                        &stop.stop_id,
+                        format!("coordinates are outside WGS84 bounds: {latitude}, {longitude}"),
+                    );
+                }
+                (Some(_), None) | (None, Some(_)) => report.issue(
+                    "incomplete_coordinates",
+                    &stop.stop_id,
+                    "stop_lat and stop_lon must be supplied together",
+                ),
+                _ => {}
+            }
+            stops.entry(stop.stop_id).or_insert_with(|| StopPlace {
+                location_type: stop.location_type.unwrap_or(0),
+                parent_station: stop.parent_station,
+            });
+            Ok::<_, GtfsError>(())
+        })?;
+        Ok(stops)
+    }
+
+    fn stop_hierarchy(&mut self, stops: &StopIndex) {
+        for (stop_id, place) in stops {
+            self.check_parent_station(stops, stop_id, place);
+        }
+    }
+
+    fn check_parent_station(&mut self, stops: &StopIndex, stop_id: &str, place: &StopPlace) {
+        let report = &mut self.report;
+        let (location_type, parent_id) = (place.location_type, &place.parent_station);
         let required_parent_type = match location_type {
             0 => None,
             1 => {
                 if !parent_id.is_empty() {
                     report.issue(
                         "unexpected_parent_station",
-                        stop_id.clone(),
-                        "a station must not have a parent_station".to_owned(),
+                        stop_id,
+                        "a station must not have a parent_station",
                     );
                 }
-                continue;
+                return;
             }
             2 | 3 => Some(1),
             4 => Some(0),
-            _ => unreachable!(),
+            _ => {
+                report.issue(
+                    "invalid_location_type",
+                    stop_id,
+                    format!("location_type {location_type} is not supported by GTFS"),
+                );
+                return;
+            }
         };
 
         if parent_id.is_empty() {
             if required_parent_type.is_some() {
                 report.issue(
                     "missing_parent_station",
-                    stop_id.clone(),
-                    "this location_type requires parent_station".to_owned(),
+                    stop_id,
+                    "this location_type requires parent_station",
                 );
             }
-            continue;
+            return;
         }
         if parent_id == stop_id {
             report.issue(
                 "self_parent_station",
-                stop_id.clone(),
-                "a stop must not be its own parent_station".to_owned(),
+                stop_id,
+                "a stop must not be its own parent_station",
             );
-            continue;
+            return;
         }
-        let Some((parent_type, _)) = stop_hierarchy.get(parent_id) else {
+        let Some(parent) = stops.get(parent_id) else {
             report.issue(
                 "unknown_parent_station",
-                stop_id.clone(),
+                stop_id,
                 format!("parent_station {parent_id:?} does not exist"),
             );
-            continue;
+            return;
         };
         let expected_parent_type = required_parent_type.unwrap_or(1);
-        if *parent_type != expected_parent_type {
+        if parent.location_type != expected_parent_type {
             report.issue(
                 "invalid_parent_location_type",
-                stop_id.clone(),
+                stop_id,
                 format!(
-                    "parent_station {parent_id:?} has location_type {parent_type}; expected {expected_parent_type}"
+                    "parent_station {parent_id:?} has location_type {}; expected {expected_parent_type}",
+                    parent.location_type
                 ),
             );
         }
     }
 
-    let mut route_ids = HashSet::new();
-    report.counts.routes = archive.visit(|route: Route| {
-        if route.route_id.is_empty() {
-            report.issue(
-                "missing_route_id",
-                "routes.txt".to_owned(),
-                "route_id is required".to_owned(),
-            );
-        }
-        if route.route_short_name.is_empty() && route.route_long_name.is_empty() {
-            report.issue(
-                "missing_route_name",
+    /// Returns the route_ids.
+    fn routes(&mut self, agency_ids: &HashSet<String>) -> Result<HashSet<String>, GtfsError> {
+        let report = &mut self.report;
+        let mut route_ids = HashSet::new();
+        report.counts.routes = self.archive.visit(|route: Route| {
+            if route.route_id.is_empty() {
+                report.issue("missing_route_id", "routes.txt", "route_id is required");
+            }
+            if route.route_short_name.is_empty() && route.route_long_name.is_empty() {
+                report.issue(
+                    "missing_route_name",
+                    &route.route_id,
+                    "route_short_name or route_long_name is required",
+                );
+            }
+            report.check_unique(
+                &mut route_ids,
                 route.route_id.clone(),
-                "route_short_name or route_long_name is required".to_owned(),
-            );
-        }
-        if !route_ids.insert(route.route_id.clone()) {
-            report.issue(
                 "duplicate_route",
-                route.route_id.clone(),
-                "route_id occurs more than once".to_owned(),
+                &route.route_id,
+                "route_id occurs more than once",
             );
-        }
-        if route.agency_id.is_empty() && agency_ids.len() != 1 {
-            report.issue(
-                "missing_route_agency",
-                route.route_id,
-                "agency_id is required when the feed contains multiple agencies".to_owned(),
-            );
-        } else if !route.agency_id.is_empty() && !agency_ids.contains(&route.agency_id) {
-            report.issue(
-                "unknown_agency",
-                route.route_id,
-                format!("agency_id {:?} does not exist", route.agency_id),
-            );
-        }
-        Ok::<_, GtfsError>(())
-    })?;
+            if route.agency_id.is_empty() && agency_ids.len() != 1 {
+                report.issue(
+                    "missing_route_agency",
+                    route.route_id,
+                    "agency_id is required when the feed contains multiple agencies",
+                );
+            } else if !route.agency_id.is_empty() && !agency_ids.contains(&route.agency_id) {
+                report.issue(
+                    "unknown_agency",
+                    route.route_id,
+                    format!("agency_id {:?} does not exist", route.agency_id),
+                );
+            }
+            Ok::<_, GtfsError>(())
+        })?;
+        Ok(route_ids)
+    }
 
-    let mut service_ids = HashSet::new();
-    report.counts.calendars = archive.visit(|calendar: Calendar| {
-        if !service_ids.insert(calendar.service_id.clone()) {
-            report.issue(
+    /// Checks calendar.txt and calendar_dates.txt; returns the service_ids
+    /// either defines.
+    fn services(&mut self) -> Result<HashSet<String>, GtfsError> {
+        let report = &mut self.report;
+        let mut service_ids = HashSet::new();
+        report.counts.calendars = self.archive.visit(|calendar: Calendar| {
+            report.check_unique(
+                &mut service_ids,
+                calendar.service_id.clone(),
                 "duplicate_calendar",
-                calendar.service_id.clone(),
-                "service_id occurs more than once in calendar.txt".to_owned(),
+                &calendar.service_id,
+                "service_id occurs more than once in calendar.txt",
             );
-        }
-        if calendar.weekdays().iter().any(|&value| value > 1) {
-            report.issue(
-                "invalid_calendar_weekday",
-                calendar.service_id.clone(),
-                "weekday flags must be 0 or 1".to_owned(),
-            );
-        }
-        if calendar.start_date > calendar.end_date {
-            report.issue(
-                "invalid_calendar_range",
-                calendar.service_id,
-                "start_date must not be after end_date".to_owned(),
-            );
-        }
-        Ok::<_, GtfsError>(())
-    })?;
+            if calendar.weekdays().iter().any(|&value| value > 1) {
+                report.issue(
+                    "invalid_calendar_weekday",
+                    &calendar.service_id,
+                    "weekday flags must be 0 or 1",
+                );
+            }
+            if calendar.start_date > calendar.end_date {
+                report.issue(
+                    "invalid_calendar_range",
+                    calendar.service_id,
+                    "start_date must not be after end_date",
+                );
+            }
+            Ok::<_, GtfsError>(())
+        })?;
 
-    let mut calendar_date_keys = HashSet::new();
-    report.counts.calendar_dates = archive.visit(|exception: CalendarDate| {
-        service_ids.insert(exception.service_id.clone());
-        if !calendar_date_keys.insert((exception.service_id.clone(), exception.date)) {
-            report.issue(
+        let mut calendar_date_keys = HashSet::new();
+        report.counts.calendar_dates = self.archive.visit(|exception: CalendarDate| {
+            let record = format!("{}:{}", exception.service_id, exception.date);
+            service_ids.insert(exception.service_id.clone());
+            report.check_unique(
+                &mut calendar_date_keys,
+                (exception.service_id, exception.date),
                 "duplicate_calendar_date",
-                format!("{}:{}", exception.service_id, exception.date),
-                "service_id and date occur more than once in calendar_dates.txt".to_owned(),
+                &record,
+                "service_id and date occur more than once in calendar_dates.txt",
             );
-        }
-        if !matches!(exception.exception_type, 1 | 2) {
-            report.issue(
-                "invalid_exception_type",
-                format!("{}:{}", exception.service_id, exception.date),
-                "exception_type must be 1 (added) or 2 (removed)".to_owned(),
-            );
-        }
-        Ok::<_, GtfsError>(())
-    })?;
+            if !matches!(exception.exception_type, 1 | 2) {
+                report.issue(
+                    "invalid_exception_type",
+                    record,
+                    "exception_type must be 1 (added) or 2 (removed)",
+                );
+            }
+            Ok::<_, GtfsError>(())
+        })?;
+        Ok(service_ids)
+    }
 
-    let mut shape_ids = HashSet::new();
-    let mut last_shape_sequence = HashMap::new();
-    report.counts.shape_points = archive.visit(|point: ShapePoint| {
-        shape_ids.insert(point.shape_id.clone());
-        if !(-90.0..=90.0).contains(&point.shape_pt_lat)
-            || !(-180.0..=180.0).contains(&point.shape_pt_lon)
-        {
+    /// Returns the shape_ids.
+    fn shapes(&mut self) -> Result<HashSet<String>, GtfsError> {
+        let report = &mut self.report;
+        let mut last_sequence_by_shape = HashMap::new();
+        report.counts.shape_points = self.archive.visit(|point: ShapePoint| {
+            let record = || format!("{}:{}", point.shape_id, point.shape_pt_sequence);
+            if !LatLon::new(point.shape_pt_lat, point.shape_pt_lon).is_valid() {
+                report.issue(
+                    "invalid_shape_coordinates",
+                    record(),
+                    format!(
+                        "coordinates are outside WGS84 bounds: {}, {}",
+                        point.shape_pt_lat, point.shape_pt_lon
+                    ),
+                );
+            }
+            if let Some(previous) =
+                last_sequence_by_shape.insert(point.shape_id.clone(), point.shape_pt_sequence)
+                && point.shape_pt_sequence <= previous
+            {
+                report.issue(
+                    "non_increasing_shape_sequence",
+                    record(),
+                    format!("shape_pt_sequence must be greater than {previous}"),
+                );
+            }
+            if point
+                .shape_dist_traveled
+                .is_some_and(|distance| !distance.is_finite() || distance < 0.0)
+            {
+                report.issue(
+                    "invalid_shape_distance",
+                    record(),
+                    "shape_dist_traveled must be finite and non-negative",
+                );
+            }
+            Ok::<_, GtfsError>(())
+        })?;
+        Ok(last_sequence_by_shape.into_keys().collect())
+    }
+
+    fn trips(
+        &mut self,
+        route_ids: &HashSet<String>,
+        service_ids: &HashSet<String>,
+        shape_ids: &HashSet<String>,
+    ) -> Result<TripIndex, GtfsError> {
+        let report = &mut self.report;
+        let mut trip_ids = HashSet::new();
+        let mut trips = TripIndex::new();
+        report.counts.trips = self.archive.visit(|trip: Trip| {
+            if trip.trip_id.is_empty() || trip.route_id.is_empty() || trip.service_id.is_empty() {
+                report.issue(
+                    "incomplete_trip",
+                    &trip.trip_id,
+                    "trip_id, route_id, and service_id are required",
+                );
+            }
+            if trip.direction_id.is_some_and(|value| value > 1) {
+                report.issue(
+                    "invalid_direction_id",
+                    &trip.trip_id,
+                    "direction_id must be 0 or 1",
+                );
+            }
+            report.check_unique(
+                &mut trip_ids,
+                trip.trip_id.clone(),
+                "duplicate_trip",
+                &trip.trip_id,
+                "trip_id occurs more than once",
+            );
+            if !route_ids.contains(&trip.route_id) {
+                report.issue(
+                    "unknown_route",
+                    &trip.trip_id,
+                    format!("route_id {:?} does not exist", trip.route_id),
+                );
+            }
+            if !service_ids.contains(&trip.service_id) {
+                report.issue(
+                    "unknown_service",
+                    &trip.trip_id,
+                    format!("service_id {:?} does not exist", trip.service_id),
+                );
+            }
+            if !trip.shape_id.is_empty() && !shape_ids.contains(&trip.shape_id) {
+                report.issue(
+                    "unknown_shape",
+                    &trip.trip_id,
+                    format!("shape_id {:?} does not exist", trip.shape_id),
+                );
+            }
+            trips.entry(trip.trip_id).or_insert(trip.route_id);
+            Ok::<_, GtfsError>(())
+        })?;
+        Ok(trips)
+    }
+
+    fn transfers(
+        &mut self,
+        stops: &StopIndex,
+        route_ids: &HashSet<String>,
+        trips: &TripIndex,
+    ) -> Result<(), GtfsError> {
+        let report = &mut self.report;
+        let mut transfer_keys = HashSet::new();
+        report.counts.transfers = self.archive.visit(|transfer: Transfer| {
+            let record = format!(
+                "{}:{}:{}:{}:{}:{}",
+                transfer.from_stop_id,
+                transfer.to_stop_id,
+                transfer.from_trip_id,
+                transfer.to_trip_id,
+                transfer.from_route_id,
+                transfer.to_route_id
+            );
+            let key = (
+                transfer.from_stop_id.clone(),
+                transfer.to_stop_id.clone(),
+                transfer.from_trip_id.clone(),
+                transfer.to_trip_id.clone(),
+                transfer.from_route_id.clone(),
+                transfer.to_route_id.clone(),
+            );
+            report.check_unique(
+                &mut transfer_keys,
+                key,
+                "duplicate_transfer",
+                &record,
+                "transfer primary key occurs more than once",
+            );
+            check_transfer_rule(report, &transfer, &record);
+            check_transfer_stops(report, &transfer, &record, stops);
+            check_transfer_routes_and_trips(report, &transfer, &record, route_ids, trips);
+            Ok::<_, GtfsError>(())
+        })?;
+        Ok(())
+    }
+
+    fn stop_times(&mut self, stops: &StopIndex, trips: &TripIndex) -> Result<(), GtfsError> {
+        let report = &mut self.report;
+        let mut last_sequence_by_trip = HashMap::new();
+        report.counts.stop_times = self.archive.visit(|stop_time: StopTime| {
+            let record = || format!("{}:{}", stop_time.trip_id, stop_time.stop_sequence);
+            if stop_time.trip_id.is_empty() || stop_time.stop_id.is_empty() {
+                report.issue(
+                    "incomplete_stop_time",
+                    record(),
+                    "trip_id and stop_id are required",
+                );
+            }
+            for (field, value, maximum) in [
+                ("pickup_type", stop_time.pickup_type, 3),
+                ("drop_off_type", stop_time.drop_off_type, 3),
+                ("timepoint", stop_time.timepoint, 1),
+            ] {
+                if value.is_some_and(|value| value > maximum) {
+                    report.issue(
+                        "invalid_stop_time_enum",
+                        record(),
+                        format!("{field} must be between 0 and {maximum}"),
+                    );
+                }
+            }
+            if !trips.contains_key(&stop_time.trip_id) {
+                report.issue("unknown_trip", record(), "trip_id does not exist");
+            }
+            if !stops.contains_key(&stop_time.stop_id) {
+                report.issue(
+                    "unknown_stop",
+                    record(),
+                    format!("stop_id {:?} does not exist", stop_time.stop_id),
+                );
+            }
+            if let Some(previous) =
+                last_sequence_by_trip.insert(stop_time.trip_id.clone(), stop_time.stop_sequence)
+                && stop_time.stop_sequence <= previous
+            {
+                report.issue(
+                    "non_increasing_stop_sequence",
+                    record(),
+                    format!("stop_sequence must be greater than {previous}"),
+                );
+            }
+            Ok::<_, GtfsError>(())
+        })?;
+        Ok(())
+    }
+}
+
+/// Checks the fields `transfer_type` requires.
+fn check_transfer_rule(report: &mut ValidationReport, transfer: &Transfer, record: &str) {
+    if transfer.transfer_type() > 5 {
+        report.issue(
+            "invalid_transfer_type",
+            record,
+            "transfer_type must be between 0 and 5",
+        );
+    } else if transfer.transfer_type() <= 3 {
+        if transfer.from_stop_id.is_empty() || transfer.to_stop_id.is_empty() {
             report.issue(
-                "invalid_shape_coordinates",
-                format!("{}:{}", point.shape_id, point.shape_pt_sequence),
+                "missing_transfer_stop",
+                record,
+                "from_stop_id and to_stop_id are required for transfer types 0 through 3",
+            );
+        }
+    } else if transfer.from_trip_id.is_empty() || transfer.to_trip_id.is_empty() {
+        report.issue(
+            "missing_linked_trip",
+            record,
+            "from_trip_id and to_trip_id are required for transfer types 4 and 5",
+        );
+    }
+    if transfer.transfer_type() == 2 && transfer.min_transfer_time.is_none() {
+        report.issue(
+            "missing_transfer_time",
+            record,
+            "min_transfer_time is required for transfer_type 2",
+        );
+    }
+}
+
+fn check_transfer_stops(
+    report: &mut ValidationReport,
+    transfer: &Transfer,
+    record: &str,
+    stops: &StopIndex,
+) {
+    for (direction, stop_id) in [
+        ("from", transfer.from_stop_id.as_str()),
+        ("to", transfer.to_stop_id.as_str()),
+    ] {
+        if stop_id.is_empty() {
+            continue;
+        }
+        let Some(stop) = stops.get(stop_id) else {
+            report.issue(
+                "unknown_transfer_stop",
+                record,
+                format!("{direction}_stop_id {stop_id:?} does not exist"),
+            );
+            continue;
+        };
+        let location_type = stop.location_type;
+        let valid_type = if matches!(transfer.transfer_type(), 4 | 5) {
+            location_type == 0
+        } else {
+            matches!(location_type, 0 | 1)
+        };
+        if !valid_type {
+            report.issue(
+                "invalid_transfer_stop_type",
+                record,
                 format!(
-                    "coordinates are outside WGS84 bounds: {}, {}",
-                    point.shape_pt_lat, point.shape_pt_lon
+                    "{direction}_stop_id {stop_id:?} has invalid location_type {location_type}"
                 ),
             );
         }
-        if let Some(previous) =
-            last_shape_sequence.insert(point.shape_id.clone(), point.shape_pt_sequence)
-            && point.shape_pt_sequence <= previous
-        {
-            report.issue(
-                "non_increasing_shape_sequence",
-                format!("{}:{}", point.shape_id, point.shape_pt_sequence),
-                format!("shape_pt_sequence must be greater than {previous}"),
-            );
-        }
-        if point
-            .shape_dist_traveled
-            .is_some_and(|distance| !distance.is_finite() || distance < 0.0)
-        {
-            report.issue(
-                "invalid_shape_distance",
-                format!("{}:{}", point.shape_id, point.shape_pt_sequence),
-                "shape_dist_traveled must be finite and non-negative".to_owned(),
-            );
-        }
-        Ok::<_, GtfsError>(())
-    })?;
+    }
+}
 
-    let mut trip_ids = HashSet::new();
-    let mut trip_routes = HashMap::new();
-    report.counts.trips = archive.visit(|trip: Trip| {
-        if trip.trip_id.is_empty() || trip.route_id.is_empty() || trip.service_id.is_empty() {
+fn check_transfer_routes_and_trips(
+    report: &mut ValidationReport,
+    transfer: &Transfer,
+    record: &str,
+    route_ids: &HashSet<String>,
+    trips: &TripIndex,
+) {
+    for (direction, route_id) in [
+        ("from", transfer.from_route_id.as_str()),
+        ("to", transfer.to_route_id.as_str()),
+    ] {
+        if !route_id.is_empty() && !route_ids.contains(route_id) {
             report.issue(
-                "incomplete_trip",
-                trip.trip_id.clone(),
-                "trip_id, route_id, and service_id are required".to_owned(),
+                "unknown_transfer_route",
+                record,
+                format!("{direction}_route_id {route_id:?} does not exist"),
             );
         }
-        if trip.direction_id.is_some_and(|value| value > 1) {
+    }
+    for (direction, trip_id, route_id) in [
+        (
+            "from",
+            transfer.from_trip_id.as_str(),
+            transfer.from_route_id.as_str(),
+        ),
+        (
+            "to",
+            transfer.to_trip_id.as_str(),
+            transfer.to_route_id.as_str(),
+        ),
+    ] {
+        if trip_id.is_empty() {
+            continue;
+        }
+        let Some(actual_route_id) = trips.get(trip_id) else {
             report.issue(
-                "invalid_direction_id",
-                trip.trip_id.clone(),
-                "direction_id must be 0 or 1".to_owned(),
+                "unknown_transfer_trip",
+                record,
+                format!("{direction}_trip_id {trip_id:?} does not exist"),
+            );
+            continue;
+        };
+        if !route_id.is_empty() && route_id != actual_route_id {
+            report.issue(
+                "transfer_trip_route_mismatch",
+                record,
+                format!(
+                    "{direction}_trip_id {trip_id:?} belongs to route {actual_route_id:?}, not {route_id:?}"
+                ),
             );
         }
-        if !trip_ids.insert(trip.trip_id.clone()) {
-            report.issue(
-                "duplicate_trip",
-                trip.trip_id.clone(),
-                "trip_id occurs more than once".to_owned(),
-            );
-        }
-        if !route_ids.contains(&trip.route_id) {
-            report.issue(
-                "unknown_route",
-                trip.trip_id.clone(),
-                format!("route_id {:?} does not exist", trip.route_id),
-            );
-        }
-        if !service_ids.contains(&trip.service_id) {
-            report.issue(
-                "unknown_service",
-                trip.trip_id.clone(),
-                format!("service_id {:?} does not exist", trip.service_id),
-            );
-        }
-        if !trip.shape_id.is_empty() && !shape_ids.contains(&trip.shape_id) {
-            report.issue(
-                "unknown_shape",
-                trip.trip_id.clone(),
-                format!("shape_id {:?} does not exist", trip.shape_id),
-            );
-        }
-        trip_routes.entry(trip.trip_id).or_insert(trip.route_id);
-        Ok::<_, GtfsError>(())
-    })?;
-
-    let mut transfer_keys = HashSet::new();
-    report.counts.transfers = archive.visit(|transfer: Transfer| {
-        let record = format!(
-            "{}:{}:{}:{}:{}:{}",
-            transfer.from_stop_id,
-            transfer.to_stop_id,
-            transfer.from_trip_id,
-            transfer.to_trip_id,
-            transfer.from_route_id,
-            transfer.to_route_id
-        );
-        let key = (
-            transfer.from_stop_id.clone(),
-            transfer.to_stop_id.clone(),
-            transfer.from_trip_id.clone(),
-            transfer.to_trip_id.clone(),
-            transfer.from_route_id.clone(),
-            transfer.to_route_id.clone(),
-        );
-        if !transfer_keys.insert(key) {
-            report.issue(
-                "duplicate_transfer",
-                record.clone(),
-                "transfer primary key occurs more than once".to_owned(),
-            );
-        }
-        if transfer.transfer_type() > 5 {
-            report.issue(
-                "invalid_transfer_type",
-                record.clone(),
-                "transfer_type must be between 0 and 5".to_owned(),
-            );
-        } else if transfer.transfer_type() <= 3 {
-            if transfer.from_stop_id.is_empty() || transfer.to_stop_id.is_empty() {
-                report.issue(
-                    "missing_transfer_stop",
-                    record.clone(),
-                    "from_stop_id and to_stop_id are required for transfer types 0 through 3"
-                        .to_owned(),
-                );
-            }
-        } else if transfer.from_trip_id.is_empty() || transfer.to_trip_id.is_empty() {
-            report.issue(
-                "missing_linked_trip",
-                record.clone(),
-                "from_trip_id and to_trip_id are required for transfer types 4 and 5".to_owned(),
-            );
-        }
-        if transfer.transfer_type() == 2 && transfer.min_transfer_time.is_none() {
-            report.issue(
-                "missing_transfer_time",
-                record.clone(),
-                "min_transfer_time is required for transfer_type 2".to_owned(),
-            );
-        }
-
-        for (direction, stop_id) in [
-            ("from", transfer.from_stop_id.as_str()),
-            ("to", transfer.to_stop_id.as_str()),
-        ] {
-            if stop_id.is_empty() {
-                continue;
-            }
-            let Some((location_type, _)) = stop_hierarchy.get(stop_id) else {
-                report.issue(
-                    "unknown_transfer_stop",
-                    record.clone(),
-                    format!("{direction}_stop_id {stop_id:?} does not exist"),
-                );
-                continue;
-            };
-            let valid_type = if matches!(transfer.transfer_type(), 4 | 5) {
-                *location_type == 0
-            } else {
-                matches!(location_type, 0 | 1)
-            };
-            if !valid_type {
-                report.issue(
-                    "invalid_transfer_stop_type",
-                    record.clone(),
-                    format!(
-                        "{direction}_stop_id {stop_id:?} has invalid location_type {location_type}"
-                    ),
-                );
-            }
-        }
-
-        for (direction, route_id) in [
-            ("from", transfer.from_route_id.as_str()),
-            ("to", transfer.to_route_id.as_str()),
-        ] {
-            if !route_id.is_empty() && !route_ids.contains(route_id) {
-                report.issue(
-                    "unknown_transfer_route",
-                    record.clone(),
-                    format!("{direction}_route_id {route_id:?} does not exist"),
-                );
-            }
-        }
-        for (direction, trip_id, route_id) in [
-            (
-                "from",
-                transfer.from_trip_id.as_str(),
-                transfer.from_route_id.as_str(),
-            ),
-            (
-                "to",
-                transfer.to_trip_id.as_str(),
-                transfer.to_route_id.as_str(),
-            ),
-        ] {
-            if trip_id.is_empty() {
-                continue;
-            }
-            let Some(actual_route_id) = trip_routes.get(trip_id) else {
-                report.issue(
-                    "unknown_transfer_trip",
-                    record.clone(),
-                    format!("{direction}_trip_id {trip_id:?} does not exist"),
-                );
-                continue;
-            };
-            if !route_id.is_empty() && route_id != actual_route_id {
-                report.issue(
-                    "transfer_trip_route_mismatch",
-                    record.clone(),
-                    format!(
-                        "{direction}_trip_id {trip_id:?} belongs to route {actual_route_id:?}, not {route_id:?}"
-                    ),
-                );
-            }
-        }
-        Ok::<_, GtfsError>(())
-    })?;
-
-    let mut last_sequence_by_trip = HashMap::new();
-    report.counts.stop_times = archive.visit(|stop_time: StopTime| {
-        let record = format!("{}:{}", stop_time.trip_id, stop_time.stop_sequence);
-        if stop_time.trip_id.is_empty() || stop_time.stop_id.is_empty() {
-            report.issue(
-                "incomplete_stop_time",
-                record.clone(),
-                "trip_id and stop_id are required".to_owned(),
-            );
-        }
-        for (field, value, maximum) in [
-            ("pickup_type", stop_time.pickup_type, 3),
-            ("drop_off_type", stop_time.drop_off_type, 3),
-            ("timepoint", stop_time.timepoint, 1),
-        ] {
-            if value.is_some_and(|value| value > maximum) {
-                report.issue(
-                    "invalid_stop_time_enum",
-                    record.clone(),
-                    format!("{field} must be between 0 and {maximum}"),
-                );
-            }
-        }
-        if !trip_ids.contains(&stop_time.trip_id) {
-            report.issue(
-                "unknown_trip",
-                format!("{}:{}", stop_time.trip_id, stop_time.stop_sequence),
-                "trip_id does not exist".to_owned(),
-            );
-        }
-        if !stop_ids.contains(&stop_time.stop_id) {
-            report.issue(
-                "unknown_stop",
-                format!("{}:{}", stop_time.trip_id, stop_time.stop_sequence),
-                format!("stop_id {:?} does not exist", stop_time.stop_id),
-            );
-        }
-        if let Some(previous) =
-            last_sequence_by_trip.insert(stop_time.trip_id.clone(), stop_time.stop_sequence)
-            && stop_time.stop_sequence <= previous
-        {
-            report.issue(
-                "non_increasing_stop_sequence",
-                format!("{}:{}", stop_time.trip_id, stop_time.stop_sequence),
-                format!("stop_sequence must be greater than {previous}"),
-            );
-        }
-        Ok::<_, GtfsError>(())
-    })?;
-
-    Ok(report)
+    }
 }
 
 #[cfg(test)]
