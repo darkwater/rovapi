@@ -2,10 +2,8 @@
 
 use jiff::Timestamp;
 
-use super::{
-    ParseError,
-    kv6::{Node, parse_timestamp, parse_tree},
-};
+use super::{ParseError, xml::Element};
+use crate::dutch_time::parse_timestamp;
 
 /// Identifies a stop message: operator, issue date and number.
 #[derive(
@@ -53,13 +51,9 @@ pub enum Kv15Change {
 
 /// Parses one decompressed KV15messages document (`VV_TM_PUSH`).
 pub fn parse(xml: &[u8]) -> Result<Vec<Kv15Change>, ParseError> {
-    let root = parse_tree(xml)?;
+    let root = Element::parse(xml)?;
     let mut changes = Vec::new();
-    for messages in root
-        .children
-        .iter()
-        .filter(|child| child.name == "KV15messages")
-    {
+    for messages in root.children_named("KV15messages") {
         for record in &messages.children {
             let Some(key) = message_key(record) else {
                 tracing::debug!(record = record.name, "skipping KV15 record without a key");
@@ -77,7 +71,7 @@ pub fn parse(xml: &[u8]) -> Result<Vec<Kv15Change>, ParseError> {
     Ok(changes)
 }
 
-fn message_key(record: &Node) -> Option<MessageKey> {
+fn message_key(record: &Element) -> Option<MessageKey> {
     Some(MessageKey {
         data_owner: record.field("dataownercode")?.to_owned(),
         date: record.field("messagecodedate")?.to_owned(),
@@ -85,23 +79,16 @@ fn message_key(record: &Node) -> Option<MessageKey> {
     })
 }
 
-fn stop_message(record: &Node, key: MessageKey) -> StopMessage {
+fn stop_message(record: &Element, key: MessageKey) -> StopMessage {
     let list = |container: &str, item: &str| -> Vec<String> {
         record
-            .children
-            .iter()
-            .filter(|child| child.name == container)
-            .flat_map(|child| child.children.iter())
-            .filter(|child| child.name == item && !child.text.trim().is_empty())
-            .map(|child| child.text.trim().to_owned())
+            .children_named(container)
+            .flat_map(|list| list.children_named(item))
+            .filter_map(Element::value)
+            .map(str::to_owned)
             .collect()
     };
-    let text = |name: &str| {
-        record
-            .field(name)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
+    let text = |name: &str| record.field(name).map(str::to_owned);
     StopMessage {
         user_stop_codes: list("userstopcodes", "userstopcode"),
         lines: list("lineplanningnumbers", "lineplanningnumber"),

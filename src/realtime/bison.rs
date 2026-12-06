@@ -1,4 +1,5 @@
-//! ZeroMQ subscriber for the NDOV BISON stream.
+//! ZeroMQ subscriber for the NDOV BISON stream, and what its KV6 and KV17
+//! messages share.
 //!
 //! NDOV loket rules: one connection per server at a time, and reconnect when
 //! no data has arrived for five minutes.
@@ -11,6 +12,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 use zeromq::{Socket, SocketRecv, SubSocket, ZmqMessage};
+
+use super::{JourneyKey, xml::Element};
 
 /// The free best-effort BISON stream (KV6, KV15, KV17).
 pub const BEST_EFFORT_ENDPOINT: &str = "tcp://pubsub.besteffort.ndovloket.nl:7658";
@@ -110,6 +113,22 @@ fn inflate(compressed: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut body = Vec::new();
     GzDecoder::new(compressed).read_to_end(&mut body)?;
     Ok(body)
+}
+
+/// Reads the journey identification fields shared by KV6 and KV17, and the
+/// reinforcement number (0, the planned vehicle, when absent).
+pub(super) fn parse_journey(record: &Element) -> Option<(JourneyKey, u32)> {
+    let journey = JourneyKey {
+        data_owner: record.field("dataownercode")?.to_owned(),
+        line_planning_number: record.field("lineplanningnumber")?.to_owned(),
+        operating_day: record.field("operatingday")?.parse().ok()?,
+        journey_number: record.field("journeynumber")?.parse().ok()?,
+    };
+    let reinforcement = match record.field("reinforcementnumber") {
+        Some(text) => text.parse().ok()?,
+        None => 0,
+    };
+    Some((journey, reinforcement))
 }
 
 #[cfg(test)]

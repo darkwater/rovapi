@@ -15,6 +15,7 @@ pub mod kv6;
 pub mod kv8;
 pub mod progress;
 pub mod state;
+mod xml;
 
 use std::fmt;
 

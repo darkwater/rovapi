@@ -25,10 +25,9 @@
 //! | 82 to 85 | unit closed / added / dropped / left (DVS, on the unit) |
 
 use jiff::{SignedDuration, Timestamp, civil::Date};
-use quick_xml::{Reader, events::Event};
 
-use super::{ParseError, kv6::parse_timestamp};
-use crate::geo::LatLon;
+use super::{ParseError, xml::Element};
+use crate::{dutch_time::parse_timestamp, geo::LatLon};
 
 /// A departure is cancelled by `WijzigingType` 32 (vervallen vertrek).
 const CANCELLED_DEPARTURE: u32 = 32;
@@ -139,151 +138,31 @@ pub struct TrainPosition {
     pub units: Vec<String>,
 }
 
-/// An XML element with its attributes, prefixes stripped.
-#[derive(Debug, Default)]
-struct Elem {
-    name: String,
-    attrs: Vec<(String, String)>,
-    text: String,
-    children: Vec<Elem>,
-}
-
-impl Elem {
-    fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    fn kids<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Elem> + 'a {
-        self.children.iter().filter(move |child| child.name == name)
-    }
-
-    fn child<'a>(&'a self, name: &str) -> Option<&'a Elem> {
-        self.children.iter().find(|child| child.name == name)
-    }
-
-    /// Trimmed, non-empty text of the first child with this name.
-    fn field(&self, name: &str) -> Option<&str> {
-        let text = self.child(name)?.text.trim();
-        (!text.is_empty()).then_some(text)
-    }
-
+/// InfoPlus writes most values twice, as a planned (`Gepland`) and an actual
+/// (`Actueel`) element told apart by their `InfoStatus` attribute.
+impl Element {
     /// The child with this name and `InfoStatus`.
-    fn status<'a>(&'a self, name: &str, status: &str) -> Option<&'a Elem> {
+    fn status<'a>(&'a self, name: &str, status: &str) -> Option<&'a Element> {
         self.children
             .iter()
             .find(|child| child.name == name && child.attr("InfoStatus") == Some(status))
     }
 
+    /// The trimmed, non-empty text of the child with this name and
+    /// `InfoStatus`.
     fn status_field(&self, name: &str, status: &str) -> Option<&str> {
-        let text = self.status(name, status)?.text.trim();
-        (!text.is_empty()).then_some(text)
+        self.status(name, status)?.value()
     }
 
     fn time(&self, name: &str, status: &str) -> Option<Timestamp> {
         parse_timestamp(self.status_field(name, status)?)
     }
-
-    /// Every descendant (not `self`) with this name, outermost first, not
-    /// descending into matches.
-    fn find_all<'a>(&'a self, name: &str, out: &mut Vec<&'a Elem>) {
-        for child in &self.children {
-            if child.name == name {
-                out.push(child);
-            } else {
-                child.find_all(name, out);
-            }
-        }
-    }
-
-    fn all(&self, name: &str) -> Vec<&Elem> {
-        let mut out = Vec::new();
-        self.find_all(name, &mut out);
-        out
-    }
-}
-
-fn local_name(raw: &[u8]) -> String {
-    let local = raw.rsplit(|&byte| byte == b':').next().unwrap_or(raw);
-    String::from_utf8_lossy(local).into_owned()
-}
-
-fn open_elem(start: &quick_xml::events::BytesStart<'_>) -> Elem {
-    let attrs = start
-        .attributes()
-        .flatten()
-        .filter_map(|attr| {
-            let key = local_name(attr.key.as_ref());
-            if key == "xmlns" || attr.key.as_ref().starts_with(b"xmlns:") {
-                return None;
-            }
-            Some((key, attr.unescape_value().ok()?.into_owned()))
-        })
-        .collect();
-    Elem {
-        name: local_name(start.name().as_ref()),
-        attrs,
-        ..Elem::default()
-    }
-}
-
-fn parse_tree(xml: &[u8]) -> Result<Elem, ParseError> {
-    let mut reader = Reader::from_reader(xml);
-    let mut stack: Vec<Elem> = Vec::new();
-    let mut root = None;
-    let mut buffer = Vec::new();
-    loop {
-        let event = reader
-            .read_event_into(&mut buffer)
-            .map_err(|error| ParseError(error.to_string()))?;
-        match event {
-            Event::Start(start) => stack.push(open_elem(&start)),
-            Event::Empty(start) => {
-                let elem = open_elem(&start);
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(elem),
-                    None => root = Some(elem),
-                }
-            }
-            Event::End(_) => {
-                let elem = stack
-                    .pop()
-                    .ok_or_else(|| ParseError("unbalanced end tag".into()))?;
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(elem),
-                    None => root = Some(elem),
-                }
-            }
-            Event::Text(text) => {
-                if let Some(elem) = stack.last_mut() {
-                    let text = text
-                        .decode()
-                        .map_err(|error| ParseError(error.to_string()))?;
-                    elem.text.push_str(&text);
-                }
-            }
-            Event::CData(data) => {
-                if let Some(elem) = stack.last_mut() {
-                    elem.text.push_str(&String::from_utf8_lossy(&data));
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buffer.clear();
-    }
-    if !stack.is_empty() {
-        return Err(ParseError("unexpected end of document".into()));
-    }
-    root.ok_or_else(|| ParseError("empty document".into()))
 }
 
 /// Platforms of the given status, e.g. `4`, `1b` or `5/6`.
-fn track(parent: &Elem, name: &str, status: &str) -> Option<String> {
+fn track(parent: &Element, name: &str, status: &str) -> Option<String> {
     let tracks: Vec<String> = parent
-        .kids(name)
+        .children_named(name)
         .filter(|elem| elem.attr("InfoStatus") == Some(status))
         .filter_map(|elem| {
             let number = elem.field("SpoorNummer")?;
@@ -295,8 +174,8 @@ fn track(parent: &Elem, name: &str, status: &str) -> Option<String> {
 
 /// Text of the Dutch (else English, else any) `Uiting` of a presentation
 /// element such as `PresentatieWijziging`.
-fn presentation(parent: &Elem) -> Vec<&Elem> {
-    let languages: Vec<&Elem> = parent.kids("Uitingen").collect();
+fn presentation(parent: &Element) -> Vec<&Element> {
+    let languages: Vec<&Element> = parent.children_named("Uitingen").collect();
     let chosen = ["nl", "en"]
         .iter()
         .find_map(|language| {
@@ -305,16 +184,18 @@ fn presentation(parent: &Elem) -> Vec<&Elem> {
                 .find(|uitingen| uitingen.attr("Taal") == Some(language))
         })
         .or_else(|| languages.first());
-    chosen.map_or_else(Vec::new, |uitingen| uitingen.kids("Uiting").collect())
+    chosen.map_or_else(Vec::new, |uitingen| {
+        uitingen.children_named("Uiting").collect()
+    })
 }
 
-fn long_name(station: &Elem) -> Option<String> {
+fn long_name(station: &Element) -> Option<String> {
     station.field("LangeNaam").map(str::to_owned)
 }
 
-fn parse_changes(parent: &Elem) -> Vec<TrainChange> {
+fn parse_changes(parent: &Element) -> Vec<TrainChange> {
     parent
-        .kids("Wijziging")
+        .children_named("Wijziging")
         .filter_map(|change| {
             let code = change.field("WijzigingType")?.parse().ok()?;
             let text = change
@@ -331,9 +212,9 @@ fn parse_changes(parent: &Elem) -> Vec<TrainChange> {
         .collect()
 }
 
-fn parse_units(wing: &Elem) -> Vec<TrainUnit> {
+fn parse_units(wing: &Element) -> Vec<TrainUnit> {
     let mut units: Vec<(u32, TrainUnit)> = wing
-        .kids("MaterieelDeelDVS")
+        .children_named("MaterieelDeelDVS")
         .filter_map(|unit| {
             let destination = unit
                 .status("MaterieelDeelEindBestemming", "Actueel")
@@ -364,7 +245,7 @@ fn push_unique(texts: &mut Vec<String>, text: &str) {
     }
 }
 
-fn parse_departure(state: &Elem, timestamp: Timestamp) -> Option<TrainDeparture> {
+fn parse_departure(state: &Element, timestamp: Timestamp) -> Option<TrainDeparture> {
     let train = state.child("Trein")?;
     let train_number: u32 = train.field("TreinNummer")?.parse().ok()?;
     let run_id = state
@@ -391,7 +272,7 @@ fn parse_departure(state: &Elem, timestamp: Timestamp) -> Option<TrainDeparture>
         });
 
     // Changes sit on the train; wings (`TreinVleugel`) repeat or add to them.
-    let wings: Vec<&Elem> = train.kids("TreinVleugel").collect();
+    let wings: Vec<&Element> = train.children_named("TreinVleugel").collect();
     let mut changes = parse_changes(train);
     for wing in &wings {
         for change in parse_changes(wing) {
@@ -415,7 +296,7 @@ fn parse_departure(state: &Elem, timestamp: Timestamp) -> Option<TrainDeparture>
         ("ReisTip", "PresentatieReisTip"),
         ("InstapTip", "PresentatieInstapTip"),
     ] {
-        for tip in train.kids(tip) {
+        for tip in train.children_named(tip) {
             if let Some(presented) = tip.child(presented) {
                 for uiting in presentation(presented) {
                     push_unique(&mut tips, &uiting.text);
@@ -458,7 +339,7 @@ fn parse_departure(state: &Elem, timestamp: Timestamp) -> Option<TrainDeparture>
 ///
 /// Malformed records are skipped; only an unparseable document is an error.
 pub fn parse_departures(xml: &[u8]) -> Result<Vec<TrainDeparture>, ParseError> {
-    let root = parse_tree(xml)?;
+    let root = Element::parse(xml)?;
     let mut departures = Vec::new();
     for product in root.all("ReisInformatieProductDVS") {
         let Some(timestamp) = product.attr("TimeStamp").and_then(parse_timestamp) else {
@@ -475,7 +356,7 @@ pub fn parse_departures(xml: &[u8]) -> Result<Vec<TrainDeparture>, ParseError> {
     Ok(departures)
 }
 
-fn parse_stop(station: &Elem) -> Option<TrainStop> {
+fn parse_stop(station: &Element) -> Option<TrainStop> {
     let code = station
         .child("Station")?
         .field("StationCode")?
@@ -510,7 +391,7 @@ fn parse_stop(station: &Elem) -> Option<TrainStop> {
     })
 }
 
-fn has_change(parent: &Elem, code: u32) -> bool {
+fn has_change(parent: &Element, code: u32) -> bool {
     parse_changes(parent)
         .iter()
         .any(|change| change.code == code)
@@ -522,7 +403,7 @@ fn has_change(parent: &Elem, code: u32) -> bool {
 /// with its own stops; every part becomes a [`TrainRun`]. A run is cancelled
 /// when `WijzigingType` 25 is on the part or on the whole logical run.
 pub fn parse_runs(xml: &[u8]) -> Result<Vec<TrainRun>, ParseError> {
-    let root = parse_tree(xml)?;
+    let root = Element::parse(xml)?;
     let mut runs = Vec::new();
     for product in root.all("ReisInformatieProductRitInfo") {
         let Some(timestamp) = product.attr("TimeStamp").and_then(parse_timestamp) else {
@@ -534,9 +415,9 @@ pub fn parse_runs(xml: &[u8]) -> Result<Vec<TrainRun>, ParseError> {
                 tracing::debug!("skipping RIT record without a date");
                 continue;
             };
-            for logical in info.kids("LogischeRit") {
+            for logical in info.children_named("LogischeRit") {
                 let run_cancelled = has_change(logical, CANCELLED_RUN);
-                for part in logical.kids("LogischeRitDeel") {
+                for part in logical.children_named("LogischeRitDeel") {
                     let Some(train_number) = part
                         .field("LogischeRitDeelNummer")
                         .and_then(|number| number.parse().ok())
@@ -549,7 +430,7 @@ pub fn parse_runs(xml: &[u8]) -> Result<Vec<TrainRun>, ParseError> {
                         date,
                         cancelled: run_cancelled || has_change(part, CANCELLED_RUN),
                         stops: part
-                            .kids("LogischeRitDeelStation")
+                            .children_named("LogischeRitDeelStation")
                             .filter_map(parse_stop)
                             .collect(),
                         timestamp,
@@ -564,7 +445,7 @@ pub fn parse_runs(xml: &[u8]) -> Result<Vec<TrainRun>, ParseError> {
 /// GPS time, position, speed and heading of one unit.
 type UnitFix = (Timestamp, LatLon, Option<f64>, Option<f64>);
 
-fn parse_unit_position(unit: &Elem) -> Option<UnitFix> {
+fn parse_unit_position(unit: &Element) -> Option<UnitFix> {
     let number = |name: &str| unit.field(name)?.parse::<f64>().ok();
     let (latitude, longitude) = (number("Latitude")?, number("Longitude")?);
     if latitude == 0.0 && longitude == 0.0 {
@@ -585,7 +466,7 @@ fn parse_unit_position(unit: &Elem) -> Option<UnitFix> {
 /// three per train). The result has one entry per train number, taking the
 /// position and speed of its most recently reported unit.
 pub fn parse_positions(xml: &[u8]) -> Result<Vec<TrainPosition>, ParseError> {
-    let root = parse_tree(xml)?;
+    let root = Element::parse(xml)?;
     let mut positions = Vec::new();
     for train in root.all("TreinLocation") {
         let Some(train_number) = train
@@ -595,7 +476,7 @@ pub fn parse_positions(xml: &[u8]) -> Result<Vec<TrainPosition>, ParseError> {
             tracing::debug!("skipping position without a train number");
             continue;
         };
-        let units: Vec<&Elem> = train.kids("TreinMaterieelDelen").collect();
+        let units: Vec<&Element> = train.children_named("TreinMaterieelDelen").collect();
         let freshest = units
             .iter()
             .filter_map(|unit| parse_unit_position(unit))

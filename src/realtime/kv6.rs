@@ -1,112 +1,7 @@
 //! KV6posinfo parser.
 
-use quick_xml::{Reader, events::Event};
-
-use super::{JourneyKey, Kv6Event, Kv6Kind, ParseError};
-use crate::geo::Rd;
-
-/// A minimal element tree with namespace prefixes stripped.
-#[derive(Debug, Default)]
-pub(super) struct Node {
-    pub name: String,
-    pub text: String,
-    pub children: Vec<Node>,
-}
-
-impl Node {
-    /// Trimmed text of the first child with this local name.
-    pub fn field(&self, name: &str) -> Option<&str> {
-        self.children
-            .iter()
-            .find(|child| child.name == name)
-            .map(|child| child.text.trim())
-            .filter(|text| !text.is_empty())
-    }
-
-    pub fn child(&self, name: &str) -> Option<&Node> {
-        self.children.iter().find(|child| child.name == name)
-    }
-}
-
-fn local_name(raw: &[u8]) -> String {
-    let local = raw.rsplit(|&byte| byte == b':').next().unwrap_or(raw);
-    String::from_utf8_lossy(local).into_owned()
-}
-
-/// Parses the document into a tree, returning its root element.
-pub(super) fn parse_tree(xml: &[u8]) -> Result<Node, ParseError> {
-    let mut reader = Reader::from_reader(xml);
-    let mut stack: Vec<Node> = Vec::new();
-    let mut root = None;
-    let mut buffer = Vec::new();
-    loop {
-        let event = reader
-            .read_event_into(&mut buffer)
-            .map_err(|error| ParseError(error.to_string()))?;
-        match event {
-            Event::Start(start) => stack.push(Node {
-                name: local_name(start.name().as_ref()),
-                ..Node::default()
-            }),
-            Event::Empty(start) => {
-                let node = Node {
-                    name: local_name(start.name().as_ref()),
-                    ..Node::default()
-                };
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(node),
-                    None => root = Some(node),
-                }
-            }
-            Event::End(_) => {
-                let node = stack
-                    .pop()
-                    .ok_or_else(|| ParseError("unbalanced end tag".into()))?;
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(node),
-                    None => root = Some(node),
-                }
-            }
-            Event::Text(text) => {
-                if let Some(node) = stack.last_mut() {
-                    let text = text
-                        .decode()
-                        .map_err(|error| ParseError(error.to_string()))?;
-                    node.text.push_str(&text);
-                }
-            }
-            Event::CData(data) => {
-                if let Some(node) = stack.last_mut() {
-                    node.text.push_str(&String::from_utf8_lossy(&data));
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buffer.clear();
-    }
-    if !stack.is_empty() {
-        return Err(ParseError("unexpected end of document".into()));
-    }
-    root.ok_or_else(|| ParseError("empty document".into()))
-}
-
-pub(super) use crate::dutch_time::parse_timestamp;
-
-/// Reads the journey identification fields shared by KV6 and KV17.
-pub(super) fn parse_journey(node: &Node) -> Option<(JourneyKey, u32)> {
-    let journey = JourneyKey {
-        data_owner: node.field("dataownercode")?.to_owned(),
-        line_planning_number: node.field("lineplanningnumber")?.to_owned(),
-        operating_day: node.field("operatingday")?.parse().ok()?,
-        journey_number: node.field("journeynumber")?.parse().ok()?,
-    };
-    let reinforcement = match node.field("reinforcementnumber") {
-        Some(text) => text.parse().ok()?,
-        None => 0,
-    };
-    Some((journey, reinforcement))
-}
+use super::{Kv6Event, Kv6Kind, ParseError, bison::parse_journey, xml::Element};
+use crate::{dutch_time::parse_timestamp, geo::Rd};
 
 fn kind_of(name: &str) -> Option<Kv6Kind> {
     Some(match name {
@@ -122,11 +17,11 @@ fn kind_of(name: &str) -> Option<Kv6Kind> {
     })
 }
 
-fn optional<T: std::str::FromStr>(node: &Node, name: &str) -> Option<T> {
+fn optional<T: std::str::FromStr>(node: &Element, name: &str) -> Option<T> {
     node.field(name)?.parse().ok()
 }
 
-fn parse_event(kind: Kv6Kind, node: &Node) -> Option<Kv6Event> {
+fn parse_event(kind: Kv6Kind, node: &Element) -> Option<Kv6Event> {
     let (journey, reinforcement) = parse_journey(node)?;
     let timestamp = parse_timestamp(node.field("timestamp")?)?;
     let position = match (optional::<f64>(node, "rd-x"), optional::<f64>(node, "rd-y")) {
@@ -151,9 +46,9 @@ fn parse_event(kind: Kv6Kind, node: &Node) -> Option<Kv6Event> {
 ///
 /// Malformed records are skipped; only an unparseable document is an error.
 pub fn parse(xml: &[u8]) -> Result<Vec<Kv6Event>, ParseError> {
-    let root = parse_tree(xml)?;
+    let root = Element::parse(xml)?;
     let mut events = Vec::new();
-    for posinfo in root.children.iter().filter(|c| c.name == "KV6posinfo") {
+    for posinfo in root.children_named("KV6posinfo") {
         for record in &posinfo.children {
             let Some(kind) = kind_of(&record.name) else {
                 tracing::debug!(element = %record.name, "skipping unknown KV6 element");

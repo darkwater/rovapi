@@ -1,17 +1,15 @@
 //! KV17cvlinfo parser.
 
-use super::{
-    JourneyChange, Kv17Mutation, ParseError,
-    kv6::{Node, parse_journey, parse_timestamp, parse_tree},
-};
+use super::{JourneyChange, Kv17Mutation, ParseError, bison::parse_journey, xml::Element};
+use crate::dutch_time::parse_timestamp;
 
 /// Parses one decompressed KV17cvlinfo document (`VV_TM_PUSH`).
 ///
 /// Malformed records are skipped; only an unparseable document is an error.
 pub fn parse(xml: &[u8]) -> Result<Vec<Kv17Mutation>, ParseError> {
-    let root = parse_tree(xml)?;
+    let root = Element::parse(xml)?;
     let mut mutations = Vec::new();
-    for info in root.children.iter().filter(|c| c.name == "KV17cvlinfo") {
+    for info in root.children_named("KV17cvlinfo") {
         let Some((journey, reinforcement)) = info.child("KV17JOURNEY").and_then(parse_journey)
         else {
             tracing::debug!("skipping KV17 record without a valid journey");
@@ -68,21 +66,20 @@ pub fn parse(xml: &[u8]) -> Result<Vec<Kv17Mutation>, ParseError> {
     Ok(mutations)
 }
 
-fn is_header_field(node: &Node) -> bool {
+fn is_header_field(node: &Element) -> bool {
     matches!(
         node.name.as_str(),
         "timestamp" | "userstopcode" | "passagesequencenumber"
     )
 }
 
-fn change_of(node: &Node, stop_level: bool) -> JourneyChange {
+fn change_of(node: &Element, stop_level: bool) -> JourneyChange {
     match (node.name.as_str(), stop_level) {
         ("CANCEL", false) | ("SHORTEN", true) => JourneyChange::Cancel,
         ("RECOVER", _) => JourneyChange::Recover,
         ("MUTATIONMESSAGE", _) => node
             .field("reasoncontent")
             .or_else(|| node.field("advicecontent"))
-            .filter(|text| !text.is_empty())
             .map_or_else(
                 || JourneyChange::Other("MUTATIONMESSAGE".to_owned()),
                 |text| JourneyChange::Message(text.to_owned()),
