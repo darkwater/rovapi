@@ -9,7 +9,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use jiff::civil::DateTime;
@@ -90,11 +89,7 @@ struct Index {
 
 impl Mirror {
     pub fn new(root: impl Into<PathBuf>, login: (String, String)) -> Result<Self, FetchError> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(60))
-            .user_agent("rovapi")
-            .build()?;
+        let client = crate::http::http_client()?;
         Ok(Self {
             client,
             login,
@@ -188,7 +183,7 @@ impl Mirror {
     fn write_index(&self, index: &Index) -> Result<(), FetchError> {
         fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_vec_pretty(index).map_err(std::io::Error::other)?;
-        write_replacing(&self.index_path(), &bytes)?;
+        crate::fs_util::write_atomic(&self.index_path(), &bytes)?;
         Ok(())
     }
 }
@@ -283,14 +278,6 @@ pub(super) fn partial_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".part");
     PathBuf::from(name)
-}
-
-/// Replaces the file at `path` with `bytes` in one step, so that readers
-/// never see half a file.
-pub(super) fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let partial = partial_path(path);
-    fs::write(&partial, bytes)?;
-    fs::rename(partial, path)
 }
 
 /// The files of a directory listing, or `None` when `html` is not one.

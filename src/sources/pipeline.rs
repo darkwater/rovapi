@@ -14,7 +14,7 @@ use super::{
     build::{BuildSummary, FeedBuilder, select_netex},
     chb,
     days::DateRange,
-    fetch::{Mirror, RemoteFile, newest, percent_encode, write_replacing},
+    fetch::{Mirror, RemoteFile, newest, percent_encode},
     iff, netex,
     rail_shapes::{OVERPASS_QUERY, RailNetwork},
 };
@@ -179,8 +179,8 @@ async fn update_rail_network(root: &Path) -> Result<PathBuf, PipelineError> {
         return Ok(path);
     }
     tracing::info!("downloading the railway network from OpenStreetMap");
-    let client = reqwest::Client::builder()
-        .user_agent("rovapi")
+    // Overpass takes minutes to answer, then sends the network at once.
+    let client = crate::http::http_client_builder()
         .timeout(std::time::Duration::from_secs(900))
         .build()?;
     let response = client
@@ -193,7 +193,7 @@ async fn update_rail_network(root: &Path) -> Result<PathBuf, PipelineError> {
     let bytes = response.bytes().await?;
     // Validate before replacing a working copy.
     RailNetwork::from_overpass_json(&bytes[..])?;
-    write_replacing(&path, &bytes)?;
+    crate::fs_util::write_atomic(&path, &bytes)?;
     Ok(path)
 }
 
