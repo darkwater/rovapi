@@ -1,11 +1,14 @@
 //! HTTP handlers. Each one validates its input, then runs one storage query on
 //! the active schedule.
 
+pub(crate) mod alerts;
 pub(crate) mod live;
+pub(crate) mod realtime;
 pub(crate) mod routes;
 pub(crate) mod schedule;
 pub(crate) mod stops;
 pub(crate) mod trips;
+pub(crate) mod vehicle_day;
 pub(crate) mod vehicles;
 
 use std::sync::Arc;

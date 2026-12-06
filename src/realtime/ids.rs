@@ -33,6 +33,36 @@ impl JourneyKey {
     }
 }
 
+/// One journey run: the planned journey (reinforcement 0) or an extra
+/// vehicle on it.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct RunKey {
+    pub journey: JourneyKey,
+    pub reinforcement: u32,
+}
+
+impl RunKey {
+    pub fn planned(journey: JourneyKey) -> Self {
+        Self {
+            journey,
+            reinforcement: 0,
+        }
+    }
+
+    pub fn is_planned(&self) -> bool {
+        self.reinforcement == 0
+    }
+}
+
+/// A journey's call at a stop as KV6 and KV17 name it: the operator stop
+/// code, and which visit to that stop it is (0 for the first), as a journey
+/// can call at one stop more than once.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct StopVisit {
+    pub code: String,
+    pub visit: u32,
+}
+
 /// A scheduled trip's GTFS `realtime_trip_id`: what realtime sources call it,
 /// regardless of date.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

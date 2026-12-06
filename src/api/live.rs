@@ -52,9 +52,7 @@ pub(crate) async fn live(
     State(state): super::State,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let realtime = state.realtime.clone().ok_or_else(|| {
-        ApiError::unavailable("realtime_unavailable", "realtime data is disabled")
-    })?;
+    let realtime = Arc::clone(super::vehicles::realtime(&state)?);
     Ok(upgrade.on_upgrade(move |socket| serve(socket, state, realtime)))
 }
 

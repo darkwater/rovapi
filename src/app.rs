@@ -25,7 +25,7 @@ use tower_http::{
 use tracing::Level;
 
 use crate::{
-    api::{live, routes, schedule, stops, trips, vehicles},
+    api::{alerts, live, routes, schedule, stops, trips, vehicle_day, vehicles},
     error::{method_not_allowed, not_found},
     health::{live, ready},
     realtime::state::RealtimeState,
@@ -122,9 +122,9 @@ pub fn router(state: AppState) -> Router {
         .route("/vehicles/in-rect", get(vehicles::in_rect))
         .route("/vehicles/live", get(live::live))
         .route("/vehicles/{id}", get(vehicles::details))
-        .route("/vehicles/{id}/trips", get(vehicles::trips))
+        .route("/vehicles/{id}/trips", get(vehicle_day::trips))
         .route("/realtime", get(vehicles::status))
-        .route("/alerts", get(vehicles::all_alerts))
+        .route("/alerts", get(alerts::all_alerts))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(Arc::new(state))

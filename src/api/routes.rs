@@ -6,12 +6,14 @@ use rovapi_models::{
 };
 
 use super::{
-    PathParam, QueryParams, limit, list_limit, path, query, run,
-    vehicles::{ScheduledCall, call_realtime},
+    PathParam, QueryParams, limit, list_limit, path, query,
+    realtime::{CallRef, RealtimeLookup, TripRun},
+    run,
 };
 use crate::{
     error::ApiError,
     gtfs::service_day::OperatingDay,
+    realtime::progress::CallTimes,
     storage::{RouteTripsFilter, decode_route_trips_cursor},
 };
 
@@ -55,7 +57,8 @@ pub(crate) async fn trips(
         })
         .transpose()?;
     let limit = limit(params.limit, DEFAULT_LIMIT, MAX_LIMIT)?;
-    run(&state, move |store, reader| {
+    let realtime = state.realtime.clone();
+    let (mut page, lookup) = run(&state, move |store, reader| {
         let filter = RouteTripsFilter {
             day: params.date.map_or_else(
                 || OperatingDay::containing(Timestamp::now(), reader.timezone()),
@@ -65,25 +68,27 @@ pub(crate) async fn trips(
             after,
             limit,
         };
-        store.route_trips(&id, &filter)
+        let Some(page) = store.route_trips(&id, &filter)? else {
+            return Ok(None);
+        };
+        let runs = page.trips.iter().map(|trip| TripRun {
+            trip_id: trip.trip.id.as_str(),
+            realtime_id: trip.trip.realtime_id.as_deref(),
+            service_date: trip.service_date,
+        });
+        let lookup = RealtimeLookup::build(store, realtime.as_ref(), runs, false)?;
+        Ok(Some((page, lookup)))
     })
     .await?
-    .ok_or_else(|| ApiError::not_found("route does not exist"))
-    .map(|mut page| {
-        for trip in &mut page.trips {
-            trip.realtime = call_realtime(
-                &state,
-                ScheduledCall {
-                    realtime_id: trip.trip.realtime_id.as_deref(),
-                    service_date: trip.service_date,
-                    stop_id: None,
-                    arrival: trip.last_arrival,
-                    departure: trip.first_departure,
-                    placement: None,
-                    train_numbers: None,
-                },
-            );
-        }
-        Json(page)
-    })
+    .ok_or_else(|| ApiError::not_found("route does not exist"))?;
+    for trip in &mut page.trips {
+        trip.realtime = lookup.call(&CallRef {
+            trip_id: trip.trip.id.as_str(),
+            service_date: trip.service_date,
+            stop_sequence: None,
+            stop_id: None,
+            scheduled: CallTimes::new(trip.last_arrival, trip.first_departure),
+        });
+    }
+    Ok(Json(page))
 }

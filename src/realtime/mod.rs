@@ -13,13 +13,14 @@ pub mod kv15;
 pub mod kv17;
 pub mod kv6;
 pub mod kv8;
+pub mod progress;
 pub mod state;
 
 use std::fmt;
 
 use jiff::Timestamp;
 
-pub use ids::{JourneyKey, RealtimeTripId, VehicleKey, VehicleRef};
+pub use ids::{JourneyKey, RealtimeTripId, RunKey, StopVisit, VehicleKey, VehicleRef};
 
 /// KV6 message types, in the order a journey normally produces them.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]

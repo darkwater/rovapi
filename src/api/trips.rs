@@ -2,10 +2,11 @@ use axum::{Json, extract::State};
 use rovapi_models::{TripDetails, TripQuery, TripShape};
 
 use super::{
-    PathParam, QueryParams, path, query, run,
-    vehicles::{ScheduledCall, call_codes, call_realtime, train_numbers},
+    PathParam, QueryParams, path, query,
+    realtime::{CallRef, RealtimeLookup, TripRun},
+    run,
 };
-use crate::error::ApiError;
+use crate::{error::ApiError, realtime::progress::CallTimes};
 
 pub(crate) async fn details(
     State(state): super::State,
@@ -14,39 +15,30 @@ pub(crate) async fn details(
 ) -> Result<Json<TripDetails>, ApiError> {
     let id = path(id)?;
     let params = query(params)?;
-    let mut trip = run(&state, move |store, _| store.trip_details(&id, params.date))
-        .await?
-        .ok_or_else(|| ApiError::not_found("trip does not exist"))?;
-    if let Some(date) = trip.service_date {
-        let codes = call_codes(
-            &state,
-            vec![(
-                trip.trip.id.to_string(),
-                trip.trip.realtime_id.clone(),
-                date,
-            )],
-        )
-        .await?;
-        let calls = codes.get(trip.trip.id.as_str());
-        let parts = train_numbers(
-            &state,
-            vec![(trip.trip.id.to_string(), trip.trip.realtime_id.clone())],
-        )
-        .await?;
-        let parts = parts.get(trip.trip.id.as_str());
+    let realtime = state.realtime.clone();
+    let (mut trip, lookup) = run(&state, move |store, _| {
+        let Some(trip) = store.trip_details(&id, params.date)? else {
+            return Ok(None);
+        };
+        let runs = trip.service_date.map(|service_date| TripRun {
+            trip_id: trip.trip.id.as_str(),
+            realtime_id: trip.trip.realtime_id.as_deref(),
+            service_date,
+        });
+        let lookup = RealtimeLookup::build(store, realtime.as_ref(), runs, true)?;
+        Ok(Some((trip, lookup)))
+    })
+    .await?
+    .ok_or_else(|| ApiError::not_found("trip does not exist"))?;
+    if let Some(service_date) = trip.service_date {
         for call in &mut trip.calls {
-            call.realtime = call_realtime(
-                &state,
-                ScheduledCall {
-                    realtime_id: trip.trip.realtime_id.as_deref(),
-                    service_date: date,
-                    stop_id: Some(call.stop.id.as_str()),
-                    arrival: call.arrival,
-                    departure: call.departure,
-                    placement: calls.map(|calls| (calls, call.stop_sequence)),
-                    train_numbers: parts.map(|parts| (parts.as_slice(), call.stop_sequence)),
-                },
-            );
+            call.realtime = lookup.call(&CallRef {
+                trip_id: trip.trip.id.as_str(),
+                service_date,
+                stop_sequence: Some(call.stop_sequence),
+                stop_id: Some(call.stop.id.as_str()),
+                scheduled: CallTimes::new(call.arrival, call.departure),
+            });
         }
     }
     Ok(Json(trip))

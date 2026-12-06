@@ -12,18 +12,19 @@ use std::{
 
 use jiff::{SignedDuration, Timestamp, civil::Date};
 
-use rovapi_models::{Bounds, LivePosition, VehicleId, Waypoint};
+use rovapi_models::{Bounds, LivePosition, TripProgress, VehicleId, Waypoint};
 
 use crate::geo::LatLon;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use super::{
-    JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation, RealtimeTripId, VehicleKey,
-    VehicleRef,
+    JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation, RealtimeTripId, RunKey, StopVisit,
+    VehicleKey, VehicleRef,
     infoplus::{TrainDeparture, TrainPosition, TrainRun},
     kv8::{Kv8Pass, PassStatus},
     kv15::{Kv15Change, MessageKey, StopMessage},
+    progress::delay_seconds,
 };
 
 /// A vehicle is reported as stale when it has not reported for this long.
@@ -101,32 +102,22 @@ pub enum LiveChange {
 /// The changes from one received message, in order.
 pub type LiveBatch = Arc<[LiveChange]>;
 
-/// Where a journey is in its life cycle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum JourneyProgress {
-    /// A vehicle is assigned but has not left the first stop.
-    NotStarted,
-    Underway,
-    Finished,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JourneyStatus {
     /// Seconds behind schedule at the last report; negative when early.
     pub punctuality: Option<i32>,
     pub vehicle: Option<VehicleKey>,
-    pub progress: JourneyProgress,
+    pub progress: TripProgress,
     pub last_kind: Option<Kv6Kind>,
-    /// Operator stop code of the last stop reported, and which visit to it.
-    pub last_stop: Option<String>,
-    pub last_passage: u32,
+    /// The last stop reported.
+    pub last_stop: Option<StopVisit>,
     /// Metres driven since `last_stop`, as of the last report that named
     /// that stop. Reports at a stop usually leave it out.
     #[serde(default)]
     pub distance_since_last_stop: Option<u32>,
     pub cancelled: bool,
-    /// Stops the journey no longer calls at: (operator stop code, visit).
-    pub skipped: Vec<(String, u32)>,
+    /// Stops the journey no longer calls at.
+    pub skipped: Vec<StopVisit>,
     /// Explanations from KV17, for the journey or for one of its stops.
     pub messages: Vec<JourneyMessage>,
     /// Time of the newest report about this journey.
@@ -135,9 +126,9 @@ pub struct JourneyStatus {
     pub cancellation_at: Option<Timestamp>,
     /// Time of the newest KV6 report; older KV6 reports are ignored.
     pub kv6_at: Option<Timestamp>,
-    /// What was reported at each stop passed: (operator stop code, visit).
+    /// What was reported at each stop passed.
     #[serde(default)]
-    pub passages: Vec<((String, u32), StopPassage)>,
+    pub passages: Vec<(StopVisit, StopPassage)>,
     /// GOVI's predictions per stop (KV8), in no particular order.
     #[serde(default)]
     pub predictions: Vec<StopPrediction>,
@@ -166,7 +157,7 @@ impl StopPrediction {
     /// How far GOVI expects the journey to be from its schedule here.
     pub fn delay(&self) -> Option<i32> {
         let late = |expected: Option<Timestamp>, target: Option<Timestamp>| {
-            i32::try_from(expected?.duration_since(target?).as_secs()).ok()
+            delay_seconds(expected?, target?)
         };
         late(self.expected_departure, self.target_departure)
             .or_else(|| late(self.expected_arrival, self.target_arrival))
@@ -185,20 +176,19 @@ pub struct StopPassage {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JourneyMessage {
-    /// The stop (operator stop code, visit) it is about, if any.
-    pub stop: Option<(String, u32)>,
+    /// The stop it is about, if any.
+    pub stop: Option<StopVisit>,
     pub text: String,
 }
 
 impl JourneyStatus {
-    fn new(observed_at: Timestamp) -> Self {
+    pub(crate) fn new(observed_at: Timestamp) -> Self {
         Self {
             punctuality: None,
             vehicle: None,
-            progress: JourneyProgress::NotStarted,
+            progress: TripProgress::NotStarted,
             last_kind: None,
             last_stop: None,
-            last_passage: 0,
             distance_since_last_stop: None,
             cancelled: false,
             skipped: Vec::new(),
@@ -209,18 +199,6 @@ impl JourneyStatus {
             passages: Vec::new(),
             predictions: Vec::new(),
         }
-    }
-
-    /// GOVI's prediction for a visit to a stop: the `visit`-th time the
-    /// journey calls at `code`, in journey order.
-    pub fn prediction(&self, (code, visit): &(String, u32)) -> Option<&StopPrediction> {
-        let mut visits: Vec<&StopPrediction> = self
-            .predictions
-            .iter()
-            .filter(|prediction| prediction.user_stop_code == *code)
-            .collect();
-        visits.sort_by_key(|prediction| prediction.order);
-        visits.get(*visit as usize).copied()
     }
 
     fn apply_prediction(&mut self, pass: Kv8Pass) {
@@ -250,7 +228,7 @@ impl JourneyStatus {
     }
 
     /// What was reported at a visit to a stop, if anything.
-    pub fn passage(&self, stop: &(String, u32)) -> Option<&StopPassage> {
+    pub fn passage(&self, stop: &StopVisit) -> Option<&StopPassage> {
         self.passages
             .iter()
             .find(|(at, _)| at == stop)
@@ -260,7 +238,7 @@ impl JourneyStatus {
     /// Records an arrival or departure report at a stop.
     fn record_passage(
         &mut self,
-        stop: (String, u32),
+        stop: StopVisit,
         kind: Kv6Kind,
         at: Timestamp,
         delay: Option<i32>,
@@ -296,7 +274,7 @@ impl JourneyStatus {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleStatus {
-    pub journey: Option<(JourneyKey, u32)>,
+    pub journey: Option<RunKey>,
     pub position: Option<LatLon>,
     /// Heading in degrees clockwise from north, from the vehicle's movement.
     pub bearing: Option<f64>,
@@ -328,7 +306,7 @@ impl Default for RealtimeState {
 
 #[derive(Default)]
 struct Inner {
-    journeys: HashMap<(JourneyKey, u32), JourneyStatus>,
+    journeys: HashMap<RunKey, JourneyStatus>,
     vehicles: HashMap<VehicleKey, VehicleStatus>,
     sources: HashMap<String, SourceStatus>,
     messages: HashMap<MessageKey, StopMessage>,
@@ -445,7 +423,7 @@ impl Point {
 /// What survives a restart: state that is only sent when it changes.
 #[derive(Default, Serialize, Deserialize)]
 struct Checkpoint {
-    journeys: Vec<(JourneyKey, u32, JourneyStatus)>,
+    journeys: Vec<(RunKey, JourneyStatus)>,
     messages: Vec<StopMessage>,
 }
 
@@ -651,7 +629,10 @@ impl RealtimeState {
     pub fn apply_kv8(&self, passes: impl IntoIterator<Item = Kv8Pass>) {
         let mut inner = self.write();
         for pass in passes {
-            let key = (pass.journey.clone(), pass.reinforcement);
+            let key = RunKey {
+                journey: pass.journey.clone(),
+                reinforcement: pass.reinforcement,
+            };
             let journey = inner
                 .journeys
                 .entry(key)
@@ -709,9 +690,7 @@ impl RealtimeState {
                     .journeys
                     .iter()
                     .filter(|(_, journey)| journey.changed())
-                    .map(|((key, reinforcement), journey)| {
-                        (key.clone(), *reinforcement, journey.clone())
-                    })
+                    .map(|(key, journey)| (key.clone(), journey.clone()))
                     .collect(),
                 messages: inner.messages.values().cloned().collect(),
             }
@@ -733,11 +712,8 @@ impl RealtimeState {
             serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
         {
             let mut inner = self.write();
-            for (key, reinforcement, journey) in checkpoint.journeys {
-                inner
-                    .journeys
-                    .entry((key, reinforcement))
-                    .or_insert(journey);
+            for (key, journey) in checkpoint.journeys {
+                inner.journeys.entry(key).or_insert(journey);
             }
             for message in checkpoint.messages {
                 inner.messages.entry(message.key.clone()).or_insert(message);
@@ -758,7 +734,7 @@ impl RealtimeState {
     /// this operating day.
     pub fn journey_by_realtime_id(&self, realtime_id: &str, date: Date) -> Option<JourneyStatus> {
         let key = realtime_id.parse::<RealtimeTripId>().ok()?.on(date)?;
-        self.read().journeys.get(&(key, 0)).cloned()
+        self.read().journeys.get(&RunKey::planned(key)).cloned()
     }
 
     pub fn vehicle(&self, key: &VehicleKey) -> Option<VehicleStatus> {
@@ -874,7 +850,7 @@ fn vehicle_run(vehicle: &VehicleStatus) -> Option<LiveRun> {
     vehicle
         .journey
         .as_ref()
-        .map(|(journey, _)| LiveRun::Journey(journey.clone()))
+        .map(|run| LiveRun::Journey(run.journey.clone()))
 }
 
 fn train_position(train: &TrainPosition) -> LivePosition {
@@ -894,7 +870,10 @@ fn train_position(train: &TrainPosition) -> LivePosition {
 impl Inner {
     /// Applies one report; returns the position change it caused, if any.
     fn apply_kv6(&mut self, event: Kv6Event) -> Option<LiveChange> {
-        let key = (event.journey.clone(), event.reinforcement);
+        let key = RunKey {
+            journey: event.journey.clone(),
+            reinforcement: event.reinforcement,
+        };
         let vehicle_key = event.vehicle_number.map(|number| VehicleKey {
             data_owner: event.journey.data_owner.clone(),
             number,
@@ -914,34 +893,35 @@ impl Inner {
             journey.punctuality = event.punctuality;
         }
         if let Some(code) = &event.user_stop_code {
-            journey.last_stop = Some(code.clone());
-            journey.last_passage = event.passage_sequence.unwrap_or(0);
+            let stop = StopVisit {
+                code: code.clone(),
+                visit: event.passage_sequence.unwrap_or(0),
+            };
             journey.distance_since_last_stop = event.distance_since_last_stop;
             if matches!(
                 event.kind,
                 Kv6Kind::Arrival | Kv6Kind::OnStop | Kv6Kind::Departure
             ) {
                 journey.record_passage(
-                    (code.clone(), journey.last_passage),
+                    stop.clone(),
                     event.kind,
                     event.timestamp,
                     event.punctuality,
                 );
             }
+            journey.last_stop = Some(stop);
         }
         if vehicle_key.is_some() {
             journey.vehicle.clone_from(&vehicle_key);
         }
         journey.progress = match event.kind {
             Kv6Kind::Init | Kv6Kind::Delay => journey.progress,
-            Kv6Kind::End => JourneyProgress::Finished,
+            Kv6Kind::End => TripProgress::Finished,
             // Arriving at or waiting at the first stop is not yet underway.
-            Kv6Kind::Arrival | Kv6Kind::OnStop
-                if journey.progress == JourneyProgress::NotStarted =>
-            {
-                JourneyProgress::NotStarted
+            Kv6Kind::Arrival | Kv6Kind::OnStop if journey.progress == TripProgress::NotStarted => {
+                TripProgress::NotStarted
             }
-            _ => JourneyProgress::Underway,
+            _ => TripProgress::Underway,
         };
         let punctuality = journey.punctuality;
 
@@ -997,12 +977,16 @@ impl Inner {
     fn apply_kv17(&mut self, mutation: Kv17Mutation) {
         let journey = self
             .journeys
-            .entry((mutation.journey, mutation.reinforcement))
+            .entry(RunKey {
+                journey: mutation.journey,
+                reinforcement: mutation.reinforcement,
+            })
             .or_insert_with(|| JourneyStatus::new(mutation.timestamp));
         journey.observed_at = journey.observed_at.max(mutation.timestamp);
-        let stop = mutation
-            .user_stop_code
-            .map(|code| (code, mutation.passage_sequence));
+        let stop = mutation.user_stop_code.map(|code| StopVisit {
+            code,
+            visit: mutation.passage_sequence,
+        });
         match (mutation.change, stop) {
             (change @ (JourneyChange::Cancel | JourneyChange::Recover), None) => {
                 // Only a newer cancellation or recovery replaces an older one.
@@ -1047,34 +1031,6 @@ fn active(message: &StopMessage, now: Timestamp) -> bool {
         && message.ends_at.is_none_or(|end| end > now)
 }
 
-/// Expected times for one scheduled call, from a journey's punctuality.
-///
-/// The delay is assumed to persist for the rest of the journey, except that a
-/// vehicle running early waits at stops: it is not expected to depart before
-/// its scheduled time. Before the journey is underway, a vehicle cannot leave
-/// earlier than scheduled either.
-pub fn expected_times(
-    journey: &JourneyStatus,
-    scheduled_arrival: Option<Timestamp>,
-    scheduled_departure: Option<Timestamp>,
-) -> (Option<Timestamp>, Option<Timestamp>) {
-    let Some(delay) = journey
-        .punctuality
-        .map(|seconds| SignedDuration::from_secs(seconds.into()))
-    else {
-        return (None, None);
-    };
-    let late_only = delay.max(SignedDuration::ZERO);
-    let arrival_delay = match journey.progress {
-        JourneyProgress::Underway => delay,
-        _ => late_only,
-    };
-    (
-        scheduled_arrival.map(|at| at + arrival_delay),
-        scheduled_departure.map(|at| at + late_only),
-    )
-}
-
 fn contains(bounds: &Bounds, position: LatLon) -> bool {
     bounds.contains(position.lat, position.lon)
 }
@@ -1091,6 +1047,13 @@ mod tests {
             min_lon,
             max_lat,
             max_lon,
+        }
+    }
+
+    fn visit(code: &str, visit: u32) -> StopVisit {
+        StopVisit {
+            code: code.to_owned(),
+            visit,
         }
     }
 
@@ -1151,16 +1114,25 @@ mod tests {
         let journey = state
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
-        let expected = |code: &str, visit| {
-            journey
-                .prediction(&(code.to_owned(), visit))
-                .and_then(|prediction| prediction.expected_arrival)
-                .map(|at| at.to_string())
-        };
-        assert_eq!(expected("A", 0).as_deref(), Some("2026-12-04T10:10:00Z"));
-        assert_eq!(expected("A", 1).as_deref(), Some("2026-12-04T10:20:00Z"));
-        assert_eq!(expected("B", 0).as_deref(), Some("2026-12-04T10:15:00Z"));
-        assert_eq!(expected("A", 2), None);
+        let mut kept: Vec<_> = journey
+            .predictions
+            .iter()
+            .map(|prediction| {
+                (
+                    prediction.order,
+                    prediction.expected_arrival.unwrap().to_string(),
+                )
+            })
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                (1, "2026-12-04T10:10:00Z".to_owned()),
+                (2, "2026-12-04T10:15:00Z".to_owned()),
+                (3, "2026-12-04T10:20:00Z".to_owned()),
+            ]
+        );
 
         // Dropped once the journey has been quiet for a while.
         state.prune("2026-12-04T11:00:00Z".parse().unwrap());
@@ -1191,7 +1163,7 @@ mod tests {
         let journey = state
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
-        let first = journey.passage(&("A".to_owned(), 0)).unwrap();
+        let first = journey.passage(&visit("A", 0)).unwrap();
         assert_eq!(
             first.arrived_at,
             Some("2026-12-04T10:00:00Z".parse().unwrap())
@@ -1202,9 +1174,9 @@ mod tests {
             Some("2026-12-04T10:00:50Z".parse().unwrap())
         );
         assert_eq!(first.departure_delay, Some(50));
-        let next = journey.passage(&("B".to_owned(), 0)).unwrap();
+        let next = journey.passage(&visit("B", 0)).unwrap();
         assert_eq!((next.arrival_delay, next.departed_at), (Some(60), None));
-        let again = journey.passage(&("A".to_owned(), 1)).unwrap();
+        let again = journey.passage(&visit("A", 1)).unwrap();
         assert_eq!((again.arrived_at, again.departure_delay), (None, Some(90)));
     }
 
@@ -1217,7 +1189,10 @@ mod tests {
         let journey = state
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
-        assert_eq!(journey.last_stop.as_deref(), Some("02174"));
+        assert_eq!(
+            journey.last_stop.as_ref().map(|stop| stop.code.as_str()),
+            Some("02174")
+        );
         assert_eq!(journey.distance_since_last_stop, Some(240));
 
         // Arriving at the next stop names it without a distance.
@@ -1227,7 +1202,10 @@ mod tests {
         let journey = state
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
-        assert_eq!(journey.last_stop.as_deref(), Some("02175"));
+        assert_eq!(
+            journey.last_stop.as_ref().map(|stop| stop.code.as_str()),
+            Some("02175")
+        );
         assert_eq!(journey.distance_since_last_stop, None);
     }
 
@@ -1430,7 +1408,7 @@ mod tests {
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
         assert_eq!(status.punctuality, Some(90));
-        assert_eq!(status.progress, JourneyProgress::Underway);
+        assert_eq!(status.progress, TripProgress::Underway);
         let vehicle = state
             .vehicle(&VehicleKey {
                 data_owner: "GVB".to_owned(),
@@ -1465,7 +1443,7 @@ mod tests {
         let journey = state
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
-        assert_eq!(journey.progress, JourneyProgress::Finished);
+        assert_eq!(journey.progress, TripProgress::Finished);
     }
 
     #[test]
@@ -1496,27 +1474,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn early_vehicles_are_not_expected_to_depart_early() {
-        let at = |value: &str| value.parse::<Timestamp>().unwrap();
-        let mut status = JourneyStatus::new(at("2026-12-04T10:00:00Z"));
-        status.punctuality = Some(-120);
-        status.progress = JourneyProgress::Underway;
-        let scheduled = Some(at("2026-12-04T10:10:00Z"));
-        assert_eq!(
-            expected_times(&status, scheduled, scheduled),
-            (Some(at("2026-12-04T10:08:00Z")), scheduled)
-        );
-        status.punctuality = Some(300);
-        assert_eq!(
-            expected_times(&status, scheduled, scheduled),
-            (
-                Some(at("2026-12-04T10:15:00Z")),
-                Some(at("2026-12-04T10:15:00Z"))
-            )
-        );
-    }
-
     fn stop_mutation(change: JourneyChange, code: &str, at: &str) -> Kv17Mutation {
         Kv17Mutation {
             journey: journey(31484),
@@ -1544,7 +1501,7 @@ mod tests {
         let journey = state
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
-        assert_eq!(journey.skipped, [("A".to_owned(), 0)]);
+        assert_eq!(journey.skipped, [visit("A", 0)]);
         assert_eq!(journey.messages.len(), 1);
         assert!(!journey.cancelled);
         assert!(journey.changed());
@@ -1559,7 +1516,10 @@ mod tests {
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
         assert_eq!(journey.punctuality, Some(30));
-        assert_eq!(journey.last_stop.as_deref(), Some("02174"));
+        assert_eq!(
+            journey.last_stop.as_ref().map(|stop| stop.code.as_str()),
+            Some("02174")
+        );
     }
 
     fn stop_message(number: u32, ends_at: Option<&str>) -> StopMessage {
@@ -1650,7 +1610,7 @@ mod tests {
         let journey = restored
             .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 4))
             .unwrap();
-        assert_eq!(journey.skipped, [("A".to_owned(), 0)]);
+        assert_eq!(journey.skipped, [visit("A", 0)]);
         assert_eq!(restored.active_stop_messages(now).len(), 1);
         // Vehicles are not checkpointed; they report again within seconds.
         assert_eq!(restored.counts().1, 0);

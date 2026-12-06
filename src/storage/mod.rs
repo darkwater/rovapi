@@ -17,7 +17,8 @@ pub use import::ImportSummary;
 pub use pool::SqliteReader;
 pub use queries::{
     DayTrip, DepartureCursor, DepartureFilter, DepartureWindow, LinesWindow, NotFound,
-    RouteTripsFilter, decode_departure_cursor, decode_route_trips_cursor, encode_departure_cursor,
+    RouteTripsFilter, ScheduledRun, TrainPart, TrainParts, decode_departure_cursor,
+    decode_route_trips_cursor, encode_departure_cursor,
 };
 pub use store::SqliteStore;
 
