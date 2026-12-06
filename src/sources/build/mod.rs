@@ -13,6 +13,8 @@
 //! - trains are `IFF:{service}`; their realtime id is `IFF:{train number}`,
 //!   which NS InfoPlus messages refer to (with the operating date).
 
+mod rows;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
@@ -23,6 +25,10 @@ use std::{
 use jiff::civil::Date;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+use self::rows::{
+    AgencyRow, CalendarDateRow, Coordinate, Degrees, FeedInfoRow, Metres, RouteRow, ShapePointRow,
+    StopCodeRow, StopRow, StopTimeRow, Table, TrainNumberRow, TripRow,
+};
 use super::{
     chb::{ChbExport, StopAssignment},
     iff::IffTimetable,
@@ -127,32 +133,8 @@ fn dataset_key(path: &Path) -> String {
     }
 }
 
-/// One CSV table being written.
-struct Table {
-    name: &'static str,
-    writer: csv::Writer<BufWriter<File>>,
-}
-
-impl Table {
-    fn create(directory: &Path, name: &'static str, header: &[&str]) -> Result<Self, BuildError> {
-        let mut writer =
-            csv::Writer::from_writer(BufWriter::new(File::create(directory.join(name))?));
-        writer.write_record(header)?;
-        Ok(Self { name, writer })
-    }
-
-    fn row<I, T>(&mut self, fields: I) -> Result<(), BuildError>
-    where
-        I: IntoIterator<Item = T>,
-        T: AsRef<[u8]>,
-    {
-        self.writer.write_record(fields)?;
-        Ok(())
-    }
-}
-
 /// A stop the feed needs, collected while timetables are added.
-struct StopRow {
+struct Stop {
     name: String,
     /// The town, where the name alone does not say where the stop is.
     town: Option<String>,
@@ -164,21 +146,38 @@ struct StopRow {
     compass: Option<f64>,
 }
 
+impl Stop {
+    fn row(&self, id: &str) -> StopRow {
+        StopRow {
+            stop_id: id.to_owned(),
+            stop_name: self.name.clone(),
+            stop_lat: self.position.map(|position| Coordinate(position.lat)),
+            stop_lon: self.position.map(|position| Coordinate(position.lon)),
+            location_type: self.location_type,
+            parent_station: self.parent.clone(),
+            platform_code: self.platform_code.clone(),
+            wheelchair: self.wheelchair,
+            compass_direction: self.compass.map(Degrees),
+            stop_town: self.town.clone(),
+        }
+    }
+}
+
 /// Writes a GTFS feed from NDOV sources.
 pub struct FeedBuilder {
     directory: PathBuf,
-    agencies: Table,
-    routes: Table,
-    trips: Table,
-    stop_times: Table,
-    shapes: Table,
-    calendar_dates: Table,
-    stop_codes: Table,
-    train_numbers: Table,
-    quays: HashMap<String, (String, StopRow)>,
-    stop_places: HashMap<String, StopRow>,
+    agencies: Table<AgencyRow>,
+    routes: Table<RouteRow>,
+    trips: Table<TripRow>,
+    stop_times: Table<StopTimeRow>,
+    shapes: Table<ShapePointRow>,
+    calendar_dates: Table<CalendarDateRow>,
+    stop_codes: Table<StopCodeRow>,
+    train_numbers: Table<TrainNumberRow>,
+    quays: HashMap<String, (String, Stop)>,
+    stop_places: HashMap<String, Stop>,
     assignments: HashMap<(String, String), String>,
-    stops: BTreeMap<String, StopRow>,
+    stops: BTreeMap<String, Stop>,
     agency_ids: HashSet<String>,
     route_ids: HashSet<String>,
     trip_ids: HashSet<String>,
@@ -198,7 +197,6 @@ impl FeedBuilder {
     ) -> Result<Self, BuildError> {
         let directory = directory.into();
         fs::create_dir_all(&directory)?;
-        let table = |name, header: &[&str]| Table::create(&directory, name, header);
         let mut quays = HashMap::new();
         let mut stop_places = HashMap::new();
         for place in register.stop_places {
@@ -221,7 +219,7 @@ impl FeedBuilder {
                     quay.code.clone(),
                     (
                         place.code.clone(),
-                        StopRow {
+                        Stop {
                             name: name.clone(),
                             town: town.clone(),
                             position: quay.position,
@@ -236,7 +234,7 @@ impl FeedBuilder {
             }
             stop_places.insert(
                 place.code.clone(),
-                StopRow {
+                Stop {
                     name,
                     town,
                     position: centre,
@@ -258,84 +256,14 @@ impl FeedBuilder {
             })
             .collect();
         Ok(Self {
-            agencies: table(
-                "agency.txt",
-                &[
-                    "agency_id",
-                    "agency_name",
-                    "agency_url",
-                    "agency_timezone",
-                    "agency_phone",
-                ],
-            )?,
-            routes: table(
-                "routes.txt",
-                &[
-                    "route_id",
-                    "agency_id",
-                    "route_short_name",
-                    "route_long_name",
-                    "route_type",
-                    "route_color",
-                    "route_text_color",
-                ],
-            )?,
-            trips: table(
-                "trips.txt",
-                &[
-                    "route_id",
-                    "service_id",
-                    "trip_id",
-                    "realtime_trip_id",
-                    "trip_headsign",
-                    "trip_short_name",
-                    "trip_long_name",
-                    "direction_id",
-                    "block_id",
-                    "shape_id",
-                    "wheelchair_accessible",
-                ],
-            )?,
-            stop_times: table(
-                "stop_times.txt",
-                &[
-                    "trip_id",
-                    "arrival_time",
-                    "departure_time",
-                    "stop_id",
-                    "stop_sequence",
-                    "pickup_type",
-                    "drop_off_type",
-                    "shape_dist_traveled",
-                ],
-            )?,
-            shapes: table(
-                "shapes.txt",
-                &[
-                    "shape_id",
-                    "shape_pt_lat",
-                    "shape_pt_lon",
-                    "shape_pt_sequence",
-                    "shape_dist_traveled",
-                ],
-            )?,
-            calendar_dates: table(
-                "calendar_dates.txt",
-                &["service_id", "date", "exception_type"],
-            )?,
-            stop_codes: table(
-                "stop_codes.txt",
-                &["stop_id", "data_owner", "user_stop_code"],
-            )?,
-            train_numbers: table(
-                "train_numbers.txt",
-                &[
-                    "trip_id",
-                    "train_number",
-                    "first_stop_sequence",
-                    "last_stop_sequence",
-                ],
-            )?,
+            agencies: Table::create(&directory)?,
+            routes: Table::create(&directory)?,
+            trips: Table::create(&directory)?,
+            stop_times: Table::create(&directory)?,
+            shapes: Table::create(&directory)?,
+            calendar_dates: Table::create(&directory)?,
+            stop_codes: Table::create(&directory)?,
+            train_numbers: Table::create(&directory)?,
             directory,
             quays,
             stop_places,
@@ -423,15 +351,15 @@ impl FeedBuilder {
                         .or(operator.and_then(|operator| operator.url.as_deref())),
                     operator.and_then(|operator| operator.phone.as_deref()),
                 )?;
-                self.route(
-                    &line.id,
-                    &agency_id,
-                    line.public_code.as_deref(),
-                    Some(line.name.as_str()),
-                    netex_route_type(line.mode),
-                    line.colour.as_deref(),
-                    line.text_colour.as_deref(),
-                )?;
+                self.route(RouteRow {
+                    route_id: line.id.clone(),
+                    agency_id,
+                    route_short_name: line.public_code.clone(),
+                    route_long_name: Some(line.name.clone()),
+                    route_type: netex_route_type(line.mode),
+                    route_color: line.colour.clone(),
+                    route_text_color: line.text_colour.clone(),
+                })?;
             }
             let shape = match &journey.shape {
                 Some(shape_id) => match written_shapes.get(shape_id.as_str()) {
@@ -451,50 +379,43 @@ impl FeedBuilder {
             };
             let service = self.service(journey_dates)?;
             let trip_id = self.unique_trip_id(&journey.id, file_index);
-            self.trips.row([
-                line.id.as_str(),
-                service.as_str(),
-                trip_id.as_str(),
-                &RealtimeTripId::Journey {
+            self.trips.push(&TripRow {
+                route_id: line.id.clone(),
+                service_id: service,
+                trip_id: trip_id.clone(),
+                realtime_trip_id: RealtimeTripId::Journey {
                     data_owner: line.data_owner_code.clone(),
                     line_planning_number: line.line_planning_number.clone().unwrap_or_default(),
                     journey_number: journey.journey_number,
                 }
                 .to_string(),
-                journey.headsign.as_deref().unwrap_or(""),
-                &journey.journey_number.to_string(),
-                "",
-                &journey
-                    .direction
-                    .map(|direction| direction.to_string())
-                    .unwrap_or_default(),
-                &journey
+                trip_headsign: journey.headsign.clone(),
+                trip_short_name: journey.journey_number,
+                trip_long_name: None,
+                direction_id: journey.direction,
+                block_id: journey
                     .block
                     .as_deref()
-                    .map(|block| format!("{}:{block}", line.data_owner_code))
-                    .unwrap_or_default(),
-                shape.as_deref().unwrap_or(""),
-                tristate(journey.wheelchair_accessible),
-            ])?;
+                    .map(|block| format!("{}:{block}", line.data_owner_code)),
+                shape_id: shape,
+                wheelchair: journey.wheelchair_accessible,
+            })?;
             self.summary.trips += 1;
             for (sequence, call) in journey.calls.iter().enumerate() {
                 let Some(point) = points.get(call.stop_point.as_str()) else {
                     continue;
                 };
                 let stop_id = self.netex_stop(&line.data_owner_code, point);
-                self.stop_times.row([
-                    trip_id.as_str(),
-                    &time(call.arrival.or(call.departure)),
-                    &time(call.departure.or(call.arrival)),
-                    stop_id.as_str(),
-                    &(sequence + 1).to_string(),
-                    if call.boarding { "" } else { "1" },
-                    if call.alighting { "" } else { "1" },
-                    &call
-                        .distance
-                        .map(|distance| format!("{distance:.1}"))
-                        .unwrap_or_default(),
-                ])?;
+                self.stop_times.push(&StopTimeRow {
+                    trip_id: trip_id.clone(),
+                    arrival_time: time(call.arrival.or(call.departure)),
+                    departure_time: time(call.departure.or(call.arrival)),
+                    stop_id,
+                    stop_sequence: sequence as u32 + 1,
+                    pickup: call.boarding,
+                    drop_off: call.alighting,
+                    shape_dist_traveled: call.distance.map(Metres),
+                })?;
                 self.summary.stop_times += 1;
             }
         }
@@ -523,7 +444,7 @@ impl FeedBuilder {
                     self.summary.stops_outside_register += 1;
                     self.stops.insert(
                         id.clone(),
-                        StopRow {
+                        Stop {
                             name: point.name.clone(),
                             town: None,
                             position: point.position,
@@ -627,19 +548,19 @@ impl FeedBuilder {
                         .get(code)
                         .map_or(code.to_owned(), |s| s.name.clone())
                 };
-                self.route(
-                    &route_id,
-                    &agency_id,
-                    Some(mode_name),
-                    Some(&format!(
+                self.route(RouteRow {
+                    route_id: route_id.clone(),
+                    agency_id,
+                    route_short_name: Some(mode_name.to_owned()),
+                    route_long_name: Some(format!(
                         "{} – {} ({mode}{series})",
                         name(first),
                         name(last)
                     )),
                     route_type,
-                    None,
-                    None,
-                )?;
+                    route_color: None,
+                    route_text_color: None,
+                })?;
             }
 
             let shape = match network.filter(|_| route_type == 2) {
@@ -676,15 +597,7 @@ impl FeedBuilder {
                         } else {
                             let id = format!("rail:{}", shapes.len() + 1);
                             self.shape_ids.insert(id.clone());
-                            for (sequence, point) in line.points.iter().enumerate() {
-                                self.shapes.row([
-                                    id.as_str(),
-                                    &format!("{:.6}", point.position.lat),
-                                    &format!("{:.6}", point.position.lon),
-                                    &(sequence + 1).to_string(),
-                                    &format!("{:.1}", point.distance),
-                                ])?;
-                            }
+                            self.shape_points(&id, &line.points)?;
                             shapes.insert(codes.clone(), Some((id, distances)));
                         }
                     }
@@ -699,19 +612,19 @@ impl FeedBuilder {
             let headsign = stations
                 .get(last_call.station.as_str())
                 .map_or(last_call.station.as_str(), |station| station.name.as_str());
-            self.trips.row([
-                route_id.as_str(),
-                service_id.as_str(),
-                trip_id.as_str(),
-                &RealtimeTripId::Train(number).to_string(),
-                headsign,
-                &number.to_string(),
-                mode_name,
-                "",
-                "",
-                shape.as_ref().map_or("", |(id, _)| id.as_str()),
-                "",
-            ])?;
+            self.trips.push(&TripRow {
+                route_id,
+                service_id,
+                trip_id: trip_id.clone(),
+                realtime_trip_id: RealtimeTripId::Train(number).to_string(),
+                trip_headsign: Some(headsign.to_owned()),
+                trip_short_name: number,
+                trip_long_name: Some(mode_name.to_owned()),
+                direction_id: None,
+                block_id: None,
+                shape_id: shape.as_ref().map(|(id, _)| id.clone()),
+                wheelchair: None,
+            })?;
             self.summary.trips += 1;
             self.summary.rail_services += 1;
 
@@ -727,12 +640,12 @@ impl FeedBuilder {
                         .map(|(sequence, _)| sequence + 1)
                         .collect();
                     if let (Some(first), Some(last)) = (sequences.first(), sequences.last()) {
-                        self.train_numbers.row([
-                            trip_id.as_str(),
-                            &number.to_string(),
-                            &first.to_string(),
-                            &last.to_string(),
-                        ])?;
+                        self.train_numbers.push(&TrainNumberRow {
+                            trip_id: trip_id.clone(),
+                            train_number: *number,
+                            first_stop_sequence: *first as u32,
+                            last_stop_sequence: *last as u32,
+                        })?;
                     }
                 }
             }
@@ -754,18 +667,16 @@ impl FeedBuilder {
                     .filter(|distance| distance.is_finite());
                 let first = sequence == 0;
                 let last = sequence + 1 == stops.len();
-                self.stop_times.row([
-                    trip_id.as_str(),
-                    &time(call.arrival.or(call.departure)),
-                    &time(call.departure.or(call.arrival)),
-                    stop_id.as_str(),
-                    &(sequence + 1).to_string(),
-                    if last { "1" } else { "" },
-                    if first { "1" } else { "" },
-                    &distance
-                        .map(|distance| format!("{distance:.1}"))
-                        .unwrap_or_default(),
-                ])?;
+                self.stop_times.push(&StopTimeRow {
+                    trip_id: trip_id.clone(),
+                    arrival_time: time(call.arrival.or(call.departure)),
+                    departure_time: time(call.departure.or(call.arrival)),
+                    stop_id,
+                    stop_sequence: sequence as u32 + 1,
+                    pickup: !last,
+                    drop_off: !first,
+                    shape_dist_traveled: distance.map(Metres),
+                })?;
                 self.summary.stop_times += 1;
             }
         }
@@ -787,7 +698,7 @@ impl FeedBuilder {
                 format!("IFF:{station_code}")
             };
         if !self.stops.contains_key(&parent) {
-            let row = self.stop_places.remove(&parent).unwrap_or(StopRow {
+            let row = self.stop_places.remove(&parent).unwrap_or(Stop {
                 name: station.map_or(station_code.to_owned(), |station| station.name.clone()),
                 town: None,
                 position: None,
@@ -810,7 +721,7 @@ impl FeedBuilder {
         }
         let name = self.stops[&parent].name.clone();
         let id = format!("{parent}:{}", track.unwrap_or(""));
-        self.stops.entry(id.clone()).or_insert(StopRow {
+        self.stops.entry(id.clone()).or_insert(Stop {
             name,
             town: None,
             position: station_position,
@@ -831,40 +742,24 @@ impl FeedBuilder {
         phone: Option<&str>,
     ) -> Result<(), BuildError> {
         if self.agency_ids.insert(id.to_owned()) {
-            self.agencies.row([
-                id,
-                name,
-                url.filter(|url| !url.is_empty())
-                    .unwrap_or("https://ndovloket.nl"),
-                TIMEZONE,
-                phone.unwrap_or(""),
-            ])?;
+            self.agencies.push(&AgencyRow {
+                agency_id: id.to_owned(),
+                agency_name: name.to_owned(),
+                agency_url: url
+                    .filter(|url| !url.is_empty())
+                    .unwrap_or("https://ndovloket.nl")
+                    .to_owned(),
+                agency_timezone: TIMEZONE,
+                agency_phone: phone.map(str::to_owned),
+            })?;
             self.summary.agencies += 1;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn route(
-        &mut self,
-        id: &str,
-        agency: &str,
-        short_name: Option<&str>,
-        long_name: Option<&str>,
-        route_type: u16,
-        colour: Option<&str>,
-        text_colour: Option<&str>,
-    ) -> Result<(), BuildError> {
-        if self.route_ids.insert(id.to_owned()) {
-            self.routes.row([
-                id,
-                agency,
-                short_name.unwrap_or(""),
-                long_name.unwrap_or(""),
-                &route_type.to_string(),
-                colour.unwrap_or(""),
-                text_colour.unwrap_or(""),
-            ])?;
+    fn route(&mut self, row: RouteRow) -> Result<(), BuildError> {
+        if self.route_ids.insert(row.route_id.clone()) {
+            self.routes.push(&row)?;
             self.summary.routes += 1;
         }
         Ok(())
@@ -882,16 +777,21 @@ impl FeedBuilder {
             id.to_owned()
         };
         self.shape_ids.insert(id.clone());
-        for (sequence, point) in points.iter().enumerate() {
-            self.shapes.row([
-                id.as_str(),
-                &format!("{:.6}", point.position.lat),
-                &format!("{:.6}", point.position.lon),
-                &(sequence + 1).to_string(),
-                &format!("{:.1}", point.distance),
-            ])?;
-        }
+        self.shape_points(&id, points)?;
         Ok(id)
+    }
+
+    fn shape_points(&mut self, id: &str, points: &[PathPoint]) -> Result<(), BuildError> {
+        for (sequence, point) in points.iter().enumerate() {
+            self.shapes.push(&ShapePointRow {
+                shape_id: id.to_owned(),
+                shape_pt_lat: Coordinate(point.position.lat),
+                shape_pt_lon: Coordinate(point.position.lon),
+                shape_pt_sequence: sequence as u32 + 1,
+                shape_dist_traveled: Metres(point.distance),
+            })?;
+        }
+        Ok(())
     }
 
     /// One service per distinct set of dates.
@@ -902,9 +802,12 @@ impl FeedBuilder {
             return Ok(id.clone());
         }
         let id = format!("s{}", self.services.len() + 1);
-        for date in &dates {
-            self.calendar_dates
-                .row([id.as_str(), &date.strftime("%Y%m%d").to_string(), "1"])?;
+        for &date in &dates {
+            self.calendar_dates.push(&CalendarDateRow {
+                service_id: id.clone(),
+                date,
+                exception_type: CalendarDateRow::ADDED,
+            })?;
         }
         self.services.insert(dates, id.clone());
         Ok(id)
@@ -922,112 +825,74 @@ impl FeedBuilder {
 
     /// Writes the remaining tables and packs the feed into `output`.
     pub fn finish(mut self, output: &Path, version: &str) -> Result<BuildSummary, BuildError> {
-        let mut stops = Table::create(
-            &self.directory,
-            "stops.txt",
-            &[
-                "stop_id",
-                "stop_name",
-                "stop_lat",
-                "stop_lon",
-                "location_type",
-                "parent_station",
-                "platform_code",
-                "wheelchair_boarding",
-                "compass_direction",
-                "stop_town",
-            ],
-        )?;
+        let mut stops = Table::<StopRow>::create(&self.directory)?;
         // Parents first is not required by GTFS, but keeps the file readable.
         let mut ordered: Vec<_> = self.stops.iter().collect();
-        ordered.sort_by_key(|(id, row)| (row.location_type == 0, id.as_str()));
-        for (id, row) in ordered {
-            stops.row([
-                id.as_str(),
-                row.name.as_str(),
-                &row.position
-                    .map(|p| format!("{:.6}", p.lat))
-                    .unwrap_or_default(),
-                &row.position
-                    .map(|p| format!("{:.6}", p.lon))
-                    .unwrap_or_default(),
-                &row.location_type.to_string(),
-                row.parent.as_deref().unwrap_or(""),
-                row.platform_code.as_deref().unwrap_or(""),
-                tristate(row.wheelchair),
-                &row.compass
-                    .map(|degrees| format!("{degrees:.0}"))
-                    .unwrap_or_default(),
-                row.town.as_deref().unwrap_or(""),
-            ])?;
+        ordered.sort_by_key(|(id, stop)| (stop.location_type == 0, id.as_str()));
+        for (id, stop) in ordered {
+            stops.push(&stop.row(id))?;
         }
         self.summary.stops = self.stops.len();
-        let mut codes: Vec<_> = self.stop_code_rows.iter().collect();
+        let mut codes: Vec<_> = self.stop_code_rows.into_iter().collect();
         codes.sort();
-        for (stop_id, owner, code) in codes {
-            self.stop_codes
-                .row([stop_id.as_str(), owner.as_str(), code.as_str()])?;
+        for (stop_id, data_owner, user_stop_code) in codes {
+            self.stop_codes.push(&StopCodeRow {
+                stop_id,
+                data_owner,
+                user_stop_code,
+            })?;
         }
-        let mut feed_info = Table::create(
-            &self.directory,
-            "feed_info.txt",
-            &[
-                "feed_publisher_name",
-                "feed_publisher_url",
-                "feed_lang",
-                "feed_version",
-            ],
-        )?;
-        feed_info.row([
-            "NDOV Loket (via ROVAPI)",
-            "https://ndovloket.nl",
-            "nl",
-            version,
-        ])?;
+        let mut feed_info = Table::<FeedInfoRow>::create(&self.directory)?;
+        feed_info.push(&FeedInfoRow {
+            feed_publisher_name: "NDOV Loket (via ROVAPI)",
+            feed_publisher_url: "https://ndovloket.nl",
+            feed_lang: "nl",
+            feed_version: version.to_owned(),
+        })?;
 
-        let mut tables = vec![
-            self.agencies,
-            self.routes,
-            self.trips,
-            self.stop_times,
-            self.shapes,
-            self.calendar_dates,
-            self.stop_codes,
-            self.train_numbers,
-            stops,
-            feed_info,
+        let names = [
+            self.agencies.finish()?,
+            self.routes.finish()?,
+            self.trips.finish()?,
+            self.stop_times.finish()?,
+            self.shapes.finish()?,
+            self.calendar_dates.finish()?,
+            self.stop_codes.finish()?,
+            self.train_numbers.finish()?,
+            stops.finish()?,
+            feed_info.finish()?,
         ];
-        for table in &mut tables {
-            table.writer.flush()?;
-        }
-        let names: Vec<&str> = tables.iter().map(|table| table.name).collect();
-        drop(tables);
-
-        let file = File::create(output)?;
-        let mut zip = ZipWriter::new(BufWriter::new(file));
-        let options = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored)
-            .large_file(true);
-        for name in names {
-            zip.start_file(name, options)
-                .map_err(|error| BuildError(error.to_string()))?;
-            let path = self.directory.join(name);
-            let mut source = File::open(&path)?;
-            let mut buffer = vec![0; 1 << 20];
-            loop {
-                let read = source.read(&mut buffer)?;
-                if read == 0 {
-                    break;
-                }
-                zip.write_all(&buffer[..read])?;
-            }
-            fs::remove_file(path)?;
-        }
-        zip.finish()
-            .map_err(|error| BuildError(error.to_string()))?;
+        pack(&self.directory, &names, output)?;
         let _ = fs::remove_dir(&self.directory);
         Ok(self.summary)
     }
+}
+
+/// Moves the finished tables in `directory` into an uncompressed zip.
+fn pack(directory: &Path, names: &[&str], output: &Path) -> Result<(), BuildError> {
+    let file = File::create(output)?;
+    let mut zip = ZipWriter::new(BufWriter::new(file));
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(true);
+    for name in names {
+        zip.start_file(*name, options)
+            .map_err(|error| BuildError(error.to_string()))?;
+        let path = directory.join(name);
+        let mut source = File::open(&path)?;
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            zip.write_all(&buffer[..read])?;
+        }
+        fs::remove_file(path)?;
+    }
+    zip.finish()
+        .map_err(|error| BuildError(error.to_string()))?;
+    Ok(())
 }
 
 /// Bumped whenever the converter's output changes, so installed schedules
@@ -1069,18 +934,8 @@ fn iff_route_type(description: &str) -> u16 {
     }
 }
 
-fn tristate(value: Option<bool>) -> &'static str {
-    match value {
-        Some(true) => "1",
-        Some(false) => "2",
-        None => "",
-    }
-}
-
-fn time(seconds: Option<u32>) -> String {
-    seconds
-        .map(|seconds| GtfsTime::from_seconds(seconds).to_string())
-        .unwrap_or_default()
+fn time(seconds: Option<u32>) -> Option<GtfsTime> {
+    seconds.map(GtfsTime::from_seconds)
 }
 
 #[cfg(test)]
