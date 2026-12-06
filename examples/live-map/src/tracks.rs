@@ -461,18 +461,9 @@ fn extend(points: &mut VecDeque<Point>, point: Point, limit: usize) {
     }
 }
 
-/// The operator code and number in a vehicle ID, such as `GVB` and `2090`.
-fn operator_and_number(vehicle: &LivePosition) -> (&str, &str) {
-    vehicle
-        .id
-        .as_str()
-        .split_once(':')
-        .unwrap_or(("", vehicle.id.as_str()))
-}
-
 /// What riders would call the vehicle: "Bus 12", "Intercity 583".
 pub fn title(vehicle: &LivePosition) -> String {
-    let (_, number) = operator_and_number(vehicle);
+    let number = vehicle.id.number();
     match (vehicle.mode, vehicle.line.as_deref()) {
         // Train "lines" are the service, such as Intercity; add the number.
         (Some(Mode::Rail), Some(service)) => format!("{service} {number}"),
@@ -495,7 +486,7 @@ pub fn badge_colours(vehicle: &LivePosition) -> (Color32, Color32) {
 }
 
 fn describe(ui: &mut Ui, vehicle: &LivePosition) {
-    let (operator, number) = operator_and_number(vehicle);
+    let (operator, number) = (vehicle.id.operator().unwrap_or(""), vehicle.id.number());
     ui.label(RichText::new(title(vehicle)).strong());
     if vehicle.mode == Some(Mode::Rail) {
         ui.label(operator);

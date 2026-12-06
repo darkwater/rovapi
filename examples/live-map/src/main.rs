@@ -231,7 +231,7 @@ impl LiveMap {
             return;
         };
         let needed = self.subscribed.is_none_or(|subscribed| {
-            !covers(&subscribed, &viewport) || area(&subscribed) > MAX_OVERSIZE * area(&viewport)
+            !subscribed.covers(&viewport) || subscribed.area() > MAX_OVERSIZE * viewport.area()
         });
         if !needed {
             return;
@@ -241,7 +241,7 @@ impl LiveMap {
             context.request_repaint_after_secs(wait as f32);
             return;
         }
-        let bounds = expand(&viewport, MARGIN);
+        let bounds = viewport.expand(MARGIN);
         let request = LiveRequest::Subscribe {
             bounds,
             trail: self.tracks.settings.points.min(MAX_LIVE_TRAIL),
@@ -292,29 +292,6 @@ fn viewport(projector: &Projector) -> Bounds {
         min_lon: top_left.x(),
         max_lat: top_left.y(),
         max_lon: bottom_right.x(),
-    }
-}
-
-fn covers(outer: &Bounds, inner: &Bounds) -> bool {
-    outer.min_lat <= inner.min_lat
-        && outer.min_lon <= inner.min_lon
-        && outer.max_lat >= inner.max_lat
-        && outer.max_lon >= inner.max_lon
-}
-
-fn area(bounds: &Bounds) -> f64 {
-    (bounds.max_lat - bounds.min_lat) * (bounds.max_lon - bounds.min_lon)
-}
-
-/// `bounds` grown by `fraction` of its size on every side, kept on Earth.
-fn expand(bounds: &Bounds, fraction: f64) -> Bounds {
-    let latitude = (bounds.max_lat - bounds.min_lat) * fraction;
-    let longitude = (bounds.max_lon - bounds.min_lon) * fraction;
-    Bounds {
-        min_lat: (bounds.min_lat - latitude).max(-90.0),
-        min_lon: (bounds.min_lon - longitude).max(-180.0),
-        max_lat: (bounds.max_lat + latitude).min(90.0),
-        max_lon: (bounds.max_lon + longitude).min(180.0),
     }
 }
 
@@ -538,30 +515,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const VIEW: Bounds = Bounds {
-        min_lat: 52.0,
-        min_lon: 5.0,
-        max_lat: 52.1,
-        max_lon: 5.2,
-    };
-
-    #[test]
-    fn subscriptions_cover_a_margin_around_the_viewport() {
-        let bounds = expand(&VIEW, MARGIN);
-        assert!(covers(&bounds, &VIEW));
-        assert!((area(&bounds) / area(&VIEW) - 4.0).abs() < 1e-9);
-        let world = expand(
-            &Bounds {
-                min_lat: -80.0,
-                min_lon: -170.0,
-                max_lat: 80.0,
-                max_lon: 170.0,
-            },
-            MARGIN,
-        );
-        assert_eq!((world.min_lat, world.max_lon), (-90.0, 180.0));
-    }
 
     #[test]
     fn the_http_api_sits_beside_the_stream() {

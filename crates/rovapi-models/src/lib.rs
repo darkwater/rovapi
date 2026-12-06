@@ -167,6 +167,23 @@ id_type!(StopId, "stop");
 id_type!(TripId, "trip");
 id_type!(VehicleId, "vehicle (`{operator}:{number}`)");
 
+impl VehicleId {
+    /// The operator code, such as `GVB` in `GVB:2090`: everything before
+    /// the last colon, as the server splits it. `None` without a colon.
+    pub fn operator(&self) -> Option<&str> {
+        self.0.rsplit_once(':').map(|(operator, _)| operator)
+    }
+
+    /// The vehicle's number, such as `2090` in `GVB:2090`: everything after
+    /// the last colon, or the whole ID without one. For trains, the train
+    /// number.
+    pub fn number(&self) -> &str {
+        self.0
+            .rsplit_once(':')
+            .map_or(&self.0, |(_, number)| number)
+    }
+}
+
 /// GTFS location hierarchy type.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -560,6 +577,26 @@ pub struct StopCall {
     pub realtime: Option<CallRealtime>,
 }
 
+impl StopCall {
+    /// How far the expected time is from the scheduled one, in seconds
+    /// (for calls passed, the actual time): departures compared with
+    /// departures, arrivals with arrivals.
+    ///
+    /// This differs from [`CallRealtime::delay_seconds`] on purpose: it
+    /// agrees with the expected times, and a vehicle running early is
+    /// expected to wait, so an upcoming departure is never early here even
+    /// when the vehicle currently is.
+    pub fn expected_delay_seconds(&self) -> Option<i64> {
+        let live = self.realtime.as_ref()?;
+        [
+            (live.expected_departure, self.departure),
+            (live.expected_arrival, self.arrival),
+        ]
+        .into_iter()
+        .find_map(|(expected, scheduled)| Some(expected?.duration_since(scheduled?).as_secs()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TripDetails {
     pub trip: TripSummary,
@@ -915,6 +952,38 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_ids_split_at_the_last_colon() {
+        let id = VehicleId::new("GVB:2090");
+        assert_eq!((id.operator(), id.number()), (Some("GVB"), "2090"));
+        let id = VehicleId::new("A:B:7");
+        assert_eq!((id.operator(), id.number()), (Some("A:B"), "7"));
+        let id = VehicleId::new("7");
+        assert_eq!((id.operator(), id.number()), (None, "7"));
+    }
+
+    #[test]
+    fn bounds_grow_and_cover() {
+        let view = Bounds {
+            min_lat: 52.0,
+            min_lon: 5.0,
+            max_lat: 52.1,
+            max_lon: 5.2,
+        };
+        let bounds = view.expand(0.5);
+        assert!(bounds.covers(&view));
+        assert!(!view.covers(&bounds));
+        assert!((bounds.area() / view.area() - 4.0).abs() < 1e-9);
+        let world = Bounds {
+            min_lat: -80.0,
+            min_lon: -170.0,
+            max_lat: 80.0,
+            max_lon: 170.0,
+        }
+        .expand(0.5);
+        assert_eq!((world.min_lat, world.max_lon), (-90.0, 180.0));
+    }
+
+    #[test]
     fn shapes_convert_to_a_line_string() {
         let shape = TripShape {
             shape_id: "s".into(),
@@ -995,6 +1064,32 @@ impl Bounds {
             && longitude(self.max_lon)
             && self.min_lat <= self.max_lat
             && self.min_lon <= self.max_lon
+    }
+
+    /// Whether `inner` lies wholly within these bounds.
+    pub fn covers(&self, inner: &Bounds) -> bool {
+        self.min_lat <= inner.min_lat
+            && self.min_lon <= inner.min_lon
+            && self.max_lat >= inner.max_lat
+            && self.max_lon >= inner.max_lon
+    }
+
+    /// The area in square degrees, for comparing bounds with each other.
+    pub fn area(&self) -> f64 {
+        (self.max_lat - self.min_lat) * (self.max_lon - self.min_lon)
+    }
+
+    /// These bounds grown by `fraction` of their size on every side, kept
+    /// on Earth.
+    pub fn expand(&self, fraction: f64) -> Bounds {
+        let latitude = (self.max_lat - self.min_lat) * fraction;
+        let longitude = (self.max_lon - self.min_lon) * fraction;
+        Bounds {
+            min_lat: (self.min_lat - latitude).max(-90.0),
+            min_lon: (self.min_lon - longitude).max(-180.0),
+            max_lat: (self.max_lat + latitude).min(90.0),
+            max_lon: (self.max_lon + longitude).min(180.0),
+        }
     }
 }
 

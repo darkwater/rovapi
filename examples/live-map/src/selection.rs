@@ -419,20 +419,10 @@ const TRIPS_BEFORE: usize = 2;
 const TRIPS_AFTER: usize = 6;
 
 /// A call's planned time in seconds into the service day, and how far the
-/// expected (or, once passed, actual) time is from it in seconds:
-/// departures compared with departures, arrivals with arrivals.
+/// expected (or, once passed, actual) time is from it in seconds.
 fn call_time(call: &StopCall) -> Option<(i64, Option<i64>)> {
     let planned = call.departure_seconds.or(call.arrival_seconds)?;
-    let delay = call.realtime.as_ref().and_then(|live| {
-        let pairs = [
-            (live.expected_departure, call.departure),
-            (live.expected_arrival, call.arrival),
-        ];
-        pairs
-            .into_iter()
-            .find_map(|(expected, scheduled)| Some(expected?.duration_since(scheduled?).as_secs()))
-    });
-    Some((i64::from(planned), delay))
+    Some((i64::from(planned), call.expected_delay_seconds()))
 }
 
 fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
