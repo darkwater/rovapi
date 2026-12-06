@@ -74,7 +74,7 @@ fn vehicle_day(
             let options = candidates(&span.run);
             let found = options
                 .iter()
-                .find_map(|key| Some((key.clone(), scheduled.get(key)?.0.id.to_string())));
+                .find_map(|key| Some((key.clone(), scheduled.get(key)?.trip.id.to_string())));
             match found {
                 Some((key, trip)) => Ran {
                     span,

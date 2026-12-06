@@ -10,14 +10,18 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{
     Lookup, NotFound,
-    routes::RouteCache,
     rows::{Cols, Columns, read},
 };
 use crate::gtfs::service_day::{self, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
 
 /// A scheduled trip run: the trip, its route and its final stop.
-pub type ScheduledRun = (TripSummary, RouteSummary, Option<StopRef>);
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduledRun {
+    pub trip: TripSummary,
+    pub route: RouteSummary,
+    pub destination: Option<StopRef>,
+}
 
 /// A trip on a service date, with when and between where it runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,27 +37,112 @@ pub struct DayTrip {
     pub arrival_seconds: Option<u32>,
 }
 
+/// A trip as most trip reads need it: with its route, pattern, end stops
+/// and service-day times. Its columns join the route and the first and last
+/// calls, so listing trips costs one query rather than three per trip.
+pub(super) struct TripRun {
+    pub(super) trip: TripSummary,
+    pub(super) route: RouteSummary,
+    pub(super) pattern_id: Option<i64>,
+    pub(super) first_sequence: Option<u32>,
+    pub(super) last_sequence: Option<u32>,
+    pub(super) origin: Option<StopRef>,
+    pub(super) destination: Option<StopRef>,
+    pub(super) first_departure: Option<u32>,
+    pub(super) last_arrival: Option<u32>,
+}
+
+impl TripRun {
+    /// `SELECT`s trip runs from `trips AS t`; `rest` adds the caller's own
+    /// joins, `WHERE`, order and limit.
+    pub(super) fn query(rest: &str) -> String {
+        format!(
+            "SELECT {} FROM trips AS t {} {rest}",
+            Self::columns("t"),
+            Self::joins("t")
+        )
+    }
+
+    /// When the trip leaves its first stop, on service day `day`.
+    pub(super) fn departure(&self, day: ServiceDay) -> Option<Timestamp> {
+        self.first_departure.map(|seconds| day.at(seconds))
+    }
+
+    /// When the trip reaches its last stop, on service day `day`.
+    pub(super) fn arrival(&self, day: ServiceDay) -> Option<Timestamp> {
+        self.last_arrival.map(|seconds| day.at(seconds))
+    }
+}
+
+impl Columns for TripRun {
+    const WIDTH: usize = TripSummary::WIDTH + RouteSummary::WIDTH + 5 + 2 * StopRef::WIDTH;
+
+    fn columns(t: &str) -> String {
+        format!(
+            "{trip}, {route}, {t}.pattern_id, {t}.first_sequence, {t}.last_sequence,
+             {origin}, {destination}, {t}.first_departure, {t}.last_arrival",
+            trip = TripSummary::columns(t),
+            route = RouteSummary::columns(&format!("{t}_route")),
+            origin = StopRef::columns(&format!("{t}_origin")),
+            destination = StopRef::columns(&format!("{t}_destination")),
+        )
+    }
+
+    /// The route, and the stops of the calls at the trip's first and last
+    /// stop sequence: the trip's own stops, not their stations.
+    fn joins(t: &str) -> String {
+        format!(
+            "JOIN routes AS {t}_route ON {t}_route.id = {t}.route_id {route_joins}
+             LEFT JOIN stop_times AS {t}_first
+                 ON {t}_first.trip_id = {t}.id AND {t}_first.stop_sequence = {t}.first_sequence
+             LEFT JOIN stops AS {t}_origin ON {t}_origin.id = {t}_first.stop_id
+             LEFT JOIN stop_times AS {t}_last
+                 ON {t}_last.trip_id = {t}.id AND {t}_last.stop_sequence = {t}.last_sequence
+             LEFT JOIN stops AS {t}_destination ON {t}_destination.id = {t}_last.stop_id",
+            route_joins = RouteSummary::joins(&format!("{t}_route")),
+        )
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            trip: cols.take()?,
+            route: cols.take()?,
+            pattern_id: cols.get()?,
+            first_sequence: cols.get()?,
+            last_sequence: cols.get()?,
+            origin: cols.take()?,
+            destination: cols.take()?,
+            first_departure: cols.get()?,
+            last_arrival: cols.get()?,
+        })
+    }
+}
+
 impl SqliteStore {
     pub fn trip_details(
         &self,
         source_id: &str,
         date: Option<Date>,
     ) -> Result<Option<TripDetails>, StorageError> {
-        let Some((id, trip, route_id, pattern_id, shape_id, block_id, service_id)) = self
+        let Some((id, trip, route, pattern_id, shape_id, block_id, service_id)) = self
             .connection
             .prepare_cached(&format!(
-                "SELECT t.id, {}, t.route_id, t.pattern_id, sh.source_id, t.block_id,
+                "SELECT t.id, {trip}, {route}, t.pattern_id, sh.source_id, t.block_id,
                         t.service_id
-                 FROM trips AS t LEFT JOIN shapes AS sh ON sh.id = t.shape_id
+                 FROM trips AS t
+                 JOIN routes AS r ON r.id = t.route_id {route_joins}
+                 LEFT JOIN shapes AS sh ON sh.id = t.shape_id
                  WHERE t.source_id = ?1",
-                TripSummary::columns("t"),
+                trip = TripSummary::columns("t"),
+                route = RouteSummary::columns("r"),
+                route_joins = RouteSummary::joins("r"),
             ))?
             .query_row([source_id], |row| {
                 let mut cols = Cols::new(row);
                 Ok((
                     cols.get::<i64>()?,
                     cols.take::<TripSummary>()?,
-                    cols.get::<i64>()?,
+                    cols.take::<RouteSummary>()?,
                     cols.get::<Option<i64>>()?,
                     cols.get::<Option<String>>()?,
                     cols.get::<Option<String>>()?,
@@ -108,7 +197,7 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(TripDetails {
             trip,
-            route: RouteCache::default().get(self, route_id)?,
+            route,
             pattern_id: pattern_id.map(|id| id.to_string().into()),
             shape_id: shape_id.map(Into::into),
             block_id,
@@ -163,38 +252,29 @@ impl SqliteStore {
         &self,
         runs: &[(String, Date)],
     ) -> Result<HashMap<(String, Date), ScheduledRun>, StorageError> {
-        let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT t.id, {}, t.route_id, t.last_sequence
-             FROM trips AS t
-             JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = t.service_id
+        let mut statement = self.connection.prepare_cached(&TripRun::query(
+            "JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = t.service_id
              WHERE t.realtime_id = ?1
              LIMIT 1",
-            TripSummary::columns("t"),
         ))?;
-        let mut routes = RouteCache::default();
         let mut found = HashMap::with_capacity(runs.len());
         for (realtime_id, date) in runs {
-            let Some((id, trip, route_id, last_sequence)) = statement
-                .query_row(params![realtime_id, service_day::compact(*date)], |row| {
-                    let mut cols = Cols::new(row);
-                    Ok((
-                        cols.get::<i64>()?,
-                        cols.take::<TripSummary>()?,
-                        cols.get::<i64>()?,
-                        cols.get::<Option<u32>>()?,
-                    ))
-                })
+            let Some(run) = statement
+                .query_row(
+                    params![realtime_id, service_day::compact(*date)],
+                    read::<TripRun>,
+                )
                 .optional()?
             else {
                 continue;
             };
-            let destination = last_sequence
-                .map(|sequence| self.stop_ref_at(id, sequence))
-                .transpose()?
-                .flatten();
             found.insert(
                 (realtime_id.clone(), *date),
-                (trip, routes.get(self, route_id)?, destination),
+                ScheduledRun {
+                    trip: run.trip,
+                    route: run.route,
+                    destination: run.destination,
+                },
             );
         }
         Ok(found)
@@ -222,50 +302,28 @@ impl SqliteStore {
     /// trips are left out.
     pub fn day_trips(&self, trips: &[(String, Date)]) -> Result<Vec<DayTrip>, StorageError> {
         let timezone = self.timezone()?;
-        let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT t.id, {}, t.route_id, t.first_sequence, t.last_sequence,
-                    t.first_departure, t.last_arrival
-             FROM trips AS t WHERE t.source_id = ?1",
-            TripSummary::columns("t"),
-        ))?;
-        let mut routes = RouteCache::default();
+        let mut statement = self
+            .connection
+            .prepare_cached(&TripRun::query("WHERE t.source_id = ?1"))?;
         let mut found = Vec::with_capacity(trips.len());
         for (source_id, date) in trips {
-            let Some((id, trip, route_id, first, last, departure, arrival)) = statement
-                .query_row([source_id], |row| {
-                    let mut cols = Cols::new(row);
-                    Ok((
-                        cols.get::<i64>()?,
-                        cols.take::<TripSummary>()?,
-                        cols.get::<i64>()?,
-                        cols.get::<Option<u32>>()?,
-                        cols.get::<Option<u32>>()?,
-                        cols.get::<Option<u32>>()?,
-                        cols.get::<Option<u32>>()?,
-                    ))
-                })
+            let Some(run) = statement
+                .query_row([source_id], read::<TripRun>)
                 .optional()?
             else {
                 continue;
             };
             let day = ServiceDay::new(*date, &timezone);
-            let at = |seconds: Option<u32>| seconds.map(|seconds| day.at(seconds));
             found.push(DayTrip {
                 service_date: *date,
-                trip,
-                route: routes.get(self, route_id)?,
-                origin: first
-                    .map(|first| self.stop_ref_at(id, first))
-                    .transpose()?
-                    .flatten(),
-                destination: last
-                    .map(|last| self.stop_ref_at(id, last))
-                    .transpose()?
-                    .flatten(),
-                departure: at(departure),
-                arrival: at(arrival),
-                departure_seconds: departure,
-                arrival_seconds: arrival,
+                departure: run.departure(day),
+                arrival: run.arrival(day),
+                departure_seconds: run.first_departure,
+                arrival_seconds: run.last_arrival,
+                trip: run.trip,
+                route: run.route,
+                origin: run.origin,
+                destination: run.destination,
             });
         }
         Ok(found)
@@ -316,22 +374,6 @@ impl SqliteStore {
         }
         Ok(calls)
     }
-
-    pub(super) fn stop_ref_at(
-        &self,
-        trip_id: i64,
-        stop_sequence: u32,
-    ) -> Result<Option<StopRef>, StorageError> {
-        Ok(self
-            .connection
-            .prepare_cached(&format!(
-                "SELECT {} FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
-                 WHERE st.trip_id = ?1 AND st.stop_sequence = ?2",
-                StopRef::columns("s"),
-            ))?
-            .query_row(params![trip_id, stop_sequence], read::<StopRef>)
-            .optional()?)
-    }
 }
 
 /// The train numbers of a train that changes number on the way, per
@@ -359,5 +401,16 @@ impl TrainParts {
             .iter()
             .rfind(|part| (part.first_sequence..=part.last_sequence).contains(&sequence))
             .map_or(own, |part| part.number)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::queries::rows::tests::assert_width;
+
+    #[test]
+    fn trip_runs_select_as_many_columns_as_they_read() {
+        assert_width::<TripRun>("trips");
     }
 }

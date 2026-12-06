@@ -1,15 +1,13 @@
 //! Departures from a stop, paged through a time window or an operating day.
 
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
-use rovapi_models::{
-    BoardingRule, Departure, DeparturesPage, DestinationCall, StopRef, TripSummary,
-};
+use rovapi_models::{BoardingRule, Departure, DeparturesPage, DestinationCall, StopRef};
 use rusqlite::{OptionalExtension, Row, params};
 
 use super::{
     Lookup, NotFound, id_array,
-    routes::RouteCache,
     rows::{Cols, Columns},
+    trips::TripRun,
 };
 use crate::gtfs::service_day::{self, OperatingDay, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
@@ -74,10 +72,9 @@ impl SqliteStore {
 
         let sql = format!(
             "SELECT st.trip_id, st.stop_sequence, st.arrival_seconds, st.departure_seconds,
-                    st.stop_headsign, st.pickup_type, st.drop_off_type,
-                    {trip}, t.route_id, t.first_sequence, t.last_sequence, {stop}
+                    st.stop_headsign, st.pickup_type, st.drop_off_type, {stop}, {run}
              FROM stop_times AS st
-             JOIN trips AS t ON t.id = st.trip_id
+             JOIN trips AS t ON t.id = st.trip_id {run_joins}
              JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
              JOIN stops AS s ON s.id = st.stop_id
              WHERE st.stop_id IN rarray(:stops)
@@ -93,8 +90,9 @@ impl SqliteStore {
                {to}
              ORDER BY st.departure_seconds, t.source_id, st.stop_sequence
              LIMIT :limit",
-            trip = TripSummary::columns("t"),
             stop = StopRef::columns("s"),
+            run = TripRun::columns("t"),
+            run_joins = TripRun::joins("t"),
             routes = if routes.is_some() {
                 "AND t.route_id IN rarray(:routes)"
             } else {
@@ -153,16 +151,19 @@ impl SqliteStore {
         rows.sort_by(|left, right| {
             left.departure_at
                 .cmp(&right.departure_at)
-                .then_with(|| left.trip.id.cmp(&right.trip.id))
+                .then_with(|| left.run.trip.id.cmp(&right.run.trip.id))
                 .then_with(|| left.stop_sequence.cmp(&right.stop_sequence))
         });
         let next_cursor = (rows.len() > filter.limit).then(|| {
             let last = &rows[filter.limit - 1];
-            encode_departure_cursor(last.departure_at, last.trip.id.as_str(), last.stop_sequence)
+            encode_departure_cursor(
+                last.departure_at,
+                last.run.trip.id.as_str(),
+                last.stop_sequence,
+            )
         });
         rows.truncate(filter.limit);
 
-        let mut routes = RouteCache::default();
         let departures = rows
             .into_iter()
             .map(|row| {
@@ -178,15 +179,15 @@ impl SqliteStore {
                         .arrival_seconds
                         .map(|seconds| row.service_day.at(seconds)),
                     departure: Some(row.departure_at),
-                    headsign: row.stop_headsign.or_else(|| row.trip.headsign.clone()),
-                    destination: self.stop_ref_at(row.trip_id, row.last_sequence)?,
+                    headsign: row.stop_headsign.or_else(|| row.run.trip.headsign.clone()),
+                    destination: row.run.destination,
                     pickup: row.pickup,
                     drop_off: row.drop_off,
-                    first_stop: row.stop_sequence == row.first_sequence,
-                    last_stop: row.stop_sequence == row.last_sequence,
+                    first_stop: Some(row.stop_sequence) == row.run.first_sequence,
+                    last_stop: Some(row.stop_sequence) == row.run.last_sequence,
                     to,
-                    trip: row.trip,
-                    route: routes.get(self, row.route_id)?,
+                    trip: row.run.trip,
+                    route: row.run.route,
                     realtime: None,
                 })
             })
@@ -241,11 +242,8 @@ struct DepartureRow {
     stop_headsign: Option<String>,
     pickup: BoardingRule,
     drop_off: BoardingRule,
-    trip: TripSummary,
-    route_id: i64,
-    first_sequence: u32,
-    last_sequence: u32,
     stop: StopRef,
+    run: TripRun,
     service_day: ServiceDay,
 }
 
@@ -260,11 +258,8 @@ impl DepartureRow {
             stop_headsign: cols.get()?,
             pickup: BoardingRule::from_gtfs(cols.get()?),
             drop_off: BoardingRule::from_gtfs(cols.get()?),
-            trip: cols.take()?,
-            route_id: cols.get()?,
-            first_sequence: cols.get()?,
-            last_sequence: cols.get()?,
             stop: cols.take()?,
+            run: cols.take()?,
             service_day,
         })
     }

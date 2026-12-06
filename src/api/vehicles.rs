@@ -38,7 +38,7 @@ fn vehicle_trip(
     scheduled: Option<ScheduledRun>,
 ) -> VehicleTrip {
     let (trip, route, destination) = match scheduled {
-        Some((trip, route, destination)) => (Some(trip), Some(route), destination),
+        Some(run) => (Some(run.trip), Some(run.route), run.destination),
         None => (None, None, None),
     };
     VehicleTrip {

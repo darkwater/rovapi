@@ -5,11 +5,13 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 use rovapi_models::{
     Agency, Pattern, Route, RouteDetails, RouteSummary, RouteTripsPage, ScheduledTrip, StopRef,
-    TripSummary,
 };
 use rusqlite::{OptionalExtension, named_params, params};
 
-use super::rows::{Cols, Columns, read};
+use super::{
+    rows::{Cols, Columns, read},
+    trips::TripRun,
+};
 use crate::gtfs::service_day::{self, OperatingDay, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
 
@@ -123,18 +125,14 @@ impl SqliteStore {
             return Ok(None);
         };
         let timezone = self.timezone()?;
-        let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT t.id, {}, t.pattern_id,
-                    t.first_sequence, t.last_sequence, t.first_departure, t.last_arrival
-             FROM trips AS t
-             JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
+        let mut statement = self.connection.prepare_cached(&TripRun::query(
+            "JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
              WHERE t.route_id = :route
                AND (:direction IS NULL OR t.direction_id = :direction)
                AND t.first_departure >= :first_min AND t.first_departure < :first_max
                AND (t.first_departure, t.source_id) > (:after_seconds, :after_trip)
              ORDER BY t.first_departure, t.source_id
              LIMIT :limit",
-            TripSummary::columns("t"),
         ))?;
         let mut rows = Vec::new();
         for (date, first) in filter.day.parts() {
@@ -154,63 +152,33 @@ impl SqliteStore {
                 ":limit": filter.limit as i64 + 1,
             })?;
             while let Some(row) = query.next()? {
-                let mut cols = Cols::new(row);
-                let at = |seconds: Option<u32>| seconds.map(|seconds| day.at(seconds));
-                rows.push((
-                    cols.get::<i64>()?,
-                    cols.take::<TripSummary>()?,
-                    cols.get::<Option<i64>>()?,
-                    cols.get::<Option<u32>>()?,
-                    cols.get::<Option<u32>>()?,
-                    at(cols.get()?),
-                    at(cols.get()?),
-                    date,
-                ));
+                rows.push((day, read::<TripRun>(row)?));
             }
         }
-        rows.sort_by(|left, right| {
-            left.5
-                .cmp(&right.5)
-                .then_with(|| left.1.id.cmp(&right.1.id))
+        rows.sort_by(|(left_day, left), (right_day, right)| {
+            left.departure(*left_day)
+                .cmp(&right.departure(*right_day))
+                .then_with(|| left.trip.id.cmp(&right.trip.id))
         });
         let next_cursor = (rows.len() > filter.limit).then(|| {
-            let last = &rows[filter.limit - 1];
-            let at = last.5.map_or(0, |at| at.as_second());
-            format!("{at}_{}", last.1.id)
+            let (day, last) = &rows[filter.limit - 1];
+            let at = last.departure(*day).map_or(0, |at| at.as_second());
+            format!("{at}_{}", last.trip.id)
         });
         let trips = rows
             .into_iter()
             .take(filter.limit)
-            .map(
-                |(
-                    id,
-                    trip,
-                    pattern,
-                    first_sequence,
-                    last_sequence,
-                    first_departure,
-                    last_arrival,
-                    service_date,
-                )| {
-                    Ok(ScheduledTrip {
-                        service_date,
-                        trip,
-                        pattern_id: pattern.map(|id| id.to_string().into()),
-                        origin: first_sequence
-                            .map(|sequence| self.stop_ref_at(id, sequence))
-                            .transpose()?
-                            .flatten(),
-                        destination: last_sequence
-                            .map(|sequence| self.stop_ref_at(id, sequence))
-                            .transpose()?
-                            .flatten(),
-                        first_departure,
-                        last_arrival,
-                        realtime: None,
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>, StorageError>>()?;
+            .map(|(day, run)| ScheduledTrip {
+                service_date: day.date(),
+                first_departure: run.departure(day),
+                last_arrival: run.arrival(day),
+                trip: run.trip,
+                pattern_id: run.pattern_id.map(|id| id.to_string().into()),
+                origin: run.origin,
+                destination: run.destination,
+                realtime: None,
+            })
+            .collect();
         Ok(Some(RouteTripsPage { trips, next_cursor }))
     }
 

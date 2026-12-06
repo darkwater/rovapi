@@ -284,7 +284,7 @@ impl LiveRoutes {
                             cache.routes.retain(|(_, date), _| *date >= oldest);
                         }
                         for key in missing {
-                            let route = found.remove(&key).map(|(_, route, _)| route.into());
+                            let route = found.remove(&key).map(|run| run.route.into());
                             cache.routes.insert(key, route);
                         }
                     }
