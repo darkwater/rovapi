@@ -1,10 +1,6 @@
 use serde::Deserialize;
 
-use super::{
-    GtfsDate,
-    date::deserialize_optional as deserialize_optional_date,
-    time::{GtfsTime, deserialize_optional as deserialize_optional_time},
-};
+use super::{GtfsDate, deserialize_optional, time::GtfsTime};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Agency {
@@ -95,9 +91,9 @@ pub struct Trip {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct StopTime {
     pub trip_id: String,
-    #[serde(default, deserialize_with = "deserialize_optional_time")]
+    #[serde(default, deserialize_with = "deserialize_optional")]
     pub arrival_time: Option<GtfsTime>,
-    #[serde(default, deserialize_with = "deserialize_optional_time")]
+    #[serde(default, deserialize_with = "deserialize_optional")]
     pub departure_time: Option<GtfsTime>,
     pub stop_id: String,
     pub stop_sequence: u32,
@@ -158,9 +154,9 @@ pub struct FeedInfo {
     pub feed_lang: String,
     #[serde(default)]
     pub default_lang: String,
-    #[serde(default, deserialize_with = "deserialize_optional_date")]
+    #[serde(default, deserialize_with = "deserialize_optional")]
     pub feed_start_date: Option<GtfsDate>,
-    #[serde(default, deserialize_with = "deserialize_optional_date")]
+    #[serde(default, deserialize_with = "deserialize_optional")]
     pub feed_end_date: Option<GtfsDate>,
     #[serde(default)]
     pub feed_version: String,
@@ -182,6 +178,32 @@ pub struct Calendar {
     pub sunday: u8,
     pub start_date: GtfsDate,
     pub end_date: GtfsDate,
+}
+
+impl Calendar {
+    /// The weekday flags, Monday first.
+    pub fn weekdays(&self) -> [u8; 7] {
+        [
+            self.monday,
+            self.tuesday,
+            self.wednesday,
+            self.thursday,
+            self.friday,
+            self.saturday,
+            self.sunday,
+        ]
+    }
+
+    /// The dates in the calendar's range whose weekday it runs on.
+    pub fn dates(&self) -> impl Iterator<Item = jiff::civil::Date> + use<> {
+        let weekdays = self.weekdays();
+        let end = self.end_date.to_civil();
+        self.start_date
+            .to_civil()
+            .series(jiff::Span::new().days(1))
+            .take_while(move |date| *date <= end)
+            .filter(move |date| weekdays[date.weekday().to_monday_zero_offset() as usize] == 1)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

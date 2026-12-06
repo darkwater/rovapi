@@ -152,8 +152,8 @@ impl Importer<'_> {
                 feed.feed_publisher_url,
                 feed.feed_lang,
                 non_empty(&feed.default_lang),
-                feed.feed_start_date.map(GtfsDate::compact),
-                feed.feed_end_date.map(GtfsDate::compact),
+                feed.feed_start_date.map(compact_date),
+                feed.feed_end_date.map(compact_date),
                 non_empty(&feed.feed_version),
                 non_empty(&feed.feed_contact_email),
                 non_empty(&feed.feed_contact_url),
@@ -293,30 +293,16 @@ impl Importer<'_> {
     ) -> Result<(), StorageError> {
         let mut dates: HashMap<String, BTreeSet<u32>> = HashMap::new();
         self.summary.calendars = archive.visit_calendars(|calendar| {
-            let weekdays = [
-                calendar.monday,
-                calendar.tuesday,
-                calendar.wednesday,
-                calendar.thursday,
-                calendar.friday,
-                calendar.saturday,
-                calendar.sunday,
-            ];
-            let entry = dates.entry(calendar.service_id).or_default();
-            let end = calendar.end_date.to_civil();
-            let mut date = calendar.start_date.to_civil();
-            while date <= end {
-                if weekdays[date.weekday().to_monday_zero_offset() as usize] == 1 {
-                    entry.insert(service_day::compact(date));
-                }
-                let Ok(next) = date.tomorrow() else { break };
-                date = next;
-            }
+            let service_dates = calendar.dates().map(service_day::compact);
+            dates
+                .entry(calendar.service_id)
+                .or_default()
+                .extend(service_dates);
             Ok::<_, StorageError>(())
         })?;
         self.summary.calendar_dates = archive.visit_calendar_dates(|exception| {
             let entry = dates.entry(exception.service_id).or_default();
-            let date = exception.date.compact();
+            let date = service_day::compact(exception.date.to_civil());
             if exception.exception_type == 1 {
                 entry.insert(date);
             } else {
@@ -775,6 +761,10 @@ fn read_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<Call> {
         departure: row.get(4)?,
         shape_distance: row.get(5)?,
     })
+}
+
+fn compact_date(date: GtfsDate) -> u32 {
+    service_day::compact(date.to_civil())
 }
 
 fn non_empty(value: &str) -> Option<&str> {

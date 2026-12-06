@@ -290,18 +290,7 @@ pub fn validate<R: Read + Seek>(
                 "service_id occurs more than once in calendar.txt".to_owned(),
             );
         }
-        if [
-            calendar.monday,
-            calendar.tuesday,
-            calendar.wednesday,
-            calendar.thursday,
-            calendar.friday,
-            calendar.saturday,
-            calendar.sunday,
-        ]
-        .iter()
-        .any(|&value| value > 1)
-        {
+        if calendar.weekdays().iter().any(|&value| value > 1) {
             report.issue(
                 "invalid_calendar_weekday",
                 calendar.service_id.clone(),

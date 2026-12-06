@@ -87,18 +87,6 @@ impl<'de> Deserialize<'de> for GtfsTime {
     }
 }
 
-pub(crate) fn deserialize_optional<'de, D>(deserializer: D) -> Result<Option<GtfsTime>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = String::deserialize(deserializer)?;
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        value.parse().map(Some).map_err(serde::de::Error::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
