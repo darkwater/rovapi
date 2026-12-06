@@ -6,7 +6,7 @@ tables derived at import time. It is a static timetable: no vehicle positions,
 delays or cancellations. The authoritative definition is
 [`src/storage/schema.sql`](src/storage/schema.sql) (versioned by
 `SCHEMA_VERSION` in `src/storage/mod.rs`); the importer is
-`src/storage/import.rs` and the read queries are `src/storage/queries.rs`.
+`src/storage/import.rs` and the read queries are in `src/storage/queries/`.
 
 Each import builds a fresh, immutable file under `data/schedules/`;
 `data/active.json` names the active one. There is no migration chain: a
