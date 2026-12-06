@@ -16,12 +16,11 @@
 //!   x = 136.01 km), also for foreign stations; `000000` means unknown.
 //!
 //! Stop indices in `%`, `&` and `*` records count only real stops (not passing
-//! points), 1-based and inclusive. They are converted to ranges of indices in
-//! [`Service::calls`], which includes passing points.
+//! points), 1-based and inclusive: they are the GTFS stop sequences, and kept
+//! as [`StopSpan`]s.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
-use std::ops::Range;
 
 use jiff::civil::Date;
 
@@ -53,11 +52,8 @@ pub struct Station {
     /// Short code such as `ut`.
     pub code: String,
     pub name: String,
-    /// Country code such as `NL` or `D`.
-    pub country: String,
     /// WGS84 `(latitude, longitude)`, when the station has coordinates.
     pub position: Option<LatLon>,
-    pub dutch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +75,14 @@ pub struct Call {
     pub passing: bool,
 }
 
+/// Stops `first` to `last` of a service, counting stops only (not passing
+/// points) from 1, both inclusive: the GTFS stop sequences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopSpan {
+    pub first: u32,
+    pub last: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Service {
     pub id: u32,
@@ -87,11 +91,23 @@ pub struct Service {
     pub days: DaySetId,
     /// Stops and passing points in order.
     pub calls: Vec<Call>,
-    /// All ranges index into `calls` (passing points included). Ranges of
-    /// consecutive train numbers overlap on the call where the number changes.
-    pub train_numbers: Vec<(u32, Range<usize>)>,
-    pub modes: Vec<(String, Range<usize>)>,
-    pub attributes: Vec<(String, Range<usize>)>,
+    /// The index in `calls` of each stop, in order.
+    pub stops: Vec<usize>,
+    /// Spans of consecutive train numbers overlap on the stop where the
+    /// number changes.
+    pub train_numbers: Vec<(u32, StopSpan)>,
+    /// Transport mode codes, such as `IC`.
+    pub modes: Vec<(String, StopSpan)>,
+}
+
+impl Service {
+    /// The stopping calls in order, with their stop sequence.
+    pub fn stopping_calls(&self) -> impl Iterator<Item = (u32, &Call)> {
+        self.stops
+            .iter()
+            .zip(1..)
+            .map(|(&index, sequence)| (sequence, &self.calls[index]))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -268,9 +284,7 @@ fn parse_stations(data: &[u8]) -> Vec<Station> {
         out.push(Station {
             code: text(f[1]),
             name: text(f[9]),
-            country: text(f[4]),
             position,
-            dutch: trim(f[0]) == b"1",
         });
     }
     out
@@ -313,7 +327,7 @@ impl Footnotes {
     }
 }
 
-/// A service being assembled; ranges are still in stop numbers.
+/// A service being assembled; spans are not yet checked against its stops.
 #[derive(Default)]
 struct Pending {
     id: u32,
@@ -322,65 +336,44 @@ struct Pending {
     calls: Vec<Call>,
     /// Index in `calls` of each stop (passing points excluded).
     stops: Vec<usize>,
-    numbers: Vec<(u32, u32, u32)>,
-    modes: Vec<(String, u32, u32)>,
-    attributes: Vec<(String, u32, u32)>,
+    numbers: Vec<(u32, StopSpan)>,
+    modes: Vec<(String, StopSpan)>,
     tracks_set: bool,
 }
 
 impl Pending {
-    /// Converts 1-based inclusive stop numbers to a range of call indices.
-    fn range(&self, first: u32, last: u32) -> Option<Range<usize>> {
-        let (first, last) = (first as usize, last as usize);
-        if first == 0 || first > last || last > self.stops.len() {
-            return None;
-        }
-        let start = if first == 1 { 0 } else { self.stops[first - 1] };
-        let end = if last == self.stops.len() {
-            self.calls.len()
-        } else {
-            self.stops[last - 1] + 1
-        };
-        Some(start..end)
+    /// The items whose span lies within the service's stops.
+    fn within_stops<T>(&self, items: Vec<(T, StopSpan)>) -> Vec<(T, StopSpan)> {
+        let stops = self.stops.len() as u32;
+        items
+            .into_iter()
+            .filter(|(_, span)| {
+                let valid = 1 <= span.first && span.first <= span.last && span.last <= stops;
+                if !valid {
+                    tracing::debug!(service = self.id, "IFF: bad stop range");
+                }
+                valid
+            })
+            .collect()
     }
 
-    fn finish(self, footnotes: &mut Footnotes) -> Option<Service> {
+    fn finish(mut self, footnotes: &mut Footnotes) -> Option<Service> {
         if self.stops.is_empty() {
             tracing::debug!(service = self.id, "IFF: service without stops");
             return None;
         }
-        let days = footnotes.days(self.id, self.footnote);
-        let conv = |items: &[(u32, u32, u32)]| -> Vec<(u32, Range<usize>)> {
-            items
-                .iter()
-                .filter_map(|&(v, a, b)| {
-                    let r = self.range(a, b);
-                    if r.is_none() {
-                        tracing::debug!(service = self.id, "IFF: bad stop range");
-                    }
-                    r.map(|r| (v, r))
-                })
-                .collect()
-        };
-        let train_numbers = conv(&self.numbers);
-        let modes = self
-            .modes
-            .iter()
-            .filter_map(|(m, a, b)| self.range(*a, *b).map(|r| (m.clone(), r)))
-            .collect();
-        let attributes = self
-            .attributes
-            .iter()
-            .filter_map(|(m, a, b)| self.range(*a, *b).map(|r| (m.clone(), r)))
-            .collect();
+        let numbers = std::mem::take(&mut self.numbers);
+        let train_numbers = self.within_stops(numbers);
+        let modes = std::mem::take(&mut self.modes);
+        let modes = self.within_stops(modes);
         Some(Service {
             id: self.id,
             company: self.company,
-            days,
+            days: footnotes.days(self.id, self.footnote),
             calls: self.calls,
+            stops: self.stops,
             train_numbers,
             modes,
-            attributes,
         })
     }
 }
@@ -412,24 +405,21 @@ fn parse_services(data: &[u8], footnotes: &mut Footnotes) -> Vec<Service> {
             b'%' if f.len() >= 5 => match (num(f[0]), num(f[1]), num(f[3]), num(f[4])) {
                 (Some(c), Some(n), Some(a), Some(b)) => {
                     p.company = c;
-                    p.numbers.push((n, a, b));
+                    p.numbers.push((n, StopSpan { first: a, last: b }));
                     true
                 }
                 _ => false,
             },
             b'-' if !f.is_empty() => num(f[0]).map(|n| p.footnote = Some(n)).is_some(),
-            b'&' | b'*' if f.len() >= 3 => match (num(f[1]), num(f[2])) {
+            b'&' if f.len() >= 3 => match (num(f[1]), num(f[2])) {
                 (Some(a), Some(b)) => {
-                    let item = (text(f[0]), a, b);
-                    if kind == b'&' {
-                        p.modes.push(item);
-                    } else {
-                        p.attributes.push(item);
-                    }
+                    p.modes.push((text(f[0]), StopSpan { first: a, last: b }));
                     true
                 }
                 _ => false,
             },
+            // Attributes (such as a restaurant car) are not used.
+            b'*' => true,
             b'>' | b'.' | b'+' | b'<' if f.len() >= 2 => {
                 let (arrival, departure) = match kind {
                     b'>' => (None, time(f[1])),
@@ -571,12 +561,11 @@ mod tests {
         assert_eq!(t.companies[0].code, "NS");
         assert_eq!(t.transport_modes[0].code, "IC");
         let ut = t.stations.iter().find(|s| s.code == "ut").unwrap();
-        assert!(ut.dutch);
         let LatLon { lat, lon } = ut.position.unwrap();
         assert!((lat - 52.09).abs() < 0.01 && (lon - 5.11).abs() < 0.01);
         let lg = t.stations.iter().find(|s| s.code == "lg").unwrap();
         assert_eq!(lg.name, "Liège-Guillemins");
-        assert!(!lg.dutch && lg.position.is_none());
+        assert!(lg.position.is_none());
     }
 
     #[test]
@@ -603,8 +592,11 @@ mod tests {
         assert_eq!(last.arrival, Some(12 * 3600 + 32 * 60));
         assert_eq!(last.arrival_track.as_deref(), Some("4b"));
         assert_eq!(last.departure_track, None);
-        assert_eq!(s.train_numbers, [(2744, 0..4)]);
-        assert_eq!(s.modes, [("IC".to_string(), 0..4)]);
+        assert_eq!(s.train_numbers, [(2744, StopSpan { first: 1, last: 3 })]);
+        assert_eq!(
+            s.modes,
+            [("IC".to_string(), StopSpan { first: 1, last: 3 })]
+        );
     }
 
     #[test]
@@ -636,14 +628,25 @@ mod tests {
     }
 
     #[test]
-    fn train_number_change_indexes_full_call_list() {
+    fn train_number_changes_count_stops_only() {
         let t = parse(archive("timetbls.dat")).unwrap();
         let s = t.services.iter().find(|s| s.id == 3).unwrap();
         assert_eq!(s.calls.len(), 4);
         assert!(s.calls[2].passing);
-        // Stops 1..2 and 2..3: the second stop is call 1, the third is call 3.
-        assert_eq!(s.train_numbers, [(100, 0..2), (200, 1..4)]);
-        assert_eq!(s.attributes, [("BAR".to_string(), 0..4)]);
+        // The third stop is the fourth call.
+        assert_eq!(s.stops, [0, 1, 3]);
+        assert_eq!(
+            s.train_numbers,
+            [
+                (100, StopSpan { first: 1, last: 2 }),
+                (200, StopSpan { first: 2, last: 3 })
+            ]
+        );
+        let stations: Vec<_> = s
+            .stopping_calls()
+            .map(|(sequence, call)| (sequence, call.station.as_str()))
+            .collect();
+        assert_eq!(stations, [(1, "ut"), (2, "asb"), (3, "asd")]);
     }
 
     #[test]

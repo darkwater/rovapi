@@ -3,7 +3,7 @@
 //! Two files are read:
 //!
 //! - `ExportCHB_*.xml`: stop places and their quays (platforms / stop posts)
-//!   with name, position, bearing, transport modes and accessibility. Most
+//!   with name, position, bearing and accessibility. Most
 //!   fields are versioned (`validfrom` / `validthru` on every record); the
 //!   record that is valid at the reference moment (the one with the latest
 //!   `validfrom` that is not in the future and not expired) is used.
@@ -67,11 +67,8 @@ pub struct Quay {
     pub position: Option<LatLon>,
     /// Compass direction in degrees.
     pub bearing: Option<f64>,
-    /// Transport modes (`bus`, `tram`, `metro`, `rail`, `ferry`).
-    pub modes: Vec<String>,
     /// `None` when unknown.
     pub wheelchair_accessible: Option<bool>,
-    pub level: Option<String>,
 }
 
 /// One operator stop code of a quay or stop place.
@@ -202,27 +199,12 @@ fn quay(node: &Node, now: Timestamp) -> Option<Quay> {
         ((0.0..=300_000.0).contains(&x) && (289_000.0..=629_000.0).contains(&y))
             .then(|| Rd::new(x, y).to_wgs84())
     });
-    let level = location.and_then(|l| l.text_of("level")).map(str::to_owned);
 
     let bearing = current(node.children_named("quaybearing"), now)
         .and_then(|b| b.text_of("compassdirection")?.parse().ok());
     let name = current(node.children_named("quaynamedata"), now)
         .and_then(|n| n.text_of("quayname"))
         .map(str::to_owned);
-
-    // Every valid record is one mode (a quay can serve several at once).
-    let mut modes: Vec<String> = Vec::new();
-    for data in node
-        .children_named("quaytransportmodes")
-        .flat_map(|m| m.children_named("transportmodedata"))
-        .filter(|d| is_valid(d, now))
-    {
-        if let Some(mode) = data.text_of("transportmode")
-            && !modes.iter().any(|m| m == mode)
-        {
-            modes.push(mode.to_owned());
-        }
-    }
 
     let wheelchair_accessible = current(node.children_named("quaydisabledaccessible"), now)
         .and_then(|d| match d.text_of("wheelchairAccess") {
@@ -240,9 +222,7 @@ fn quay(node: &Node, now: Timestamp) -> Option<Quay> {
         name,
         position,
         bearing,
-        modes,
         wheelchair_accessible,
-        level,
     })
 }
 
@@ -323,14 +303,10 @@ fn keep(local: &[u8]) -> Option<&'static str> {
         b"quaylocationdata" => "quaylocationdata",
         b"rd-x" => "rd-x",
         b"rd-y" => "rd-y",
-        b"level" => "level",
         b"quaybearing" => "quaybearing",
         b"compassdirection" => "compassdirection",
         b"quaynamedata" => "quaynamedata",
         b"quayname" => "quayname",
-        b"quaytransportmodes" => "quaytransportmodes",
-        b"transportmodedata" => "transportmodedata",
-        b"transportmode" => "transportmode",
         b"quaydisabledaccessible" => "quaydisabledaccessible",
         b"wheelchairAccess" => "wheelchairAccess",
         b"disabledaccessible" => "disabledaccessible",
@@ -496,8 +472,6 @@ mod tests {
         assert_eq!(quay.code, "NL:Q:10380001");
         assert_eq!(quay.name.as_deref(), Some("Veer"));
         assert_eq!(quay.bearing, Some(90.0));
-        assert_eq!(quay.modes, ["ferry"]);
-        assert_eq!(quay.level.as_deref(), Some("0"));
         assert_eq!(quay.wheelchair_accessible, None);
         let LatLon { lat, lon } = quay.position.unwrap();
         assert!((lat - 53.40).abs() < 0.05 && (lon - 6.20).abs() < 0.05);
@@ -536,14 +510,11 @@ mod tests {
         let quay = &place.quays[0];
         assert_eq!(quay.code, "NL:Q:v1a");
         assert_eq!(quay.name.as_deref(), Some("Perron A"));
-        // Newer location (Amsterdam), level 1.
+        // Newer location (Amsterdam).
         let LatLon { lat, lon } = quay.position.unwrap();
         assert!((lat - 52.37).abs() < 0.05 && (lon - 4.9).abs() < 0.1);
-        assert_eq!(quay.level.as_deref(), Some("1"));
         // The 180 degree record expired in 2023.
         assert_eq!(quay.bearing, Some(90.0));
-        // The metro record is in the future.
-        assert_eq!(quay.modes, ["bus", "tram"]);
         assert_eq!(quay.wheelchair_accessible, Some(true));
     }
 

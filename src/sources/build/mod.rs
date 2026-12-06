@@ -518,9 +518,7 @@ impl FeedBuilder {
         let mut services = HashMap::new();
         let window = self.window;
         for service in &timetable.services {
-            let stops: Vec<usize> = (0..service.calls.len())
-                .filter(|&index| !service.calls[index].passing)
-                .collect();
+            let stops = &service.stops;
             if stops.len() < 2 {
                 continue;
             }
@@ -641,29 +639,20 @@ impl FeedBuilder {
             self.summary.rail_services += 1;
 
             // Trains that change number on the way (e.g. 3182 continuing as
-            // 3582): which number applies to which stops. The ranges in IFF
-            // count all calls; translate them to stop sequences.
+            // 3582): which number applies to which stops.
             if service.train_numbers.len() > 1 {
-                for (number, range) in &service.train_numbers {
-                    let sequences: Vec<usize> = stops
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, index)| range.contains(index))
-                        .map(|(sequence, _)| sequence + 1)
-                        .collect();
-                    if let (Some(first), Some(last)) = (sequences.first(), sequences.last()) {
-                        self.train_numbers.push(&TrainNumberRow {
-                            trip_id: trip_id.clone(),
-                            train_number: *number,
-                            first_stop_sequence: *first as u32,
-                            last_stop_sequence: *last as u32,
-                        })?;
-                    }
+                for (number, span) in &service.train_numbers {
+                    self.train_numbers.push(&TrainNumberRow {
+                        trip_id: trip_id.clone(),
+                        train_number: *number,
+                        first_stop_sequence: span.first,
+                        last_stop_sequence: span.last,
+                    })?;
                 }
             }
 
-            for (sequence, &index) in stops.iter().enumerate() {
-                let call = &service.calls[index];
+            let stop_count = service.stops.len() as u32;
+            for (sequence, call) in service.stopping_calls() {
                 let track = call
                     .departure_track
                     .as_deref()
@@ -673,20 +662,21 @@ impl FeedBuilder {
                     track,
                     stations.get(call.station.as_str()).copied(),
                 );
+                let index = service.stops[sequence as usize - 1];
                 let distance = shape
                     .as_ref()
                     .map(|(_, distances)| distances[index])
                     .filter(|distance| distance.is_finite());
-                let first = sequence == 0;
-                let last = sequence + 1 == stops.len();
                 self.stop_times.push(&StopTimeRow {
                     trip_id: trip_id.clone(),
                     arrival_time: time(call.arrival.or(call.departure)),
                     departure_time: time(call.departure.or(call.arrival)),
                     stop_id,
-                    stop_sequence: sequence as u32 + 1,
-                    pickup: !last,
-                    drop_off: !first,
+                    stop_sequence: sequence,
+                    // Riders board everywhere but at the last stop, and
+                    // alight everywhere but at the first.
+                    pickup: sequence < stop_count,
+                    drop_off: sequence > 1,
                     shape_dist_traveled: distance.map(Metres),
                 })?;
                 self.summary.stop_times += 1;
