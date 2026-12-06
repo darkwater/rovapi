@@ -256,24 +256,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
         )));
         if let Some(endpoint) = &config.bison_endpoint {
             info!(%endpoint, "subscribing to BISON realtime data");
-            realtime_tasks.push(tokio::spawn(rovapi::realtime::run(
-                endpoint.clone(),
-                Arc::clone(&realtime),
-            )));
+            realtime_tasks.push(tokio::spawn(
+                rovapi::realtime::Feed::Bison.run(endpoint.clone(), Arc::clone(&realtime)),
+            ));
         }
         if let Some(endpoint) = &config.kv78_endpoint {
             info!(%endpoint, "subscribing to KV8 predictions");
-            realtime_tasks.push(tokio::spawn(rovapi::realtime::run_kv78(
-                endpoint.clone(),
-                Arc::clone(&realtime),
-            )));
+            realtime_tasks.push(tokio::spawn(
+                rovapi::realtime::Feed::Kv78.run(endpoint.clone(), Arc::clone(&realtime)),
+            ));
         }
         if let Some(endpoint) = &config.infoplus_endpoint {
             info!(%endpoint, "subscribing to NS InfoPlus realtime data");
-            realtime_tasks.push(tokio::spawn(rovapi::realtime::run_infoplus(
-                endpoint.clone(),
-                realtime,
-            )));
+            realtime_tasks.push(tokio::spawn(
+                rovapi::realtime::Feed::InfoPlus.run(endpoint.clone(), realtime),
+            ));
         }
     }
     let listener = TcpListener::bind(config.bind_address).await?;

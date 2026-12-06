@@ -17,10 +17,11 @@ pub mod progress;
 pub mod state;
 mod xml;
 
-use std::fmt;
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use jiff::Timestamp;
 
+use self::{bison::BisonMessage, state::RealtimeState};
 pub use ids::{JourneyKey, RealtimeTripId, RunKey, StopVisit, VehicleKey, VehicleRef};
 
 /// KV6 message types, in the order a journey normally produces them.
@@ -98,54 +99,9 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Feeds the NS InfoPlus stream at `endpoint` (train departures, runs and
-/// positions) into `state` until the process ends.
-pub async fn run_infoplus(endpoint: String, state: std::sync::Arc<state::RealtimeState>) {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(256);
-    let collector = tokio::spawn(bison::run(endpoint, sender));
-    while let Some(message) = receiver.recv().await {
-        let dossier = message.envelope.rsplit('/').next().unwrap_or("");
-        state.note_message("NS", Timestamp::now());
-        let result = if dossier.starts_with("InfoPlusDVS") {
-            infoplus::parse_departures(&message.body)
-                .map(|parsed| state.apply_train_departures(parsed))
-        } else if dossier.starts_with("InfoPlusRIT") {
-            infoplus::parse_runs(&message.body).map(|parsed| state.apply_train_runs(parsed))
-        } else if dossier.starts_with("NStreinposities") {
-            infoplus::parse_positions(&message.body)
-                .map(|parsed| state.apply_train_positions(parsed))
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
-            tracing::debug!(envelope = %message.envelope, %error, "skipping InfoPlus message");
-        }
-    }
-    collector.abort();
-}
-
-/// Feeds GOVI's per-stop predictions (KV8, from the KV78Turbo stream at
-/// `endpoint`) into `state` until the process ends.
-pub async fn run_kv78(endpoint: String, state: std::sync::Arc<state::RealtimeState>) {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1024);
-    let collector = tokio::spawn(bison::run(endpoint, sender));
-    while let Some(message) = receiver.recv().await {
-        // Envelopes look like `/GOVI/KV8passtimes/ARR`.
-        let owner = message.envelope.rsplit('/').next().unwrap_or("");
-        state.note_message(&format!("{owner} (KV8)"), Timestamp::now());
-        match kv8::parse(&message.body) {
-            Ok(passes) => state.apply_kv8(passes),
-            Err(error) => {
-                tracing::debug!(envelope = %message.envelope, %error, "skipping KV8 message");
-            }
-        }
-    }
-    collector.abort();
-}
-
 /// Restores the checkpoint, then every minute forgets stale state and saves
 /// the state that is only sent when it changes (KV15 messages, KV17 changes).
-pub async fn maintain(state: std::sync::Arc<state::RealtimeState>, checkpoint: std::path::PathBuf) {
+pub async fn maintain(state: Arc<RealtimeState>, checkpoint: std::path::PathBuf) {
     if let Err(error) = state.load_checkpoint(&checkpoint, Timestamp::now()) {
         tracing::warn!(%error, "could not restore the realtime checkpoint");
     }
@@ -160,31 +116,143 @@ pub async fn maintain(state: std::sync::Arc<state::RealtimeState>, checkpoint: s
     }
 }
 
-/// Feeds the BISON stream at `endpoint` (KV6, KV15, KV17) into `state` until
-/// the process ends.
-pub async fn run(endpoint: String, state: std::sync::Arc<state::RealtimeState>) {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1024);
-    let collector = tokio::spawn(bison::run(endpoint, sender));
-    while let Some(message) = receiver.recv().await {
-        ingest(&state, &message);
-    }
-    collector.abort();
+/// One of the NDOV loket's realtime streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Feed {
+    /// BISON: KV6 vehicle positions, KV15 stop messages and KV17 journey
+    /// mutations.
+    Bison,
+    /// GOVI's per-stop predictions (KV8), via OpenOV's KV78Turbo.
+    Kv78,
+    /// NS InfoPlus: train departures, runs and positions.
+    InfoPlus,
 }
 
-fn ingest(state: &state::RealtimeState, message: &bison::BisonMessage) {
-    // Envelopes look like `/GVB/KV6posinfo`.
-    let mut parts = message.envelope.trim_matches('/').split('/');
-    let (Some(owner), Some(dossier)) = (parts.next(), parts.next()) else {
-        return;
-    };
-    state.note_message(owner, Timestamp::now());
-    let result = match dossier {
-        "KV6posinfo" => kv6::parse(&message.body).map(|events| state.apply_kv6(events)),
-        "KV17cvlinfo" => kv17::parse(&message.body).map(|changes| state.apply_kv17(changes)),
-        "KV15messages" => kv15::parse(&message.body).map(|changes| state.apply_kv15(changes)),
-        _ => Ok(()),
-    };
-    if let Err(error) = result {
-        tracing::debug!(envelope = %message.envelope, %error, "skipping BISON message");
+impl Feed {
+    /// Feeds the stream at `endpoint` into `state` until the process ends.
+    pub async fn run(self, endpoint: String, state: Arc<RealtimeState>) {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(self.queue_length());
+        let collector = tokio::spawn(bison::run(endpoint, sender));
+        while let Some(message) = receiver.recv().await {
+            self.ingest(&state, &message);
+        }
+        collector.abort();
+    }
+
+    /// Messages that may wait while the state is busy. InfoPlus documents
+    /// are larger and fewer.
+    fn queue_length(self) -> usize {
+        match self {
+            Self::Bison | Self::Kv78 => 1024,
+            Self::InfoPlus => 256,
+        }
+    }
+
+    fn ingest(self, state: &RealtimeState, message: &BisonMessage) {
+        let Some(envelope) = Envelope::parse(&message.envelope) else {
+            tracing::debug!(feed = ?self, envelope = %message.envelope, "skipping message with an unknown envelope");
+            return;
+        };
+        state.note_message(&self.source(envelope), Timestamp::now());
+        if let Err(error) = self.apply(state, envelope, &message.body) {
+            tracing::debug!(feed = ?self, envelope = %message.envelope, %error, "skipping message");
+        }
+    }
+
+    /// The name a message is counted under in the realtime status: its data
+    /// owner on BISON; on KV78Turbo too, but marked so it is told apart from
+    /// the same operator's KV6; `NS` for every InfoPlus message.
+    fn source(self, envelope: Envelope<'_>) -> Cow<'_, str> {
+        match self {
+            Self::Bison => Cow::Borrowed(envelope.owner),
+            Self::Kv78 => Cow::Owned(format!("{} (KV8)", envelope.owner)),
+            Self::InfoPlus => Cow::Borrowed("NS"),
+        }
+    }
+
+    /// Parses the message and applies it to `state`. Dossiers the feed does
+    /// not know are ignored.
+    fn apply(
+        self,
+        state: &RealtimeState,
+        envelope: Envelope<'_>,
+        body: &[u8],
+    ) -> Result<(), ParseError> {
+        let dossier = envelope.dossier;
+        match self {
+            Self::Bison => match dossier {
+                "KV6posinfo" => kv6::parse(body).map(|events| state.apply_kv6(events)),
+                "KV17cvlinfo" => kv17::parse(body).map(|changes| state.apply_kv17(changes)),
+                "KV15messages" => kv15::parse(body).map(|changes| state.apply_kv15(changes)),
+                _ => Ok(()),
+            },
+            // KV78Turbo carries only KV8 pass times.
+            Self::Kv78 => kv8::parse(body).map(|passes| state.apply_kv8(passes)),
+            // InfoPlus dossiers carry their interface version, e.g.
+            // `InfoPlusDVSInterface4`.
+            Self::InfoPlus if dossier.starts_with("InfoPlusDVS") => {
+                infoplus::parse_departures(body).map(|parsed| state.apply_train_departures(parsed))
+            }
+            Self::InfoPlus if dossier.starts_with("InfoPlusRIT") => {
+                infoplus::parse_runs(body).map(|parsed| state.apply_train_runs(parsed))
+            }
+            Self::InfoPlus if dossier.starts_with("NStreinposities") => {
+                infoplus::parse_positions(body).map(|parsed| state.apply_train_positions(parsed))
+            }
+            Self::InfoPlus => Ok(()),
+        }
+    }
+}
+
+/// A message's envelope (its ZeroMQ topic): `/{owner}/{dossier}`, e.g.
+/// `/GVB/KV6posinfo`, or on KV78Turbo `/GOVI/{dossier}/{owner}`, e.g.
+/// `/GOVI/KV8passtimes/ARR`, where GOVI passes the operator's data on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Envelope<'a> {
+    /// The data owner, e.g. `GVB`.
+    owner: &'a str,
+    /// What the message holds, e.g. `KV6posinfo`.
+    dossier: &'a str,
+}
+
+impl<'a> Envelope<'a> {
+    fn parse(envelope: &'a str) -> Option<Self> {
+        let mut parts = envelope.trim_matches('/').split('/');
+        let first = parts.next()?;
+        let dossier = parts.next()?;
+        let owner = parts.next().unwrap_or(first);
+        Some(Self { owner, dossier })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelopes_name_owner_and_dossier() {
+        let envelope = |owner, dossier| Some(Envelope { owner, dossier });
+        assert_eq!(
+            Envelope::parse("/GVB/KV6posinfo"),
+            envelope("GVB", "KV6posinfo")
+        );
+        assert_eq!(
+            Envelope::parse("/GOVI/KV8passtimes/ARR"),
+            envelope("ARR", "KV8passtimes")
+        );
+        assert_eq!(
+            Envelope::parse("/RIG/InfoPlusDVSInterface4"),
+            envelope("RIG", "InfoPlusDVSInterface4")
+        );
+        assert_eq!(Envelope::parse("/GVB"), None);
+        assert_eq!(Envelope::parse(""), None);
+    }
+
+    #[test]
+    fn kv8_sources_are_marked() {
+        let envelope = Envelope::parse("/GOVI/KV8passtimes/ARR").unwrap();
+        assert_eq!(Feed::Kv78.source(envelope), "ARR (KV8)");
+        assert_eq!(Feed::Bison.source(envelope), "ARR");
+        assert_eq!(Feed::InfoPlus.source(envelope), "NS");
     }
 }
