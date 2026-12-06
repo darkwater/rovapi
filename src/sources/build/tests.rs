@@ -13,7 +13,7 @@ use jiff::{
     civil::{Date, date},
 };
 
-use super::*;
+use super::{stops::stop_town, *};
 use crate::{
     gtfs::{self, GtfsArchive, ImportLimits},
     sources::{chb, iff, netex, rail_shapes::RailNetwork},
@@ -270,6 +270,39 @@ fn trip_days(feed: &BuiltFeed, trip_id: &str) -> Vec<String> {
         .iter()
         .map(|row| row["date"].clone())
         .collect()
+}
+
+#[test]
+fn rail_shapes_are_numbered_without_gaps() {
+    // A first train between stations without positions gets no route line;
+    // it once used up the number `rail:1` all the same.
+    let mut timetable = iff_timetable();
+    let mut unplaced = timetable.services[0].clone();
+    unplaced.id = 99;
+    for call in &mut unplaced.calls {
+        call.station = format!("x{}", call.station);
+    }
+    timetable.services.insert(0, unplaced);
+    let scratch = Scratch::new("rail-numbers");
+    let mut builder = FeedBuilder::new(
+        scratch.0.join("work"),
+        DateRange::starting(date(2027, 1, 1)),
+        ChbExport::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let network = RailNetwork::from_overpass_json(RAIL_NETWORK.as_bytes()).unwrap();
+    builder.add_iff(&timetable, Some(&network)).unwrap();
+    let output = scratch.0.join("feed.zip");
+    builder.finish(&output, "test").unwrap();
+    let mut zip = Vec::new();
+    File::open(&output).unwrap().read_to_end(&mut zip).unwrap();
+    let tables = read_tables(&zip);
+    let shapes: Vec<_> = tables["trips.txt"]
+        .iter()
+        .map(|row| row["shape_id"].as_str())
+        .collect();
+    assert_eq!(shapes, ["", "rail:1", "rail:2", "rail:3", "rail:4"]);
 }
 
 #[test]

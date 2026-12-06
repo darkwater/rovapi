@@ -8,7 +8,9 @@
 //! types in [`crate::gtfs`]; the builder's tests read every table back
 //! through them.
 
-use std::{fmt::Display, fs::File, io::BufWriter, marker::PhantomData, path::Path};
+use std::{
+    collections::HashSet, fmt::Display, fs::File, io::BufWriter, marker::PhantomData, path::Path,
+};
 
 use jiff::civil::Date;
 use serde::{Serialize, Serializer};
@@ -52,6 +54,59 @@ impl<R: Row> Table<R> {
     pub fn finish(mut self) -> Result<&'static str, BuildError> {
         self.writer.flush()?;
         Ok(R::FILE)
+    }
+}
+
+/// A table of rows identified by an id, each written once however often it
+/// is asked for (an agency or route used by many trips).
+pub(super) struct OnceTable<R> {
+    table: Table<R>,
+    written: HashSet<String>,
+}
+
+impl<R: Row> OnceTable<R> {
+    pub fn create(directory: &Path) -> Result<Self, BuildError> {
+        Ok(Self {
+            table: Table::create(directory)?,
+            written: HashSet::new(),
+        })
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.written.contains(id)
+    }
+
+    /// Writes the row for `id` unless it was written before. Returns whether
+    /// it wrote one.
+    pub fn push_once(&mut self, id: &str, row: impl FnOnce() -> R) -> Result<bool, BuildError> {
+        if self.written.contains(id) {
+            return Ok(false);
+        }
+        self.table.push(&row())?;
+        self.written.insert(id.to_owned());
+        Ok(true)
+    }
+
+    pub fn finish(self) -> Result<&'static str, BuildError> {
+        self.table.finish()
+    }
+}
+
+/// Ids handed out so far, for sources whose ids may repeat across files.
+#[derive(Default)]
+pub(super) struct UniqueIds(HashSet<String>);
+
+impl UniqueIds {
+    /// `id`, or `{id}@{file_index}` when an earlier file already used it
+    /// (overlapping publications of one dataset reuse their ids).
+    pub fn unique(&mut self, id: &str, file_index: usize) -> String {
+        let id = if self.0.contains(id) {
+            format!("{id}@{file_index}")
+        } else {
+            id.to_owned()
+        };
+        self.0.insert(id.clone());
+        id
     }
 }
 
