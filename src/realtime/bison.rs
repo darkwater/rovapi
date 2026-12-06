@@ -15,13 +15,6 @@ use zeromq::{Socket, SocketRecv, SubSocket, ZmqMessage};
 
 use super::{JourneyKey, xml::Element};
 
-/// The free best-effort BISON stream (KV6, KV15, KV17).
-pub const BEST_EFFORT_ENDPOINT: &str = "tcp://pubsub.besteffort.ndovloket.nl:7658";
-/// The free best-effort NS InfoPlus stream (train departures, runs, positions).
-pub const INFOPLUS_BEST_EFFORT_ENDPOINT: &str = "tcp://pubsub.besteffort.ndovloket.nl:7664";
-/// GOVI's per-stop predictions (KV8), via OpenOV's KV78Turbo.
-pub const KV78_BEST_EFFORT_ENDPOINT: &str = "tcp://pubsub.besteffort.ndovloket.nl:7817";
-
 const SILENCE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const BACKOFF_START: Duration = Duration::from_secs(5);
 const BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
@@ -138,7 +131,7 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
 
     use super::*;
-    use crate::realtime::kv6;
+    use crate::realtime::{Feed, kv6};
 
     #[test]
     fn inflate_round_trip_and_garbage() {
@@ -155,7 +148,7 @@ mod tests {
     #[ignore = "connects to the live NDOV loket"]
     async fn live_smoke() {
         let (sender, mut receiver) = mpsc::channel(64);
-        let task = tokio::spawn(run(BEST_EFFORT_ENDPOINT.to_owned(), sender));
+        let task = tokio::spawn(run(Feed::Bison.default_endpoint().to_owned(), sender));
         let mut by_envelope: BTreeMap<String, usize> = BTreeMap::new();
         let (mut kv6_total, mut kv6_ok, mut events) = (0, 0, 0);
         let deadline = Duration::from_secs(45);

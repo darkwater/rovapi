@@ -240,10 +240,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     let mut realtime_tasks = Vec::new();
-    if config.bison_endpoint.is_some()
-        || config.infoplus_endpoint.is_some()
-        || config.kv78_endpoint.is_some()
-    {
+    if !config.realtime_feeds.is_empty() {
         let realtime = Arc::new(rovapi::realtime::state::RealtimeState::new());
         state = state.with_realtime(Arc::clone(&realtime));
         let checkpoint = config.data_directory.join("state").join("realtime.json");
@@ -254,23 +251,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             Arc::clone(&realtime),
             checkpoint,
         )));
-        if let Some(endpoint) = &config.bison_endpoint {
-            info!(%endpoint, "subscribing to BISON realtime data");
-            realtime_tasks.push(tokio::spawn(
-                rovapi::realtime::Feed::Bison.run(endpoint.clone(), Arc::clone(&realtime)),
-            ));
-        }
-        if let Some(endpoint) = &config.kv78_endpoint {
-            info!(%endpoint, "subscribing to KV8 predictions");
-            realtime_tasks.push(tokio::spawn(
-                rovapi::realtime::Feed::Kv78.run(endpoint.clone(), Arc::clone(&realtime)),
-            ));
-        }
-        if let Some(endpoint) = &config.infoplus_endpoint {
-            info!(%endpoint, "subscribing to NS InfoPlus realtime data");
-            realtime_tasks.push(tokio::spawn(
-                rovapi::realtime::Feed::InfoPlus.run(endpoint.clone(), realtime),
-            ));
+        for (feed, endpoint) in &config.realtime_feeds {
+            realtime_tasks.push(feed.spawn(endpoint.clone(), Arc::clone(&realtime)));
         }
     }
     let listener = TcpListener::bind(config.bind_address).await?;
@@ -366,7 +348,7 @@ fn command_from_args() -> Result<Command, io::Error> {
 
 fn print_usage() {
     println!(
-        "rovapi\n\nUSAGE:\n    rovapi\n    rovapi import <gtfs.zip> <version>\n    rovapi fetch <url> <version>\n    rovapi activate <version>\n    rovapi prune\n    rovapi versions\n    rovapi status\n\nENVIRONMENT:\n    ROVAPI_DATA_DIR       Data directory (default: data)\n    ROVAPI_BIND_ADDRESS   Listen address (default: 127.0.0.1:3000)\n    ROVAPI_REFRESH_INTERVAL_MINUTES\n                          Feed poll interval, +-10% jitter (default: 120)\n    ROVAPI_KEEP_SCHEDULES Installed schedule databases to keep, including the\n                          active one (default: 2, minimum 1)\n    RUST_LOG              Tracing filter"
+        "rovapi\n\nUSAGE:\n    rovapi\n    rovapi import <gtfs.zip> <version>\n    rovapi fetch <url> <version>\n    rovapi activate <version>\n    rovapi prune\n    rovapi versions\n    rovapi status\n\nENVIRONMENT:\n    ROVAPI_DATA_DIR       Data directory (default: data)\n    ROVAPI_BIND_ADDRESS   Listen address (default: 127.0.0.1:3000)\n    ROVAPI_REFRESH_INTERVAL_MINUTES\n                          Feed poll interval, +-10% jitter (default: 120)\n    ROVAPI_KEEP_SCHEDULES Installed schedule databases to keep, including the\n                          active one (default: 2, minimum 1)\n    ROVAPI_BISON_ENDPOINT ZeroMQ endpoint of the BISON stream (KV6, KV15, KV17),\n                          or off (default: the NDOV best-effort stream)\n    ROVAPI_KV78_ENDPOINT  ZeroMQ endpoint of the KV78Turbo stream (KV8), or off\n                          (default: the NDOV best-effort stream)\n    ROVAPI_INFOPLUS_ENDPOINT\n                          ZeroMQ endpoint of the NS InfoPlus stream, or off\n                          (default: the NDOV best-effort stream)\n    RUST_LOG              Tracing filter"
     );
 }
 

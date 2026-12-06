@@ -129,6 +129,43 @@ pub enum Feed {
 }
 
 impl Feed {
+    /// Every feed, in the order they are started.
+    pub const ALL: [Self; 3] = [Self::Bison, Self::Kv78, Self::InfoPlus];
+
+    /// The environment variable that sets the feed's endpoint, or turns the
+    /// feed off with `off`.
+    pub fn env_var(self) -> &'static str {
+        match self {
+            Self::Bison => "ROVAPI_BISON_ENDPOINT",
+            Self::Kv78 => "ROVAPI_KV78_ENDPOINT",
+            Self::InfoPlus => "ROVAPI_INFOPLUS_ENDPOINT",
+        }
+    }
+
+    /// The loket's free best-effort stream.
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::Bison => "tcp://pubsub.besteffort.ndovloket.nl:7658",
+            Self::Kv78 => "tcp://pubsub.besteffort.ndovloket.nl:7817",
+            Self::InfoPlus => "tcp://pubsub.besteffort.ndovloket.nl:7664",
+        }
+    }
+
+    /// What the feed brings, for the log.
+    fn description(self) -> &'static str {
+        match self {
+            Self::Bison => "BISON realtime data",
+            Self::Kv78 => "KV8 predictions",
+            Self::InfoPlus => "NS InfoPlus realtime data",
+        }
+    }
+
+    /// Starts feeding the stream at `endpoint` into `state`.
+    pub fn spawn(self, endpoint: String, state: Arc<RealtimeState>) -> tokio::task::JoinHandle<()> {
+        tracing::info!(%endpoint, "subscribing to {}", self.description());
+        tokio::spawn(self.run(endpoint, state))
+    }
+
     /// Feeds the stream at `endpoint` into `state` until the process ends.
     pub async fn run(self, endpoint: String, state: Arc<RealtimeState>) {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(self.queue_length());

@@ -1,5 +1,7 @@
 use std::{env, env::VarError, fmt, net::SocketAddr, path::PathBuf, time::Duration};
 
+use crate::realtime::Feed;
+
 const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1:3000";
 const DEFAULT_DATA_DIRECTORY: &str = "data";
 const DEFAULT_REFRESH_INTERVAL_MINUTES: u64 = 120;
@@ -14,17 +16,11 @@ pub struct Config {
     /// Installed schedule databases to retain, including the active one
     /// (`ROVAPI_KEEP_SCHEDULES`).
     pub keep_schedules: usize,
-    /// BISON ZeroMQ endpoint for realtime data (`ROVAPI_BISON_ENDPOINT`),
-    /// the free best-effort stream by default; `off` disables realtime.
-    pub bison_endpoint: Option<String>,
-    /// NS InfoPlus ZeroMQ endpoint for train realtime data
-    /// (`ROVAPI_INFOPLUS_ENDPOINT`), the best-effort stream by default; `off`
-    /// disables it.
-    pub infoplus_endpoint: Option<String>,
-    /// KV78Turbo ZeroMQ endpoint for GOVI's per-stop predictions
-    /// (`ROVAPI_KV78_ENDPOINT`), the best-effort stream by default; `off`
-    /// disables it.
-    pub kv78_endpoint: Option<String>,
+    /// The realtime streams to subscribe to, with their ZeroMQ endpoints.
+    /// Each feed's variable (`ROVAPI_BISON_ENDPOINT`, `ROVAPI_KV78_ENDPOINT`,
+    /// `ROVAPI_INFOPLUS_ENDPOINT`) sets its endpoint, the free best-effort
+    /// stream by default; `off` leaves the feed out.
+    pub realtime_feeds: Vec<(Feed, String)>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -36,17 +32,8 @@ pub struct ConfigError {
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let value = match env::var("ROVAPI_BIND_ADDRESS") {
-            Ok(value) => value,
-            Err(VarError::NotPresent) => DEFAULT_BIND_ADDRESS.to_owned(),
-            Err(VarError::NotUnicode(value)) => {
-                return Err(ConfigError {
-                    variable: "ROVAPI_BIND_ADDRESS",
-                    expected: "a socket address",
-                    value: value.to_string_lossy().into_owned(),
-                });
-            }
-        };
+        let value = string_from_env("ROVAPI_BIND_ADDRESS", "a socket address")?
+            .unwrap_or_else(|| DEFAULT_BIND_ADDRESS.to_owned());
         let bind_address = value.parse().map_err(|_| ConfigError {
             variable: "ROVAPI_BIND_ADDRESS",
             expected: "a socket address",
@@ -64,22 +51,21 @@ impl Config {
             data_directory,
             refresh_interval: Duration::from_secs(minutes * 60),
             keep_schedules: Self::keep_schedules_from_env()?,
-            bison_endpoint: match env::var("ROVAPI_BISON_ENDPOINT") {
-                Ok(value) if value == "off" => None,
-                Ok(value) => Some(value),
-                Err(_) => Some(crate::realtime::bison::BEST_EFFORT_ENDPOINT.to_owned()),
-            },
-            infoplus_endpoint: match env::var("ROVAPI_INFOPLUS_ENDPOINT") {
-                Ok(value) if value == "off" => None,
-                Ok(value) => Some(value),
-                Err(_) => Some(crate::realtime::bison::INFOPLUS_BEST_EFFORT_ENDPOINT.to_owned()),
-            },
-            kv78_endpoint: match env::var("ROVAPI_KV78_ENDPOINT") {
-                Ok(value) if value == "off" => None,
-                Ok(value) => Some(value),
-                Err(_) => Some(crate::realtime::bison::KV78_BEST_EFFORT_ENDPOINT.to_owned()),
-            },
+            realtime_feeds: Self::realtime_feeds_from_env()?,
         })
+    }
+
+    /// Every realtime feed not turned `off`, with its endpoint.
+    fn realtime_feeds_from_env() -> Result<Vec<(Feed, String)>, ConfigError> {
+        let mut feeds = Vec::new();
+        for feed in Feed::ALL {
+            let endpoint = string_from_env(feed.env_var(), "a ZeroMQ endpoint or off")?
+                .unwrap_or_else(|| feed.default_endpoint().to_owned());
+            if endpoint != "off" {
+                feeds.push((feed, endpoint));
+            }
+        }
+        Ok(feeds)
     }
 
     pub fn data_directory_from_env() -> PathBuf {
@@ -105,24 +91,31 @@ impl Default for Config {
             data_directory: PathBuf::from(DEFAULT_DATA_DIRECTORY),
             refresh_interval: Duration::from_secs(DEFAULT_REFRESH_INTERVAL_MINUTES * 60),
             keep_schedules: DEFAULT_KEEP_SCHEDULES as usize,
-            bison_endpoint: None,
-            infoplus_endpoint: None,
-            kv78_endpoint: None,
+            realtime_feeds: Vec::new(),
         }
     }
 }
 
+/// The variable's value, `None` when it is not set. A value that is not
+/// UTF-8 is an error, not ignored, so a mistyped setting is noticed.
+fn string_from_env(
+    variable: &'static str,
+    expected: &'static str,
+) -> Result<Option<String>, ConfigError> {
+    match env::var(variable) {
+        Ok(value) => Ok(Some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(value)) => Err(ConfigError {
+            variable,
+            expected,
+            value: value.to_string_lossy().into_owned(),
+        }),
+    }
+}
+
 fn positive_from_env(variable: &'static str, default: u64) -> Result<u64, ConfigError> {
-    let value = match env::var(variable) {
-        Ok(value) => value,
-        Err(VarError::NotPresent) => return Ok(default),
-        Err(VarError::NotUnicode(value)) => {
-            return Err(ConfigError {
-                variable,
-                expected: "a positive integer",
-                value: value.to_string_lossy().into_owned(),
-            });
-        }
+    let Some(value) = string_from_env(variable, "a positive integer")? else {
+        return Ok(default);
     };
     match value.trim().parse::<u64>() {
         Ok(parsed) if (1..=u64::from(u32::MAX)).contains(&parsed) => Ok(parsed),
