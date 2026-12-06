@@ -18,6 +18,7 @@
 mod api;
 mod basemap;
 mod debug;
+mod live;
 mod look;
 mod route;
 mod selection;
@@ -26,11 +27,11 @@ mod times;
 mod tracks;
 
 use eframe::egui;
-use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
-use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_LIVE_TRAIL, TripShape};
+use rovapi_models::{Bounds, TripShape};
 use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
-use debug::{Debug, StreamStats};
+use debug::Debug;
+use live::LiveStream;
 use selection::{Selection, Tap};
 use stroke::Pen;
 use tracks::Tracks;
@@ -44,15 +45,6 @@ const START_ZOOM: f64 = 13.0;
 /// country (a heavy first snapshot) nor absurdly close.
 const RESTORED_ZOOM: std::ops::RangeInclusive<f64> = 10.0..=16.0;
 
-/// The subscribed area extends this fraction of the viewport's size beyond
-/// each edge, so small pans need no new subscription.
-const MARGIN: f64 = 0.5;
-/// Resubscribe with a smaller area once the subscribed one is this many
-/// times larger than the viewport (after zooming in).
-const MAX_OVERSIZE: f64 = 16.0;
-/// Minimum seconds between subscriptions while the map moves.
-const SUBSCRIBE_INTERVAL: f64 = 0.3;
-
 /// The width of the details panel in landscape, and the share of the
 /// height it takes in portrait.
 const SIDE_PANEL_WIDTH: f32 = 340.0;
@@ -60,22 +52,6 @@ const BOTTOM_PANEL_SHARE: f32 = 0.55;
 
 /// Trip shapes kept; a shape never changes for a trip.
 const CACHED_SHAPES: usize = 64;
-
-/// Seconds to wait before reconnecting, doubling up to the maximum.
-const RETRY_MIN: f64 = 1.0;
-const RETRY_MAX: f64 = 30.0;
-
-enum Connection {
-    Open {
-        sender: WsSender,
-        receiver: WsReceiver,
-        opened: bool,
-    },
-    Waiting {
-        retry_at: f64,
-        reason: String,
-    },
-}
 
 /// What is remembered between visits (localStorage on the web).
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -93,18 +69,12 @@ struct MapView {
 }
 
 struct LiveMap {
-    url: String,
+    live: LiveStream,
     /// The HTTP API next to the live stream, for details.
     api: api::Client,
     tiles: HttpTiles,
     memory: MapMemory,
-    connection: Connection,
-    retry_delay: f64,
-    /// The area the server sends updates for, on this connection.
-    subscribed: Option<Bounds>,
-    last_subscribed_at: f64,
     tracks: Tracks,
-    stream: StreamStats,
     debug: Debug,
     selection: Option<Selection>,
     shapes: api::Cache<TripShape>,
@@ -126,144 +96,25 @@ impl LiveMap {
         }
         Self {
             api: api::Client::beside_stream(&url),
-            url,
+            live: LiveStream::new(url),
             tiles: HttpTiles::new(basemap::DarkMatter, context.clone()),
             memory,
-            connection: Connection::Waiting {
-                retry_at: 0.0,
-                reason: "connecting".to_owned(),
-            },
-            retry_delay: RETRY_MIN,
-            subscribed: None,
-            last_subscribed_at: f64::NEG_INFINITY,
             tracks: Tracks::with_times(saved.times.unwrap_or_default()),
-            stream: StreamStats::default(),
             debug: Debug::default(),
             selection: None,
             shapes: api::Cache::new(CACHED_SHAPES),
         }
     }
 
-    fn connect(&mut self, context: &egui::Context, now: f64) {
-        let wake = context.clone();
-        let options = ewebsock::Options::default();
-        self.subscribed = None;
-        // Paths from before the reconnect would join up with new ones.
-        self.tracks.clear();
-        self.connection =
-            match ewebsock::connect_with_wakeup(&self.url, options, move || wake.request_repaint())
-            {
-                Ok((sender, receiver)) => Connection::Open {
-                    sender,
-                    receiver,
-                    opened: false,
-                },
-                Err(error) => self.retry(now, error),
-            };
-    }
-
-    fn retry(&mut self, now: f64, reason: String) -> Connection {
-        log::warn!("live connection lost: {reason}");
-        let retry_at = now + self.retry_delay;
-        self.retry_delay = (self.retry_delay * 2.0).min(RETRY_MAX);
-        Connection::Waiting { retry_at, reason }
-    }
-
-    /// Handles everything the socket received since the last frame.
+    /// Takes in what the live stream received since the last frame.
     fn poll(&mut self, context: &egui::Context, now: f64) {
-        if let Connection::Waiting { retry_at, .. } = self.connection {
-            if now < retry_at {
-                context.request_repaint_after_secs((retry_at - now) as f32);
-                return;
-            }
-            self.connect(context, now);
+        let received = self.live.poll(context, now);
+        if received.reconnected {
+            // Paths from before the reconnect would join up with new ones.
+            self.tracks.clear();
         }
-        let Connection::Open {
-            receiver, opened, ..
-        } = &mut self.connection
-        else {
-            return;
-        };
-        let mut lost = None;
-        while let Some(event) = receiver.try_recv() {
-            match event {
-                WsEvent::Opened => *opened = true,
-                WsEvent::Message(WsMessage::Text(text)) => {
-                    match serde_json::from_str::<LiveMessage>(&text) {
-                        Ok(message) => {
-                            self.stream.received(&message, text.len());
-                            self.tracks.apply(message);
-                        }
-                        Err(error) => log::warn!("unexpected message: {error}"),
-                    }
-                }
-                WsEvent::Message(_) => {}
-                // A failure is reported as an error and then a close; the
-                // first says more.
-                WsEvent::Error(error) => {
-                    lost.get_or_insert(error);
-                }
-                WsEvent::Closed => {
-                    lost.get_or_insert_with(|| "closed by the server".to_owned());
-                }
-            }
-        }
-        if *opened && lost.is_none() {
-            self.retry_delay = RETRY_MIN;
-        }
-        if let Some(mut reason) = lost {
-            if !*opened {
-                // Browsers hide why a connection failed.
-                log::warn!("could not connect to {}: {reason}", self.url);
-                reason = "couldn't connect".to_owned();
-            }
-            self.connection = self.retry(now, reason);
-            context.request_repaint();
-        }
-    }
-
-    /// Subscribes to the area around the viewport when it is not covered,
-    /// or covered far too generously.
-    fn follow(&mut self, context: &egui::Context, viewport: Bounds, now: f64) {
-        let Connection::Open {
-            sender,
-            opened: true,
-            ..
-        } = &mut self.connection
-        else {
-            return;
-        };
-        let needed = self.subscribed.is_none_or(|subscribed| {
-            !subscribed.covers(&viewport) || subscribed.area() > MAX_OVERSIZE * viewport.area()
-        });
-        if !needed {
-            return;
-        }
-        let wait = self.last_subscribed_at + SUBSCRIBE_INTERVAL - now;
-        if wait > 0.0 {
-            context.request_repaint_after_secs(wait as f32);
-            return;
-        }
-        let bounds = viewport.expand(MARGIN);
-        let request = LiveRequest::Subscribe {
-            bounds,
-            trail: self.tracks.settings.points.min(MAX_LIVE_TRAIL),
-        };
-        self.stream.subscriptions += 1;
-        sender.send(WsMessage::Text(
-            serde_json::to_string(&request).expect("requests serialize"),
-        ));
-        self.subscribed = Some(bounds);
-        self.last_subscribed_at = now;
-    }
-
-    fn status(&self) -> String {
-        match &self.connection {
-            Connection::Open { opened: true, .. } if self.subscribed.is_some() => {
-                format!("Live · {} vehicles", self.tracks.len())
-            }
-            Connection::Open { .. } => "Connecting…".to_owned(),
-            Connection::Waiting { reason, .. } => format!("Disconnected ({reason}), retrying…"),
+        for message in received.messages {
+            self.tracks.apply(message);
         }
     }
 }
@@ -414,12 +265,12 @@ impl eframe::App for LiveMap {
         if panned && let Some(selection) = &mut self.selection {
             selection.following = false;
         }
-        self.follow(&context, viewport, now);
+        self.live
+            .follow(&context, viewport, self.tracks.settings.points, now);
         if let Some(tap) = tap {
             selection::apply_tap(&mut self.selection, tap, &self.api);
         }
 
-        let before = self.tracks.settings.clone();
         let zoom = self.memory.zoom();
         let (vehicles, points) = (self.tracks.len(), self.tracks.points());
         self.debug.show(
@@ -430,21 +281,18 @@ impl eframe::App for LiveMap {
                 paint,
                 vehicles,
                 points,
-                stream: &self.stream,
+                stream: &self.live.stats,
                 zoom,
-                subscribed: self.subscribed,
-                url: &self.url,
+                subscribed: self.live.subscribed(),
+                url: self.live.url(),
             },
         );
-        if self.tracks.settings.points != before.points {
-            // Ask again, for trails of the new length.
-            self.subscribed = None;
-        }
 
+        let status = self.live.status(self.tracks.len());
         egui::Area::new(egui::Id::unique("status"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 10.0))
             .show(&context, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(self.status()));
+                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(status));
             });
         // In the map's own corner, clear of the details panel.
         egui::Area::new(egui::Id::unique("credits"))
