@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::{
     build::{BuildSummary, FeedBuilder, select_netex},
     chb,
+    days::DateRange,
     fetch::{Mirror, RemoteFile},
     iff, netex,
     rail_shapes::{OVERPASS_QUERY, RailNetwork},
@@ -222,8 +223,8 @@ pub fn build_feed(
         }
     }
     // Keep yesterday, for trips running past midnight.
-    let from = today.yesterday().unwrap_or(today);
-    for (index, selected) in select_netex(headers, from).into_iter().enumerate() {
+    let window = DateRange::starting(today.yesterday().unwrap_or(today));
+    for (index, selected) in select_netex(headers, window).into_iter().enumerate() {
         let timetable =
             match netex::parse(BufReader::new(GzDecoder::new(File::open(&selected.path)?))) {
                 Ok(timetable) => timetable,
@@ -232,10 +233,10 @@ pub fn build_feed(
                     continue;
                 }
             };
-        builder.add_netex(index, &timetable, &selected.dates)?;
+        builder.add_netex(index, &timetable, &selected.days)?;
         tracing::info!(
             path = %selected.path.display(),
-            days = selected.dates.len(),
+            days = selected.days.len(),
             elapsed_ms = started.elapsed().as_millis(),
             "added NeTEx timetable"
         );

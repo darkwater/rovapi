@@ -18,6 +18,10 @@ fn journey(table: &NetexTimetable, number: u32) -> &Journey {
         .unwrap_or_else(|| panic!("journey {number}"))
 }
 
+fn dates(table: &NetexTimetable, number: u32) -> Vec<jiff::civil::Date> {
+    table.days(journey(table, number)).iter().collect()
+}
+
 fn times(journey: &Journey) -> Vec<(Option<u32>, Option<u32>)> {
     journey
         .calls
@@ -31,8 +35,8 @@ fn header_reads_publication_and_validity() {
     let header = read_header(MINI.as_bytes()).unwrap();
     // 18:18 Amsterdam time in December is 17:18 UTC.
     assert_eq!(header.publication, "2026-12-02T17:18:00Z".parse().unwrap());
-    assert_eq!(header.valid_from, date(2026, 12, 7));
-    assert_eq!(header.valid_to, date(2027, 3, 7));
+    assert_eq!(header.validity.first, date(2026, 12, 7));
+    assert_eq!(header.validity.last, date(2027, 3, 7));
     assert_eq!(mini().header, header);
 }
 
@@ -49,8 +53,8 @@ fn header_with_zone_and_namespace_prefix() {
         header.publication,
         "2026-12-02T14:03:55.1277323Z".parse().unwrap()
     );
-    assert_eq!(header.valid_from, date(2026, 12, 13));
-    assert_eq!(header.valid_to, date(2027, 3, 21));
+    assert_eq!(header.validity.first, date(2026, 12, 13));
+    assert_eq!(header.validity.last, date(2027, 3, 21));
 }
 
 #[test]
@@ -185,16 +189,16 @@ fn availability_bits_define_the_operating_days() {
         .into_iter()
         .map(|d| date(2026, 12, d))
         .collect();
-    assert_eq!(journey(&table, 31484).dates, expected);
-    assert_eq!(journey(&table, 31485).dates.len(), 10);
-    assert!(journey(&table, 31485).dates.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(dates(&table, 31484), expected);
+    assert_eq!(dates(&table, 31485).len(), 10);
+    assert!(dates(&table, 31485).windows(2).all(|w| w[0] < w[1]));
 }
 
 #[test]
 fn day_types_are_used_without_availability_conditions() {
     // The weekday type and the explicit dates (Mon, Tue and a Saturday).
     assert_eq!(
-        journey(&mini(), 31487).dates,
+        dates(&mini(), 31487),
         [date(2026, 12, 7), date(2026, 12, 8)]
     );
 }
@@ -308,8 +312,16 @@ fn netex_real_files() {
             .unwrap()
         };
         assert_eq!(header, table.header);
-        let first = table.journeys.iter().flat_map(|j| j.dates.first()).min();
-        let last = table.journeys.iter().flat_map(|j| j.dates.last()).max();
+        let first = table
+            .journeys
+            .iter()
+            .flat_map(|j| table.days(j).first())
+            .min();
+        let last = table
+            .journeys
+            .iter()
+            .flat_map(|j| table.days(j).last())
+            .max();
         println!(
             "{path}\n  header {:?}\n  operators {} lines {} stops {} (quay {}, user code {}, position {}) \
              shapes {} journeys {} calls {} (distance {})\n  dates {:?}..{:?} parse {:?}",
@@ -376,7 +388,7 @@ fn netex_real_files() {
             for j in table
                 .journeys
                 .iter()
-                .filter(|j| j.dates.binary_search(&day).is_ok())
+                .filter(|j| table.days(j).contains(day))
             {
                 writeln!(
                     text,
@@ -406,7 +418,7 @@ fn netex_real_files() {
                 {
                     continue;
                 }
-                let d: Vec<_> = j.dates.iter().map(ToString::to_string).collect();
+                let d: Vec<_> = table.days(j).iter().map(|d| d.to_string()).collect();
                 println!("JOURNEY {want} {} dates={}", j.id, d.join(","));
                 for c in &j.calls {
                     println!(

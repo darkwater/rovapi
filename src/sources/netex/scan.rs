@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use jiff::{Timestamp, civil::Date};
 
 use super::{Mode, NetexHeader, Operator, ParseError, StopPoint, xml::Node};
-use crate::geo::Rd;
+use crate::{
+    geo::Rd,
+    sources::days::{DateRange, DaySet},
+};
 
 /// The first stop of a pattern, or a timing point passed on the way.
 #[derive(Debug)]
@@ -54,14 +57,15 @@ pub(super) struct TimeDemand {
 #[derive(Debug)]
 pub(super) struct Condition {
     pub available: bool,
-    /// The days marked in `ValidDayBits`, ascending.
-    pub dates: Vec<Date>,
+    /// The days marked in `ValidDayBits`.
+    pub days: DaySet,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct DayTypeDef {
     /// Bit 0 is Monday.
     pub days_of_week: Option<u8>,
+    /// Assigned dates, and whether the day type is available on each.
     pub dates: Vec<(Date, bool)>,
 }
 
@@ -115,7 +119,7 @@ pub(super) struct Collected {
 #[derive(Default)]
 pub(super) struct HeaderBuilder {
     publication: Option<Timestamp>,
-    valid: Option<(Date, Date)>,
+    validity: Option<DateRange>,
 }
 
 impl HeaderBuilder {
@@ -124,12 +128,12 @@ impl HeaderBuilder {
             "PublicationTimestamp" if self.publication.is_none() => {
                 self.publication = parse_timestamp(&node.text);
             }
-            "ValidBetween" if self.valid.is_none() => {
+            "ValidBetween" if self.validity.is_none() => {
                 if let (Some(from), Some(to)) = (
                     node.text_of("FromDate").and_then(parse_date),
                     node.text_of("ToDate").and_then(parse_date),
                 ) {
-                    self.valid = Some((from, to));
+                    self.validity = Some(DateRange::new(from, to));
                 }
             }
             _ => {}
@@ -137,20 +141,19 @@ impl HeaderBuilder {
     }
 
     pub fn complete(&self) -> bool {
-        self.publication.is_some() && self.valid.is_some()
+        self.publication.is_some() && self.validity.is_some()
     }
 
     pub fn finish(&self) -> Result<NetexHeader, ParseError> {
         let publication = self
             .publication
             .ok_or_else(|| ParseError("no valid PublicationTimestamp".into()))?;
-        let (valid_from, valid_to) = self
-            .valid
+        let validity = self
+            .validity
             .ok_or_else(|| ParseError("no valid ValidBetween".into()))?;
         Ok(NetexHeader {
             publication,
-            valid_from,
-            valid_to,
+            validity,
         })
     }
 }
@@ -573,19 +576,9 @@ impl Collected {
             .text_of("IsAvailable")
             .and_then(parse_bool)
             .unwrap_or(true);
-        let mut dates = Vec::new();
-        let mut day = from;
-        for bit in bits.bytes() {
-            if bit == b'1' {
-                dates.push(day);
-            }
-            match day.tomorrow() {
-                Ok(next) => day = next,
-                Err(_) => break,
-            }
-        }
+        let days = DaySet::from_bits(from, bits.as_bytes());
         self.conditions
-            .insert(node.id.clone(), Condition { available, dates });
+            .insert(node.id.clone(), Condition { available, days });
     }
 
     fn journey(&mut self, node: &Node) {

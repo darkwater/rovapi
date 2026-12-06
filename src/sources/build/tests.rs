@@ -8,7 +8,10 @@ use std::{
     path::PathBuf,
 };
 
-use jiff::{Timestamp, civil::date};
+use jiff::{
+    Timestamp,
+    civil::{Date, date},
+};
 
 use super::*;
 use crate::{
@@ -136,11 +139,9 @@ fn build_fixture_feed(name: &str) -> BuiltFeed {
             PathBuf::from("NeTEx_GVB_GVB_x.xml"),
             timetable.header.clone(),
         )],
-        date(2026, 12, 8),
+        DateRange::starting(date(2026, 12, 8)),
     );
-    builder
-        .add_netex(0, &timetable, &selected[0].dates)
-        .unwrap();
+    builder.add_netex(0, &timetable, &selected[0].days).unwrap();
 
     let network = RailNetwork::from_overpass_json(RAIL_NETWORK.as_bytes()).unwrap();
     builder.add_iff(&iff_timetable(), Some(&network)).unwrap();
@@ -334,8 +335,7 @@ fn print_fixture_feed() {
 fn header(publication: &str, from: Date, to: Date) -> NetexHeader {
     NetexHeader {
         publication: publication.parse::<Timestamp>().unwrap(),
-        valid_from: from,
-        valid_to: to,
+        validity: DateRange::new(from, to),
     }
 }
 
@@ -368,13 +368,13 @@ fn newer_publications_take_the_days_they_cover() {
                 ),
             ),
         ],
-        date(2026, 12, 1),
+        DateRange::starting(date(2026, 12, 1)),
     );
     let days = |name: &str| {
         selected
             .iter()
             .find(|file| file.path.to_str() == Some(name))
-            .map(|file| file.dates.iter().copied().collect::<Vec<_>>())
+            .map(|file| file.days.iter().collect::<Vec<_>>())
     };
     assert_eq!(
         days("NeTEx_CXX_AML_20261130_x.xml.gz"),

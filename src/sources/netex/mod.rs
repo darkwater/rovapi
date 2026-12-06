@@ -22,9 +22,12 @@ mod xml;
 
 use std::{fmt, io::BufRead};
 
-use jiff::{Timestamp, civil::Date};
+use jiff::Timestamp;
 
-use crate::geo::{LatLon, PathPoint};
+use crate::{
+    geo::{LatLon, PathPoint},
+    sources::days::{DateRange, DaySet, DaySetId, DaySets},
+};
 
 use xml::{Flow, scan as scan_xml};
 
@@ -46,10 +49,8 @@ pub struct NetexHeader {
     /// The `PublicationTimestamp`. Timestamps without a zone are taken as
     /// Europe/Amsterdam local time.
     pub publication: Timestamp,
-    /// First day of the timetable's validity.
-    pub valid_from: Date,
-    /// Last day of the timetable's validity.
-    pub valid_to: Date,
+    /// The days the timetable is valid for.
+    pub validity: DateRange,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,8 +147,8 @@ pub struct Journey {
     /// 0 for outbound, 1 for inbound.
     pub direction: Option<u8>,
     pub headsign: Option<String>,
-    /// The operating days, ascending.
-    pub dates: Vec<Date>,
+    /// The operating days, in [`NetexTimetable::day_sets`].
+    pub days: DaySetId,
     /// Passenger stops only; timing points only add to the running time.
     pub calls: Vec<Call>,
     /// The id of a [`Shape`] (the journey's route).
@@ -166,6 +167,15 @@ pub struct NetexTimetable {
     pub stop_points: Vec<StopPoint>,
     pub shapes: Vec<Shape>,
     pub journeys: Vec<Journey>,
+    /// The distinct sets of operating days journeys refer to.
+    pub day_sets: DaySets,
+}
+
+impl NetexTimetable {
+    /// The days `journey` runs.
+    pub fn days(&self, journey: &Journey) -> &DaySet {
+        &self.day_sets[journey.days]
+    }
 }
 
 /// Reads the publication time and validity period, stopping as soon as both

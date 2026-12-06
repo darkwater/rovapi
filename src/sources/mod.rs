@@ -11,6 +11,7 @@
 
 pub mod build;
 pub mod chb;
+pub mod days;
 pub mod fetch;
 pub mod iff;
 pub mod netex;

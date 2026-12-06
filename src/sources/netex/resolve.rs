@@ -2,13 +2,14 @@
 
 use std::{collections::HashMap, rc::Rc};
 
-use jiff::civil::Date;
-
 use super::{
     Call, Journey, NetexTimetable, ParseError, Shape,
     scan::{Collected, Pattern, RawJourney, Route, TimeDemand},
 };
-use crate::geo::{PathPoint, Rd};
+use crate::{
+    geo::{PathPoint, Rd},
+    sources::days::{DateRange, DaySet, DaySetId, DaySets},
+};
 
 /// A call relative to the departure of the first pattern point.
 struct RelativeCall {
@@ -45,7 +46,8 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
 
     let mut shapes_cache: HashMap<&str, Option<ShapeInfo>> = HashMap::new();
     let mut relative_cache: HashMap<(&str, &str), Option<Rc<Vec<RelativeCall>>>> = HashMap::new();
-    let mut dates_cache: HashMap<String, Rc<Vec<Date>>> = HashMap::new();
+    let mut day_sets = DaySets::default();
+    let mut days_cache: HashMap<String, DaySetId> = HashMap::new();
     let mut used_routes: Vec<&str> = Vec::new();
     let mut dropped = Dropped::default();
     let mut journeys = Vec::with_capacity(raw.journeys.len());
@@ -65,13 +67,10 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
         };
 
         let key = format!("{}#{}", j.conditions.join("|"), j.day_types.join("|"));
-        let dates = dates_cache
+        let days = *days_cache
             .entry(key)
-            .or_insert_with(|| {
-                Rc::new(operating_dates(&raw, j, header.valid_from, header.valid_to))
-            })
-            .clone();
-        if dates.is_empty() {
+            .or_insert_with(|| day_sets.intern(operating_days(&raw, j, header.validity)));
+        if day_sets[days].is_empty() {
             dropped.no_dates += 1;
             continue;
         }
@@ -146,7 +145,7 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
                 .or(pattern.direction)
                 .or(route.and_then(|r| r.direction)),
             headsign,
-            dates: (*dates).clone(),
+            days,
             calls,
             shape: shape_info.and(route_id).map(ToString::to_string),
             block: raw.blocks.get(&j.id).cloned(),
@@ -185,36 +184,32 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
         stop_points,
         shapes,
         journeys,
+        day_sets,
     })
 }
 
 /// The days a journey runs: the union of its available conditions minus the
 /// unavailable ones; without conditions, what its day types say.
-fn operating_dates(raw: &Collected, j: &RawJourney, from: Date, to: Date) -> Vec<Date> {
-    let mut yes: Vec<Date> = Vec::new();
-    let mut no: Vec<Date> = Vec::new();
-    let mut any = false;
-    for id in &j.conditions {
-        if let Some(c) = raw.conditions.get(id) {
-            any = true;
-            if c.available {
-                yes.extend_from_slice(&c.dates);
-            } else {
-                no.extend_from_slice(&c.dates);
-            }
-        }
-    }
-    if any {
-        yes.sort_unstable();
-        yes.dedup();
-        no.sort_unstable();
-        yes.retain(|d| no.binary_search(d).is_err());
-        return yes;
+fn operating_days(raw: &Collected, j: &RawJourney, validity: DateRange) -> DaySet {
+    let conditions: Vec<_> = j
+        .conditions
+        .iter()
+        .filter_map(|id| raw.conditions.get(id))
+        .collect();
+    if !conditions.is_empty() {
+        let days = |available: bool| -> DaySet {
+            conditions
+                .iter()
+                .filter(|condition| condition.available == available)
+                .flat_map(|condition| condition.days.iter())
+                .collect()
+        };
+        return days(true).difference(&days(false));
     }
 
     // Day types: every referenced type must hold (explicit dates and days of
     // the week combine as an intersection).
-    let mut result: Option<Vec<Date>> = None;
+    let mut result: Option<DaySet> = None;
     let mut mask: Option<u8> = None;
     for id in &j.day_types {
         let Some(dt) = raw.day_types.get(id) else {
@@ -224,42 +219,27 @@ fn operating_dates(raw: &Collected, j: &RawJourney, from: Date, to: Date) -> Vec
             mask = Some(mask.map_or(m, |old| old & m));
         }
         if !dt.dates.is_empty() {
-            let mut set: Vec<Date> = dt
+            let set: DaySet = dt
                 .dates
                 .iter()
                 .filter(|(_, available)| *available)
                 .map(|(d, _)| *d)
                 .collect();
-            set.sort_unstable();
-            set.dedup();
             result = Some(match result {
                 None => set,
-                Some(prev) => prev
-                    .into_iter()
-                    .filter(|d| set.binary_search(d).is_ok())
-                    .collect(),
+                Some(prev) => prev.intersection(&set),
             });
         }
     }
-    let mut dates = result.unwrap_or_else(|| {
-        if mask.is_none() {
-            return Vec::new();
-        }
-        let mut all = Vec::new();
-        let mut day = from;
-        while day <= to {
-            all.push(day);
-            match day.tomorrow() {
-                Ok(next) => day = next,
-                Err(_) => break,
-            }
-        }
-        all
-    });
+    let mut days = match (result, mask) {
+        (Some(days), _) => days,
+        (None, Some(_)) => validity.days().collect(),
+        (None, None) => DaySet::default(),
+    };
     if let Some(m) = mask {
-        dates.retain(|d| m & (1 << d.weekday().to_monday_zero_offset()) != 0);
+        days.retain_weekdays(m);
     }
-    dates
+    days
 }
 
 /// Accumulates run and wait times along a pattern.

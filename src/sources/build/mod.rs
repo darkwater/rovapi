@@ -16,13 +16,12 @@
 mod rows;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
-use jiff::civil::Date;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 use self::rows::{
@@ -31,6 +30,7 @@ use self::rows::{
 };
 use super::{
     chb::{ChbExport, StopAssignment},
+    days::{DateRange, DaySet, DaySetId},
     iff::IffTimetable,
     netex::{NetexHeader, NetexTimetable},
     rail_shapes::{LegCache, RailNetwork},
@@ -83,13 +83,12 @@ pub struct BuildSummary {
 #[derive(Clone, Debug)]
 pub struct SelectedFile {
     pub path: PathBuf,
-    pub dates: BTreeSet<Date>,
+    pub days: DaySet,
 }
 
-/// Picks, per dataset (operator and area, from the file name) and per day,
-/// the newest publication that covers that day. Days before `from` are left
-/// out.
-pub fn select_netex(files: Vec<(PathBuf, NetexHeader)>, from: Date) -> Vec<SelectedFile> {
+/// Picks, per dataset (operator and area, from the file name) and per day of
+/// `window`, the newest publication that covers that day.
+pub fn select_netex(files: Vec<(PathBuf, NetexHeader)>, window: DateRange) -> Vec<SelectedFile> {
     let mut datasets: BTreeMap<String, Vec<(PathBuf, NetexHeader)>> = BTreeMap::new();
     for (path, header) in files {
         datasets
@@ -101,19 +100,16 @@ pub fn select_netex(files: Vec<(PathBuf, NetexHeader)>, from: Date) -> Vec<Selec
     for (_, mut publications) in datasets {
         // Newest first; a day goes to the first publication covering it.
         publications.sort_by_key(|(_, header)| std::cmp::Reverse(header.publication));
-        let mut taken = BTreeSet::new();
+        let mut taken = HashSet::new();
         for (path, header) in publications {
-            let mut dates = BTreeSet::new();
-            let mut date = header.valid_from.max(from);
-            while date <= header.valid_to {
-                if taken.insert(date) {
-                    dates.insert(date);
-                }
-                let Ok(next) = date.tomorrow() else { break };
-                date = next;
-            }
-            if !dates.is_empty() {
-                selected.push(SelectedFile { path, dates });
+            let days: DaySet = header
+                .validity
+                .intersection(window)
+                .days()
+                .filter(|date| taken.insert(*date))
+                .collect();
+            if !days.is_empty() {
+                selected.push(SelectedFile { path, days });
             }
         }
     }
@@ -182,7 +178,7 @@ pub struct FeedBuilder {
     route_ids: HashSet<String>,
     trip_ids: HashSet<String>,
     shape_ids: HashSet<String>,
-    services: HashMap<Vec<Date>, String>,
+    services: HashMap<DaySet, String>,
     stop_code_rows: HashSet<(String, String, String)>,
     summary: BuildSummary,
 }
@@ -279,12 +275,12 @@ impl FeedBuilder {
         })
     }
 
-    /// Adds one NeTEx timetable, keeping only `dates`.
+    /// Adds one NeTEx timetable, keeping only `days`.
     pub fn add_netex(
         &mut self,
         file_index: usize,
         timetable: &NetexTimetable,
-        dates: &BTreeSet<Date>,
+        days: &DaySet,
     ) -> Result<(), BuildError> {
         self.summary.netex_files += 1;
         let operators: HashMap<&str, _> = timetable
@@ -309,14 +305,9 @@ impl FeedBuilder {
             .collect();
         let mut written_shapes = HashMap::new();
         let mut used_lines = HashSet::new();
+        let mut services = HashMap::new();
         for journey in &timetable.journeys {
-            let journey_dates: Vec<Date> = journey
-                .dates
-                .iter()
-                .copied()
-                .filter(|date| dates.contains(date))
-                .collect();
-            if journey_dates.is_empty() || journey.calls.len() < 2 {
+            if journey.calls.len() < 2 {
                 continue;
             }
             let Some(line) = lines.get(journey.line.as_str()) else {
@@ -327,6 +318,12 @@ impl FeedBuilder {
             if line.mode == super::netex::Mode::Rail {
                 continue;
             }
+            let Some(service) = self.service(&mut services, journey.days, || {
+                timetable.day_sets[journey.days].intersection(days)
+            })?
+            else {
+                continue;
+            };
             if used_lines.insert(line.id.as_str()) {
                 // Riders know lines by their brand (U-OV, RRReis, Breng),
                 // which can differ from the operator running them.
@@ -377,7 +374,6 @@ impl FeedBuilder {
                 },
                 None => None,
             };
-            let service = self.service(journey_dates)?;
             let trip_id = self.unique_trip_id(&journey.id, file_index);
             self.trips.push(&TripRow {
                 route_id: line.id.clone(),
@@ -510,14 +506,21 @@ impl FeedBuilder {
         // Per stop pattern: its shape and each call's distance along it, or
         // `None` when the pattern could not be drawn.
         let mut shapes: HashMap<Vec<String>, Option<(String, Vec<f64>)>> = HashMap::new();
+        let mut services = HashMap::new();
         for service in &timetable.services {
             let stops: Vec<usize> = (0..service.calls.len())
                 .filter(|&index| !service.calls[index].passing)
                 .collect();
-            if stops.len() < 2 || service.dates.is_empty() {
+            if stops.len() < 2 {
                 continue;
             }
             let Some(company) = companies.get(&service.company) else {
+                continue;
+            };
+            let Some(service_id) = self.service(&mut services, service.days, || {
+                timetable.day_sets[service.days].clone()
+            })?
+            else {
                 continue;
             };
             let agency_id = format!("IFF:{}", company.code);
@@ -606,7 +609,6 @@ impl FeedBuilder {
                 None => None,
             };
 
-            let service_id = self.service(service.dates.clone())?;
             let trip_id = format!("IFF:{}", service.id);
             let last_call = &service.calls[*stops.last().unwrap_or(&0)];
             let headsign = stations
@@ -794,22 +796,41 @@ impl FeedBuilder {
         Ok(())
     }
 
-    /// One service per distinct set of dates.
-    fn service(&mut self, mut dates: Vec<Date>) -> Result<String, BuildError> {
-        dates.sort_unstable();
-        dates.dedup();
-        if let Some(id) = self.services.get(&dates) {
+    /// The service for one of a timetable's day sets, given the days of it
+    /// the feed keeps; `None` when it keeps none. `known` holds the answers
+    /// for the timetable's day sets so far, so that each is worked out once
+    /// rather than for every trip.
+    fn service(
+        &mut self,
+        known: &mut HashMap<DaySetId, Option<String>>,
+        days: DaySetId,
+        kept: impl FnOnce() -> DaySet,
+    ) -> Result<Option<String>, BuildError> {
+        if let Some(service) = known.get(&days) {
+            return Ok(service.clone());
+        }
+        let kept = kept();
+        let service = (!kept.is_empty())
+            .then(|| self.service_for(kept))
+            .transpose()?;
+        known.insert(days, service.clone());
+        Ok(service)
+    }
+
+    /// One service per distinct set of days.
+    fn service_for(&mut self, days: DaySet) -> Result<String, BuildError> {
+        if let Some(id) = self.services.get(&days) {
             return Ok(id.clone());
         }
         let id = format!("s{}", self.services.len() + 1);
-        for &date in &dates {
+        for date in days.iter() {
             self.calendar_dates.push(&CalendarDateRow {
                 service_id: id.clone(),
                 date,
                 exception_type: CalendarDateRow::ADDED,
             })?;
         }
-        self.services.insert(dates, id.clone());
+        self.services.insert(days, id.clone());
         Ok(id)
     }
 

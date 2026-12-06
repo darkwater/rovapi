@@ -23,10 +23,12 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::ops::Range;
 
-use jiff::ToSpan;
 use jiff::civil::Date;
 
-use crate::geo::{LatLon, Rd};
+use crate::{
+    geo::{LatLon, Rd},
+    sources::days::{DateRange, DaySet, DaySetId, DaySets},
+};
 
 #[derive(Debug)]
 pub struct ParseError(pub String);
@@ -81,7 +83,8 @@ pub struct Call {
 pub struct Service {
     pub id: u32,
     pub company: u32,
-    pub dates: Vec<Date>,
+    /// The days the service runs, in [`IffTimetable::day_sets`].
+    pub days: DaySetId,
     /// Stops and passing points in order.
     pub calls: Vec<Call>,
     /// All ranges index into `calls` (passing points included). Ranges of
@@ -93,8 +96,10 @@ pub struct Service {
 
 #[derive(Debug, Clone)]
 pub struct IffTimetable {
-    pub valid_from: Date,
-    pub valid_to: Date,
+    /// The days the timetable is valid for.
+    pub validity: DateRange,
+    /// The distinct sets of days services refer to, one per footnote.
+    pub day_sets: DaySets,
     pub companies: Vec<Company>,
     pub stations: Vec<Station>,
     pub transport_modes: Vec<TransportMode>,
@@ -202,7 +207,7 @@ fn fields(line: &[u8]) -> Vec<&[u8]> {
     line.split(|&b| b == b',').collect()
 }
 
-fn parse_delivery(data: &[u8]) -> Result<(Date, Date), ParseError> {
+fn parse_delivery(data: &[u8]) -> Result<DateRange, ParseError> {
     let first = lines(data)
         .next()
         .ok_or_else(|| err("empty delivery.dat"))?;
@@ -210,6 +215,7 @@ fn parse_delivery(data: &[u8]) -> Result<(Date, Date), ParseError> {
     let from = f.get(1).and_then(|v| date(v));
     let to = f.get(2).and_then(|v| date(v));
     from.zip(to)
+        .map(|(from, to)| DateRange::new(from, to))
         .ok_or_else(|| err("delivery.dat has no validity period"))
 }
 
@@ -270,26 +276,41 @@ fn parse_stations(data: &[u8]) -> Vec<Station> {
     out
 }
 
-fn parse_footnotes(data: &[u8], from: Date) -> HashMap<u32, Vec<Date>> {
-    let mut out = HashMap::new();
-    let mut current = None;
-    for line in lines(data) {
-        match line[0] {
-            b'@' => {}
-            b'#' => current = num(&line[1..]),
-            _ => {
-                let Some(id) = current.take() else { continue };
-                let dates = line
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| **c == b'1')
-                    .filter_map(|(i, _)| from.checked_add((i as i64).days()).ok())
-                    .collect();
-                out.insert(id, dates);
+/// The days of each footnote, stored once per distinct set.
+#[derive(Default)]
+struct Footnotes {
+    by_id: HashMap<u32, DaySetId>,
+    day_sets: DaySets,
+}
+
+impl Footnotes {
+    fn parse(data: &[u8], from: Date) -> Self {
+        let mut footnotes = Self::default();
+        let mut current = None;
+        for line in lines(data) {
+            match line[0] {
+                b'@' => {}
+                b'#' => current = num(&line[1..]),
+                _ => {
+                    let Some(id) = current.take() else { continue };
+                    let days = footnotes.day_sets.intern(DaySet::from_bits(from, line));
+                    footnotes.by_id.insert(id, days);
+                }
+            }
+        }
+        footnotes
+    }
+
+    /// The days of `footnote`; no days at all for a missing or unknown one.
+    fn days(&mut self, service: u32, footnote: Option<u32>) -> DaySetId {
+        match footnote.and_then(|footnote| self.by_id.get(&footnote)) {
+            Some(&days) => days,
+            None => {
+                tracing::debug!(service, "IFF: service without known footnote");
+                self.day_sets.intern(DaySet::default())
             }
         }
     }
-    out
 }
 
 /// A service being assembled; ranges are still in stop numbers.
@@ -323,18 +344,12 @@ impl Pending {
         Some(start..end)
     }
 
-    fn finish(self, footnotes: &HashMap<u32, Vec<Date>>) -> Option<Service> {
+    fn finish(self, footnotes: &mut Footnotes) -> Option<Service> {
         if self.stops.is_empty() {
             tracing::debug!(service = self.id, "IFF: service without stops");
             return None;
         }
-        let dates = match self.footnote.and_then(|f| footnotes.get(&f)) {
-            Some(d) => d.clone(),
-            None => {
-                tracing::debug!(service = self.id, "IFF: service without known footnote");
-                Vec::new()
-            }
-        };
+        let days = footnotes.days(self.id, self.footnote);
         let conv = |items: &[(u32, u32, u32)]| -> Vec<(u32, Range<usize>)> {
             items
                 .iter()
@@ -361,7 +376,7 @@ impl Pending {
         Some(Service {
             id: self.id,
             company: self.company,
-            dates,
+            days,
             calls: self.calls,
             train_numbers,
             modes,
@@ -370,7 +385,7 @@ impl Pending {
     }
 }
 
-fn parse_services(data: &[u8], footnotes: &HashMap<u32, Vec<Date>>) -> Vec<Service> {
+fn parse_services(data: &[u8], footnotes: &mut Footnotes) -> Vec<Service> {
     let mut services = Vec::new();
     let mut cur: Option<Pending> = None;
     for line in lines(data) {
@@ -484,19 +499,19 @@ fn parse_services(data: &[u8], footnotes: &HashMap<u32, Vec<Date>>) -> Vec<Servi
 /// Parses an IFF zip archive.
 pub fn parse(archive: impl Read + Seek) -> Result<IffTimetable, ParseError> {
     let mut zip = zip::ZipArchive::new(archive).map_err(|e| err(e.to_string()))?;
-    let (valid_from, valid_to) = parse_delivery(&require(&mut zip, "delivery.dat")?)?;
+    let validity = parse_delivery(&require(&mut zip, "delivery.dat")?)?;
     let companies = parse_companies(&require(&mut zip, "company.dat")?);
     let stations = parse_stations(&require(&mut zip, "stations.dat")?);
     let transport_modes = parse_modes(&require(&mut zip, "trnsmode.dat")?);
-    let footnotes = parse_footnotes(&require(&mut zip, "footnote.dat")?, valid_from);
+    let mut footnotes = Footnotes::parse(&require(&mut zip, "footnote.dat")?, validity.first);
     let timetable = match read_file(&mut zip, "timetbls_new.dat")? {
         Some(d) => d,
         None => require(&mut zip, "timetbls.dat")?,
     };
-    let services = parse_services(&timetable, &footnotes);
+    let services = parse_services(&timetable, &mut footnotes);
     Ok(IffTimetable {
-        valid_from,
-        valid_to,
+        validity,
+        day_sets: footnotes.day_sets,
         companies,
         stations,
         transport_modes,
@@ -551,7 +566,7 @@ mod tests {
     #[test]
     fn metadata() {
         let t = parse(archive("timetbls.dat")).unwrap();
-        assert_eq!((t.valid_from, t.valid_to), (d(2027, 1, 1), d(2027, 1, 10)));
+        assert_eq!(t.validity, DateRange::new(d(2027, 1, 1), d(2027, 1, 10)));
         assert_eq!(t.companies[0].id, 100);
         assert_eq!(t.companies[0].code, "NS");
         assert_eq!(t.transport_modes[0].code, "IC");
@@ -569,8 +584,8 @@ mod tests {
         let t = parse(archive("timetbls_new.dat")).unwrap();
         let s = t.services.iter().find(|s| s.id == 1).unwrap();
         assert_eq!(s.company, 100);
-        assert_eq!(s.dates.len(), 10);
-        assert_eq!(s.dates[0], d(2027, 1, 1));
+        assert_eq!(t.day_sets[s.days].len(), 10);
+        assert_eq!(t.day_sets[s.days].first(), Some(d(2027, 1, 1)));
         let stations: Vec<_> = s.calls.iter().map(|c| c.station.as_str()).collect();
         assert_eq!(stations, ["ut", "utzl", "asb", "asd"]);
         assert!(s.calls[1].passing && !s.calls[0].passing);
@@ -606,7 +621,7 @@ mod tests {
         let t = parse(archive("timetbls.dat")).unwrap();
         let s = t.services.iter().find(|s| s.id == 2).unwrap();
         assert_eq!(
-            s.dates,
+            t.day_sets[s.days].iter().collect::<Vec<_>>(),
             [
                 d(2027, 1, 2),
                 d(2027, 1, 4),
@@ -651,7 +666,7 @@ mod tests {
         let start = std::time::Instant::now();
         let t = parse(std::fs::File::open(path).unwrap()).unwrap();
         println!("parsed in {:?}", start.elapsed());
-        println!("valid {} .. {}", t.valid_from, t.valid_to);
+        println!("valid {:?}", t.validity);
         let calls: usize = t.services.iter().map(|s| s.calls.len()).sum();
         let stops: usize = t
             .services
@@ -687,16 +702,23 @@ mod tests {
         println!("modes {m:?}");
         let with = t.stations.iter().filter(|s| s.position.is_some()).count();
         println!("stations {} with position {with}", t.stations.len());
-        let empty = t.services.iter().filter(|s| s.dates.is_empty()).count();
+        let empty = t
+            .services
+            .iter()
+            .filter(|s| t.day_sets[s.days].is_empty())
+            .count();
         println!("services without dates {empty}");
         let target = d(2026, 12, 9);
         let mut shown = 0;
         for s in &t.services {
             let ic = s.modes.first().is_some_and(|(m, _)| m == "IC");
             let idx = |code: &str| s.calls.iter().position(|c| c.station == code && !c.passing);
-            if let (true, true, Some(a), Some(b)) =
-                (ic, s.dates.contains(&target), idx("ut"), idx("asd"))
-                && a < b
+            if let (true, true, Some(a), Some(b)) = (
+                ic,
+                t.day_sets[s.days].contains(target),
+                idx("ut"),
+                idx("asd"),
+            ) && a < b
                 && shown < 3
             {
                 {
