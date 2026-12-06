@@ -10,7 +10,7 @@ use rovapi_models::{Mode, Stop, StopLine, StopWithLines};
 use rusqlite::params;
 
 use super::{
-    departures::{DepartureWindow, departure_branches},
+    departures::{BOARDABLE_CALL, DepartureWindow, departure_branches},
     id_array,
     routes::RouteCache,
 };
@@ -24,6 +24,20 @@ pub struct LinesWindow {
     pub until: Timestamp,
 }
 
+/// A line at a stop: its route, direction and headsign there.
+type LineKey = (i64, Option<u8>, Option<String>);
+
+/// A line's departures from a target stop, counted so far.
+struct LineTally {
+    stop_ids: BTreeSet<String>,
+    departures: u32,
+    next_departure: Timestamp,
+}
+
+/// For each stop departures are counted at, the target stops they count
+/// toward, with the counted stop's source ID.
+type Members = HashMap<i64, Vec<(i64, String)>>;
+
 impl SqliteStore {
     /// Lines departing within `window` from each target stop, or from any
     /// platform of a target station.
@@ -32,14 +46,19 @@ impl SqliteStore {
         targets: &[i64],
         window: LinesWindow,
     ) -> Result<HashMap<i64, Vec<StopLine>>, StorageError> {
-        type LineKey = (i64, Option<u8>, Option<String>);
-        struct LineAccumulator {
-            stop_ids: BTreeSet<String>,
-            departures: u32,
-            next_departure: Timestamp,
-        }
+        let members = self.line_members(targets)?;
+        let tallies = self.tally_lines(&members, window)?;
+        let mut routes = RouteCache::default();
+        tallies
+            .into_iter()
+            .map(|(target, lines)| Ok((target, self.stop_lines(lines, &mut routes)?)))
+            .collect()
+    }
 
-        let mut members: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+    /// Each target counts its own departures, and a station also those of
+    /// its platforms.
+    fn line_members(&self, targets: &[i64]) -> Result<Members, StorageError> {
+        let mut members: Members = HashMap::new();
         let mut statement = self.connection.prepare_cached(
             "SELECT id, source_id, id FROM stops WHERE id IN rarray(?1)
              UNION ALL
@@ -52,10 +71,16 @@ impl SqliteStore {
                 .or_default()
                 .push((row.get(2)?, row.get(1)?));
         }
-        drop(rows);
-        let member_ids: Vec<i64> = members.keys().copied().collect();
+        Ok(members)
+    }
 
-        let mut statement = self.connection.prepare_cached(
+    /// Boardable departures in `window` per target and line.
+    fn tally_lines(
+        &self,
+        members: &Members,
+        window: LinesWindow,
+    ) -> Result<HashMap<i64, HashMap<LineKey, LineTally>>, StorageError> {
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT st.stop_id, t.route_id, t.direction_id,
                     COALESCE(st.stop_headsign, t.headsign),
                     count(*), min(st.departure_seconds)
@@ -64,13 +89,13 @@ impl SqliteStore {
              JOIN service_dates AS sd ON sd.date = ?1 AND sd.service_id = t.service_id
              WHERE st.stop_id IN rarray(?2)
                AND st.departure_seconds >= ?3 AND st.departure_seconds < ?4
-               AND st.stop_sequence < t.last_sequence
-               AND COALESCE(st.pickup_type, 0) != 1
-             GROUP BY 1, 2, 3, 4",
-        )?;
+               AND {BOARDABLE_CALL}
+             GROUP BY 1, 2, 3, 4"
+        ))?;
         let timezone = self.timezone()?;
+        let member_ids: Vec<i64> = members.keys().copied().collect();
         let members_value = id_array(&member_ids);
-        let mut grouped: HashMap<i64, HashMap<LineKey, LineAccumulator>> = HashMap::new();
+        let mut tallies: HashMap<i64, HashMap<LineKey, LineTally>> = HashMap::new();
         let window = DepartureWindow::Between(window.from, window.until);
         for branch in departure_branches(&window, None, &timezone) {
             let mut rows = statement.query(params![
@@ -85,11 +110,11 @@ impl SqliteStore {
                 let departures: u32 = row.get(4)?;
                 let next = branch.day.at(row.get(5)?);
                 for (target, member_source_id) in members.get(&member).into_iter().flatten() {
-                    let line = grouped
+                    let line = tallies
                         .entry(*target)
                         .or_default()
                         .entry(key.clone())
-                        .or_insert_with(|| LineAccumulator {
+                        .or_insert_with(|| LineTally {
                             stop_ids: BTreeSet::new(),
                             departures: 0,
                             next_departure: next,
@@ -100,39 +125,30 @@ impl SqliteStore {
                 }
             }
         }
+        Ok(tallies)
+    }
 
-        let mut routes = RouteCache::default();
-        let mut result = HashMap::with_capacity(grouped.len());
-        for (target, lines) in grouped {
-            let mut lines = lines
-                .into_iter()
-                .map(|((route_id, direction_id, headsign), line)| {
-                    Ok(StopLine {
-                        route: routes.get(self, route_id)?,
-                        direction_id,
-                        headsign,
-                        stop_ids: line.stop_ids.into_iter().map(Into::into).collect(),
-                        departures: line.departures,
-                        next_departure: line.next_departure,
-                    })
+    /// One target's lines, trains first and then by line number.
+    fn stop_lines(
+        &self,
+        tallies: HashMap<LineKey, LineTally>,
+        routes: &mut RouteCache,
+    ) -> Result<Vec<StopLine>, StorageError> {
+        let mut lines = tallies
+            .into_iter()
+            .map(|((route_id, direction_id, headsign), line)| {
+                Ok(StopLine {
+                    route: routes.get(self, route_id)?,
+                    direction_id,
+                    headsign,
+                    stop_ids: line.stop_ids.into_iter().map(Into::into).collect(),
+                    departures: line.departures,
+                    next_departure: line.next_departure,
                 })
-                .collect::<Result<Vec<_>, StorageError>>()?;
-            lines.sort_by(|left, right| {
-                mode_rank(left.route.mode)
-                    .cmp(&mode_rank(right.route.mode))
-                    .then_with(|| {
-                        natural_cmp(
-                            left.route.short_name.as_deref().unwrap_or(""),
-                            right.route.short_name.as_deref().unwrap_or(""),
-                        )
-                    })
-                    .then_with(|| left.route.id.cmp(&right.route.id))
-                    .then_with(|| left.direction_id.cmp(&right.direction_id))
-                    .then_with(|| right.departures.cmp(&left.departures))
-            });
-            result.insert(target, lines);
-        }
-        Ok(result)
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        lines.sort_by(line_order);
+        Ok(lines)
     }
 
     pub(super) fn with_lines(
@@ -156,6 +172,21 @@ impl SqliteStore {
             })
             .collect())
     }
+}
+
+/// By mode, line number, route and direction; the busier variant first.
+fn line_order(left: &StopLine, right: &StopLine) -> Ordering {
+    mode_rank(left.route.mode)
+        .cmp(&mode_rank(right.route.mode))
+        .then_with(|| {
+            natural_cmp(
+                left.route.short_name.as_deref().unwrap_or(""),
+                right.route.short_name.as_deref().unwrap_or(""),
+            )
+        })
+        .then_with(|| left.route.id.cmp(&right.route.id))
+        .then_with(|| left.direction_id.cmp(&right.direction_id))
+        .then_with(|| right.departures.cmp(&left.departures))
 }
 
 fn mode_rank(mode: Mode) -> u8 {
