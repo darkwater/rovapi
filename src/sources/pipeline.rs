@@ -14,7 +14,7 @@ use super::{
     build::{BuildSummary, FeedBuilder, select_netex},
     chb,
     days::DateRange,
-    fetch::{Mirror, RemoteFile},
+    fetch::{Mirror, RemoteFile, newest, percent_encode, write_replacing},
     iff, netex,
     rail_shapes::{OVERPASS_QUERY, RailNetwork},
 };
@@ -85,21 +85,18 @@ pub async fn update_mirror(mirror: &Mirror, root: &Path) -> Result<Inputs, Pipel
     };
 
     let stops = mirror.list("haltes").await?;
-    let newest = |prefix: &str| {
-        stops
-            .iter()
-            .filter(|file| {
-                file.path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.starts_with(prefix))
-            })
-            .max_by(|left, right| left.path.cmp(&right.path))
-            .cloned()
+    let newest_named = |prefix: &str| {
+        newest(stops.iter().filter(|file| {
+            file.path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with(prefix))
+        }))
+        .cloned()
     };
-    let register = newest("ExportCHB_")
+    let register = newest_named("ExportCHB_")
         .ok_or_else(|| PipelineError("no stop register export listed".to_owned()))?;
-    let assignments = newest("PassengerStopAssignmentExportCHB_")
+    let assignments = newest_named("PassengerStopAssignmentExportCHB_")
         .ok_or_else(|| PipelineError("no stop assignment export listed".to_owned()))?;
     for file in [&register, &assignments] {
         mirror.sync(file).await?;
@@ -107,12 +104,13 @@ pub async fn update_mirror(mirror: &Mirror, root: &Path) -> Result<Inputs, Pipel
     }
 
     // `ns-latest.zip` is a link; take the newest dated delivery instead.
-    let rail = mirror
-        .list("ns")
-        .await?
-        .into_iter()
-        .filter(|file| file.path.ends_with(".zip") && file.path.contains("/NDOV_"))
-        .max_by(|left, right| left.modified_order().cmp(&right.modified_order()));
+    let rail_files = mirror.list("ns").await?;
+    let rail = newest(
+        rail_files
+            .iter()
+            .filter(|file| file.path.ends_with(".zip") && file.path.contains("/NDOV_")),
+    )
+    .cloned();
     if let Some(file) = &rail {
         mirror.sync(file).await?;
         note(file);
@@ -142,7 +140,15 @@ pub async fn update_mirror(mirror: &Mirror, root: &Path) -> Result<Inputs, Pipel
 
     let rail_network = match update_rail_network(root).await {
         Ok(path) => {
-            fingerprint.update(std::fs::metadata(&path)?.len().to_le_bytes());
+            // Each download replaces the file, so its modification time and
+            // length tell versions apart without reading it.
+            let metadata = std::fs::metadata(&path)?;
+            let modified = metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            fingerprint.update(modified.as_nanos().to_le_bytes());
+            fingerprint.update(metadata.len().to_le_bytes());
             Some(path)
         }
         Err(error) => {
@@ -180,16 +186,14 @@ async fn update_rail_network(root: &Path) -> Result<PathBuf, PipelineError> {
     let response = client
         .post(OVERPASS_URL)
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!("data={}", form_encode(OVERPASS_QUERY)))
+        .body(format!("data={}", percent_encode(OVERPASS_QUERY, false)))
         .send()
         .await?
         .error_for_status()?;
     let bytes = response.bytes().await?;
     // Validate before replacing a working copy.
     RailNetwork::from_overpass_json(&bytes[..])?;
-    let temporary = path.with_extension("json.part");
-    std::fs::write(&temporary, &bytes)?;
-    std::fs::rename(&temporary, &path)?;
+    write_replacing(&path, &bytes)?;
     Ok(path)
 }
 
@@ -203,12 +207,8 @@ pub fn build_feed(
     today: Date,
 ) -> Result<BuildSummary, PipelineError> {
     let started = std::time::Instant::now();
-    let register = chb::parse_export(BufReader::new(GzDecoder::new(File::open(
-        &inputs.stop_register,
-    )?)))?;
-    let assignments = chb::parse_assignments(BufReader::new(GzDecoder::new(File::open(
-        &inputs.stop_assignments,
-    )?)))?;
+    let register = chb::parse_export(open_gz(&inputs.stop_register)?)?;
+    let assignments = chb::parse_assignments(open_gz(&inputs.stop_assignments)?)?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
         "parsed the stop register"
@@ -219,20 +219,19 @@ pub fn build_feed(
 
     let mut headers = Vec::new();
     for path in &inputs.netex {
-        match netex::read_header(BufReader::new(GzDecoder::new(File::open(path)?))) {
+        match netex::read_header(open_gz(path)?) {
             Ok(header) => headers.push((path.clone(), header)),
             Err(error) => tracing::warn!(%error, path = %path.display(), "skipping NeTEx file"),
         }
     }
     for (index, selected) in select_netex(headers, window).into_iter().enumerate() {
-        let timetable =
-            match netex::parse(BufReader::new(GzDecoder::new(File::open(&selected.path)?))) {
-                Ok(timetable) => timetable,
-                Err(error) => {
-                    tracing::warn!(%error, path = %selected.path.display(), "skipping NeTEx file");
-                    continue;
-                }
-            };
+        let timetable = match netex::parse(open_gz(&selected.path)?) {
+            Ok(timetable) => timetable,
+            Err(error) => {
+                tracing::warn!(%error, path = %selected.path.display(), "skipping NeTEx file");
+                continue;
+            }
+        };
         builder.add_netex(index, &timetable, &selected.days)?;
         tracing::info!(
             path = %selected.path.display(),
@@ -270,36 +269,11 @@ pub fn build_feed(
     Ok(summary)
 }
 
-fn form_encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (byte as char).to_string()
-            }
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
+/// A buffered reader of the gzipped file at `path`.
+fn open_gz(path: &Path) -> std::io::Result<BufReader<GzDecoder<File>>> {
+    Ok(BufReader::new(GzDecoder::new(File::open(path)?)))
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-impl RemoteFile {
-    /// Listing times look like `01-Dec-2026 13:53`; order them chronologically.
-    fn modified_order(&self) -> (i32, u32, u32, String) {
-        let mut parts = self.modified.split([' ', '-']);
-        let day: u32 = parts.next().and_then(|day| day.parse().ok()).unwrap_or(0);
-        let month = parts.next().map_or(0, |month| {
-            [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ]
-            .iter()
-            .position(|name| *name == month)
-            .map_or(0, |index| index as u32 + 1)
-        });
-        let year: i32 = parts.next().and_then(|year| year.parse().ok()).unwrap_or(0);
-        (year, month, day, parts.next().unwrap_or("").to_owned())
-    }
 }
