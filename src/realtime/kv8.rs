@@ -4,14 +4,19 @@
 //!
 //! Messages are in the CTX text format: `\G` a header, `\T` a table, `\L`
 //! its column names, then `|`-separated rows where `\0` means empty. Times
-//! are local clock times on the operation date, past 24:00 after midnight.
+//! are local clock times on the operation date, past 24:00 after midnight;
+//! they are read like GTFS stop times, so they compare with the schedule.
 
 use std::collections::HashMap;
 
-use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
+use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize};
 
 use super::{JourneyKey, ParseError};
+use crate::{
+    dutch_time,
+    gtfs::{GtfsTime, service_day::ServiceDay},
+};
 
 /// Where a journey is relative to one stop, as GOVI sees it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -47,8 +52,6 @@ pub struct Kv8Pass {
 
 pub fn parse(body: &[u8]) -> Result<Vec<Kv8Pass>, ParseError> {
     let text = std::str::from_utf8(body).map_err(|error| ParseError(error.to_string()))?;
-    let zone = TimeZone::get("Europe/Amsterdam")
-        .map_err(|error| ParseError(format!("time zone: {error}")))?;
     let mut passes = Vec::new();
     let mut table = "";
     let mut columns: HashMap<&str, usize> = HashMap::new();
@@ -65,7 +68,7 @@ pub fn parse(body: &[u8]) -> Result<Vec<Kv8Pass>, ParseError> {
             }
         } else if !line.starts_with('\\') && table == "DATEDPASSTIME" && !line.is_empty() {
             let values: Vec<&str> = line.split('|').collect();
-            if let Some(pass) = row(&values, &columns, &zone) {
+            if let Some(pass) = row(&values, &columns) {
                 passes.push(pass);
             }
         }
@@ -73,13 +76,14 @@ pub fn parse(body: &[u8]) -> Result<Vec<Kv8Pass>, ParseError> {
     Ok(passes)
 }
 
-fn row(values: &[&str], columns: &HashMap<&str, usize>, zone: &TimeZone) -> Option<Kv8Pass> {
+fn row(values: &[&str], columns: &HashMap<&str, usize>) -> Option<Kv8Pass> {
     let field = |name: &str| {
         let value = *values.get(*columns.get(name)?)?;
         (value != "\\0" && !value.is_empty()).then_some(value)
     };
     let operating_day: Date = field("OperationDate")?.parse().ok()?;
-    let time = |name: &str| clock(field(name)?, operating_day, zone);
+    let day = ServiceDay::new(operating_day, &dutch_time::zone());
+    let time = |name: &str| clock(field(name)?, day);
     // The first stop has no arrival and the last no departure; KV8 writes
     // them as midnight.
     let stop_type = field("JourneyStopType").unwrap_or("");
@@ -115,19 +119,10 @@ fn row(values: &[&str], columns: &HashMap<&str, usize>, zone: &TimeZone) -> Opti
     })
 }
 
-/// `HH:MM:SS` on `day` in Dutch local time, hours past 24 being the next day.
-fn clock(text: &str, day: Date, zone: &TimeZone) -> Option<Timestamp> {
-    let mut parts = text.split(':').map(|part| part.parse::<i64>());
-    let (hours, minutes, seconds) = (
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    );
-    let midnight = day.to_zoned(zone.clone()).ok()?;
-    let offset = SignedDuration::from_secs(hours * 3600 + minutes * 60 + seconds);
-    // Wall-clock time, so a DST change during the night shifts it with it.
-    let local = midnight.datetime().checked_add(offset).ok()?;
-    Some(local.to_zoned(zone.clone()).ok()?.timestamp())
+/// `HH:MM:SS` into `day`, hours past 24 being the next day.
+fn clock(text: &str, day: ServiceDay) -> Option<Timestamp> {
+    let time: GtfsTime = text.parse().ok()?;
+    Some(day.at(time.seconds_since_service_day_start()))
 }
 
 #[cfg(test)]
@@ -175,9 +170,9 @@ mod tests {
 
     #[test]
     fn times_past_midnight_are_the_next_day() {
-        let zone = TimeZone::get("Europe/Amsterdam").unwrap();
+        let day = ServiceDay::new(date(2026, 12, 5), &dutch_time::zone());
         assert_eq!(
-            clock("24:30:00", date(2026, 12, 5), &zone),
+            clock("24:30:00", day),
             Some("2026-12-05T23:30:00Z".parse().unwrap())
         );
     }

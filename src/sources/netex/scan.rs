@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use jiff::{Timestamp, civil::Date, civil::DateTime};
+use jiff::{Timestamp, civil::Date};
 
 use super::{Mode, NetexHeader, Operator, ParseError, StopPoint, xml::Node};
 use crate::geo::Rd;
@@ -160,14 +160,7 @@ pub(super) fn parse_date(text: &str) -> Option<Date> {
     text.get(..10)?.parse().ok()
 }
 
-fn parse_timestamp(text: &str) -> Option<Timestamp> {
-    let text = text.trim();
-    if let Ok(ts) = text.parse::<Timestamp>() {
-        return Some(ts);
-    }
-    let local: DateTime = text.parse().ok()?;
-    local.in_tz("Europe/Amsterdam").ok().map(|z| z.timestamp())
-}
+use crate::dutch_time::parse_timestamp;
 
 /// Parses an ISO 8601 duration such as `PT1M35.4S` into seconds.
 pub(super) fn parse_duration(text: &str) -> Option<f64> {

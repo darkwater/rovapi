@@ -13,6 +13,8 @@ use super::{
 };
 use crate::{
     error::ApiError,
+    gtfs::service_day::OperatingDay,
+    realtime::RealtimeTripId,
     storage::{DepartureFilter, DepartureWindow, LinesWindow, decode_departure_cursor},
 };
 
@@ -125,7 +127,7 @@ pub(crate) async fn departures(
         (Some(_), Some(_)) => {
             return Err(ApiError::bad_request("use either from or date, not both"));
         }
-        (Some(date), None) => DepartureWindow::OperatingDay(date),
+        (Some(date), None) => DepartureWindow::OperatingDay(OperatingDay::new(date)),
         (None, from) => DepartureWindow::From(from.unwrap_or_else(Timestamp::now)),
     };
     let routes = params.routes.as_deref().map(|routes| {
@@ -207,13 +209,9 @@ fn train_number(
     departure: &rovapi_models::Departure,
     numbers: &std::collections::HashMap<String, Vec<(u32, u32, u32)>>,
 ) -> Option<u32> {
-    let own: u32 = departure
-        .trip
-        .realtime_id
-        .as_deref()?
-        .strip_prefix("IFF:")?
-        .parse()
-        .ok()?;
+    let Ok(RealtimeTripId::Train(own)) = departure.trip.realtime_id.as_deref()?.parse() else {
+        return None;
+    };
     let sequence = departure.stop_sequence;
     Some(
         numbers

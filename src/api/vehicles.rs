@@ -14,13 +14,15 @@ use super::{PathParam, QueryParams, bounds, path, query, run};
 use crate::{
     AppState,
     error::ApiError,
+    gtfs::service_day,
     realtime::{
-        Kv6Kind,
+        Kv6Kind, RealtimeTripId, VehicleKey, VehicleRef,
+        ids::TRAIN_OPERATOR,
         kv8::PassStatus,
         kv15::StopMessage,
         state::{
             JourneyProgress, JourneyStatus, LiveRun, RealtimeState, RunSpan, STALE_AFTER,
-            StopPassage, StopPrediction, VehicleKey, VehicleStatus, expected_times,
+            StopPassage, StopPrediction, VehicleStatus, expected_times,
         },
     },
 };
@@ -53,8 +55,7 @@ pub(crate) struct ScheduledCall<'a> {
 pub(crate) fn call_realtime(state: &AppState, call: ScheduledCall<'_>) -> Option<CallRealtime> {
     let realtime = state.realtime.as_ref()?;
     let realtime_id = call.realtime_id?;
-    if let Some(number) = realtime_id.strip_prefix("IFF:") {
-        let mut number: u32 = number.parse().ok()?;
+    if let Ok(RealtimeTripId::Train(mut number)) = realtime_id.parse() {
         if let Some((parts, sequence)) = call.train_numbers {
             // The last part wins where parts overlap at the change station:
             // that is the number departing from there.
@@ -373,7 +374,7 @@ fn train_realtime(
         progress,
         vehicle_id: realtime
             .train_position(number)
-            .map(|_| format!("NS:{number}").into()),
+            .map(|_| VehicleRef::Train(number).id()),
         observed_at,
         status: skipped.then_some(CallStatus::Skipped),
         messages,
@@ -547,7 +548,7 @@ pub(crate) async fn train_numbers(
         .filter(|(_, realtime_id)| {
             realtime_id
                 .as_deref()
-                .is_some_and(|id| id.starts_with("IFF:"))
+                .is_some_and(|id| matches!(id.parse(), Ok(RealtimeTripId::Train(_))))
         })
         .map(|(trip, _)| trip)
         .collect::<HashSet<_>>()
@@ -631,18 +632,19 @@ pub(crate) async fn details(
     id: PathParam,
 ) -> Result<Json<Vehicle>, ApiError> {
     let id = path(id)?;
-    let key = VehicleKey::parse(&id)
-        .ok_or_else(|| ApiError::bad_request("vehicle IDs look like GVB:2090"))?;
-    if key.data_owner == TRAIN_OPERATOR {
-        let train = realtime(&state)?
-            .train_position(key.number)
-            .ok_or_else(|| ApiError::not_found("train has not reported recently"))?;
-        return describe_trains(&state, vec![train])
-            .await?
-            .pop()
-            .map(Json)
-            .ok_or_else(|| ApiError::not_found("train has not reported recently"));
-    }
+    let key = match vehicle_ref(&id)? {
+        VehicleRef::Train(number) => {
+            let train = realtime(&state)?
+                .train_position(number)
+                .ok_or_else(|| ApiError::not_found("train has not reported recently"))?;
+            return describe_trains(&state, vec![train])
+                .await?
+                .pop()
+                .map(Json)
+                .ok_or_else(|| ApiError::not_found("train has not reported recently"));
+        }
+        VehicleRef::Bison(key) => key,
+    };
     let vehicle = realtime(&state)?
         .vehicle(&key)
         .ok_or_else(|| ApiError::not_found("vehicle has not reported recently"))?;
@@ -661,8 +663,7 @@ pub(crate) async fn trips(
     id: PathParam,
 ) -> Result<Json<VehicleDay>, ApiError> {
     let id = path(id)?;
-    let key = VehicleKey::parse(&id)
-        .ok_or_else(|| ApiError::bad_request("vehicle IDs look like GVB:2090"))?;
+    let vehicle = vehicle_ref(&id)?;
     let realtime = realtime(&state)?;
     let vehicle_id = VehicleId::from(id);
     let runs = realtime
@@ -673,18 +674,14 @@ pub(crate) async fn trips(
         return Err(ApiError::not_found("no trips known for this vehicle"));
     }
     // The run it is on now: the one it last reported, if still in service.
-    let current = if key.data_owner == TRAIN_OPERATOR {
-        realtime
-            .train_position(key.number)
-            .and_then(|_| runs.last().map(|span| span.run.clone()))
-    } else {
-        realtime
+    let current = match vehicle {
+        VehicleRef::Train(number) => realtime
+            .train_position(number)
+            .and_then(|_| runs.last().map(|span| span.run.clone())),
+        VehicleRef::Bison(key) => realtime
             .vehicle(&key)
             .and_then(|vehicle| vehicle.journey)
-            .map(|(journey, _)| LiveRun::Journey {
-                realtime_id: journey.realtime_id(),
-                date: journey.operating_day,
-            })
+            .map(|(journey, _)| LiveRun::Journey(journey)),
     };
     let trips = run(&state, move |store, _| {
         vehicle_day(store, &runs, current.as_ref())
@@ -698,17 +695,8 @@ fn vehicle_day(
     runs: &[RunSpan],
     current: Option<&LiveRun>,
 ) -> Result<Vec<VehicleDayTrip>, crate::storage::StorageError> {
-    let today = Timestamp::now().to_zoned(store.timezone()?).date();
-    // A train's run is its number; its date is today's, or yesterday's
-    // after midnight.
-    let candidates = |run: &LiveRun| match run {
-        LiveRun::Journey { realtime_id, date } => vec![(realtime_id.clone(), *date)],
-        LiveRun::Train(number) => {
-            let realtime_id = format!("IFF:{number}");
-            let yesterday = today.yesterday().unwrap_or(today);
-            vec![(realtime_id.clone(), today), (realtime_id, yesterday)]
-        }
-    };
+    let running = service_day::dates_running_at(Timestamp::now(), &store.timezone()?);
+    let candidates = |run: &LiveRun| run.schedule_keys(running);
     let keys: Vec<(String, Date)> = runs.iter().flat_map(|span| candidates(&span.run)).collect();
     let scheduled = store.trips_by_realtime_id(&keys)?;
 
@@ -851,9 +839,9 @@ pub(crate) async fn status(State(state): super::State) -> Json<RealtimeStatus> {
     })
 }
 
-/// Train positions are listed as vehicles of this pseudo-operator, numbered by
-/// train number (`NS:4350`).
-const TRAIN_OPERATOR: &str = "NS";
+fn vehicle_ref(id: &str) -> Result<VehicleRef, ApiError> {
+    VehicleRef::parse(id).ok_or_else(|| ApiError::bad_request("vehicle IDs look like GVB:2090"))
+}
 
 /// Joins train positions with their scheduled trips: the train number on
 /// today's or, for trains running past midnight, yesterday's service date.
@@ -864,15 +852,15 @@ async fn describe_trains(
     let Some(realtime) = state.realtime.clone() else {
         return Ok(Vec::new());
     };
-    let today = jiff::Zoned::now()
-        .with_time_zone(jiff::tz::TimeZone::get("Europe/Amsterdam").map_err(|_| {
-            ApiError::unavailable("realtime_unavailable", "timezone data is missing")
-        })?)
-        .date();
-    let dates = [today, today.yesterday().unwrap_or(today)];
+    let timezone = match state.schedule() {
+        Ok(schedule) => schedule.timezone().clone(),
+        Err(_) => crate::dutch_time::zone(),
+    };
+    let dates = service_day::dates_running_at(Timestamp::now(), &timezone);
+    let today = dates[0];
     let runs: Vec<(String, Date)> = trains
         .iter()
-        .flat_map(|train| dates.map(|date| (format!("IFF:{}", train.train_number), date)))
+        .flat_map(|train| LiveRun::Train(train.train_number).schedule_keys(dates))
         .collect();
     let mut trips = if runs.is_empty() || state.schedule().is_err() {
         Default::default()
@@ -883,12 +871,13 @@ async fn describe_trains(
     Ok(trains
         .into_iter()
         .map(|train| {
-            let realtime_id = format!("IFF:{}", train.train_number);
-            let scheduled = dates.iter().find_map(|date| {
-                trips
-                    .remove(&(realtime_id.clone(), *date))
-                    .map(|found| (*date, found))
-            });
+            let scheduled = LiveRun::Train(train.train_number)
+                .schedule_keys(dates)
+                .into_iter()
+                .find_map(|key| {
+                    let date = key.1;
+                    trips.remove(&key).map(|found| (date, found))
+                });
             let service_date = scheduled.as_ref().map_or(today, |(date, _)| *date);
             // The delay at the last station the train has left.
             let delay_seconds = realtime
@@ -906,8 +895,9 @@ async fn describe_trains(
                         })
                 });
             let moving = train.speed_kmh.is_some_and(|speed| speed > 2.0);
+            let realtime_id = RealtimeTripId::Train(train.train_number).to_string();
             Vehicle {
-                id: format!("{TRAIN_OPERATOR}:{}", train.train_number).into(),
+                id: VehicleRef::Train(train.train_number).id(),
                 operator: TRAIN_OPERATOR.to_owned(),
                 number: train.train_number,
                 latitude: Some(train.position.lat),
@@ -951,7 +941,7 @@ async fn describe(
         .iter()
         .filter_map(|(_, vehicle)| vehicle.journey.as_ref())
         .filter(|(_, reinforcement)| *reinforcement == 0)
-        .map(|(journey, _)| (journey.realtime_id(), journey.operating_day))
+        .map(|(journey, _)| (journey.realtime_id().to_string(), journey.operating_day))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -965,7 +955,7 @@ async fn describe(
         .into_iter()
         .map(|(key, vehicle)| {
             let trip = vehicle.journey.as_ref().map(|(journey, reinforcement)| {
-                let realtime_id = journey.realtime_id();
+                let realtime_id = journey.realtime_id().to_string();
                 let scheduled = (*reinforcement == 0)
                     .then(|| trips.remove(&(realtime_id.clone(), journey.operating_day)))
                     .flatten();

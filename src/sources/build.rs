@@ -31,8 +31,9 @@ use super::{
 };
 use crate::geo::{LatLon, PathPoint};
 use crate::gtfs::GtfsTime;
+use crate::realtime::RealtimeTripId;
 
-const TIMEZONE: &str = "Europe/Amsterdam";
+use crate::dutch_time::ZONE_NAME as TIMEZONE;
 
 #[derive(Debug)]
 pub struct BuildError(pub String);
@@ -454,12 +455,12 @@ impl FeedBuilder {
                 line.id.as_str(),
                 service.as_str(),
                 trip_id.as_str(),
-                &format!(
-                    "{}:{}:{}",
-                    line.data_owner_code,
-                    line.line_planning_number.as_deref().unwrap_or(""),
-                    journey.journey_number
-                ),
+                &RealtimeTripId::Journey {
+                    data_owner: line.data_owner_code.clone(),
+                    line_planning_number: line.line_planning_number.clone().unwrap_or_default(),
+                    journey_number: journey.journey_number,
+                }
+                .to_string(),
                 journey.headsign.as_deref().unwrap_or(""),
                 &journey.journey_number.to_string(),
                 "",
@@ -702,7 +703,7 @@ impl FeedBuilder {
                 route_id.as_str(),
                 service_id.as_str(),
                 trip_id.as_str(),
-                &format!("IFF:{number}"),
+                &RealtimeTripId::Train(number).to_string(),
                 headsign,
                 &number.to_string(),
                 mode_name,

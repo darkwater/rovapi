@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     error::ApiError,
-    gtfs::service_day,
+    gtfs::service_day::OperatingDay,
     storage::{RouteTripsFilter, decode_route_trips_cursor},
 };
 
@@ -57,9 +57,10 @@ pub(crate) async fn trips(
     let limit = limit(params.limit, DEFAULT_LIMIT, MAX_LIMIT)?;
     run(&state, move |store, reader| {
         let filter = RouteTripsFilter {
-            date: params
-                .date
-                .unwrap_or_else(|| service_day::local_date(Timestamp::now(), reader.timezone())),
+            day: params.date.map_or_else(
+                || OperatingDay::containing(Timestamp::now(), reader.timezone()),
+                OperatingDay::new,
+            ),
             direction: params.direction,
             after,
             limit,

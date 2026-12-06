@@ -184,10 +184,7 @@ fn build_and_install(
     let _cleanup = RemoveOnDrop(vec![work.clone(), feed.clone()]);
     let _ = std::fs::remove_dir_all(&work);
     let today = jiff::Zoned::now()
-        .with_time_zone(
-            jiff::tz::TimeZone::get("Europe/Amsterdam")
-                .map_err(|error| RefreshError::Sources(error.to_string()))?,
-        )
+        .with_time_zone(crate::dutch_time::zone())
         .date();
     pipeline::build_feed(inputs, &work, &feed, version.as_str(), today)
         .map_err(|error| RefreshError::Sources(error.to_string()))

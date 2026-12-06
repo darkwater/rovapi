@@ -1,6 +1,5 @@
 //! KV6posinfo parser.
 
-use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use quick_xml::{Reader, events::Event};
 
 use super::{JourneyKey, Kv6Event, Kv6Kind, ParseError};
@@ -92,19 +91,7 @@ pub(super) fn parse_tree(xml: &[u8]) -> Result<Node, ParseError> {
     root.ok_or_else(|| ParseError("empty document".into()))
 }
 
-/// Parses an RFC 3339 timestamp, or a zone-less one as Europe/Amsterdam time.
-pub(super) fn parse_timestamp(text: &str) -> Option<Timestamp> {
-    if let Ok(timestamp) = text.parse::<Timestamp>() {
-        return Some(timestamp);
-    }
-    let local: DateTime = text.parse().ok()?;
-    TimeZone::get("Europe/Amsterdam")
-        .ok()?
-        .to_ambiguous_zoned(local)
-        .compatible()
-        .ok()
-        .map(|zoned| zoned.timestamp())
-}
+pub(super) use crate::dutch_time::parse_timestamp;
 
 /// Reads the journey identification fields shared by KV6 and KV17.
 pub(super) fn parse_journey(node: &Node) -> Option<(JourneyKey, u32)> {
@@ -223,7 +210,7 @@ mod tests {
         assert_eq!(first.journey.line_planning_number, "U021");
         assert_eq!(first.journey.operating_day.to_string(), "2026-12-04");
         assert_eq!(first.journey.journey_number, 51);
-        assert_eq!(first.journey.realtime_id(), "CXX:U021:51");
+        assert_eq!(first.journey.realtime_id().to_string(), "CXX:U021:51");
         assert_eq!(first.reinforcement, 0);
         assert_eq!(first.user_stop_code.as_deref(), Some("50105990"));
         assert_eq!(first.vehicle_number, Some(6022));

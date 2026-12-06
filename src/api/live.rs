@@ -31,10 +31,11 @@ use tokio::{sync::broadcast::error::RecvError, time::timeout};
 use tracing::{debug, warn};
 
 use super::{INVALID_BOUNDS, run};
-use crate::geo::LatLon;
 use crate::{
     AppState,
     error::ApiError,
+    geo::LatLon,
+    gtfs::service_day,
     realtime::state::{LiveBatch, LiveChange, LiveRun, RealtimeState},
 };
 
@@ -253,13 +254,12 @@ impl LiveRoutes {
             return HashMap::new();
         };
         let generation = state.schedule_generation();
-        let today = Timestamp::now()
-            .to_zoned(schedule.timezone().clone())
-            .date();
+        let running = service_day::dates_running_at(Timestamp::now(), schedule.timezone());
+        let today = running[0];
         let runs: HashSet<&LiveRun> = runs.collect();
         let candidates: Vec<(&LiveRun, Vec<(String, Date)>)> = runs
             .into_iter()
-            .map(|run| (run, keys(run, today)))
+            .map(|run| (run, run.schedule_keys(running)))
             .collect();
 
         let missing: Vec<(String, Date)> = {
@@ -305,21 +305,6 @@ impl LiveRoutes {
                 Some((run.clone(), route))
             })
             .collect()
-    }
-}
-
-/// The scheduled runs that may be `run`, most likely first. A train's date
-/// is not reported: today's run, or yesterday's after midnight.
-fn keys(run: &LiveRun, today: Date) -> Vec<(String, Date)> {
-    match run {
-        LiveRun::Journey { realtime_id, date } => vec![(realtime_id.clone(), *date)],
-        LiveRun::Train(number) => {
-            let realtime_id = format!("IFF:{number}");
-            vec![
-                (realtime_id.clone(), today),
-                (realtime_id, today.yesterday().unwrap_or(today)),
-            ]
-        }
     }
 }
 
@@ -392,7 +377,7 @@ mod tests {
     fn trains_may_be_on_yesterdays_run() {
         let today = jiff::civil::date(2026, 12, 5);
         assert_eq!(
-            keys(&LiveRun::Train(3052), today),
+            LiveRun::Train(3052).schedule_keys([today, jiff::civil::date(2026, 12, 4)]),
             [
                 ("IFF:3052".to_owned(), today),
                 ("IFF:3052".to_owned(), jiff::civil::date(2026, 12, 4)),

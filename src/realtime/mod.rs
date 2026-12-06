@@ -7,6 +7,7 @@
 //! service date equal to the BISON operating day.
 
 pub mod bison;
+pub mod ids;
 pub mod infoplus;
 pub mod kv15;
 pub mod kv17;
@@ -16,28 +17,9 @@ pub mod state;
 
 use std::fmt;
 
-use jiff::{Timestamp, civil::Date};
+use jiff::Timestamp;
 
-/// A planned journey as BISON (KV1, KV6, KV17) identifies it.
-#[derive(
-    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
-)]
-pub struct JourneyKey {
-    pub data_owner: String,
-    pub line_planning_number: String,
-    pub operating_day: Date,
-    pub journey_number: u32,
-}
-
-impl JourneyKey {
-    /// The GTFS `realtime_trip_id` of this journey.
-    pub fn realtime_id(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.data_owner, self.line_planning_number, self.journey_number
-        )
-    }
-}
+pub use ids::{JourneyKey, RealtimeTripId, VehicleKey, VehicleRef};
 
 /// KV6 message types, in the order a journey normally produces them.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]

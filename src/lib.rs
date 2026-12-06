@@ -2,6 +2,7 @@ pub mod api;
 pub mod app;
 pub mod config;
 pub mod download;
+pub mod dutch_time;
 pub mod error;
 pub mod geo;
 pub mod gtfs;

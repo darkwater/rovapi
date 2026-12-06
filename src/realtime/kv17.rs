@@ -103,7 +103,7 @@ mod tests {
         assert_eq!(mutations.len(), 1);
         let mutation = &mutations[0];
         assert_eq!(mutation.change, JourneyChange::Cancel);
-        assert_eq!(mutation.journey.realtime_id(), "HTM:34:340033");
+        assert_eq!(mutation.journey.realtime_id().to_string(), "HTM:34:340033");
         assert_eq!(mutation.journey.operating_day.to_string(), "2026-12-04");
         assert_eq!(mutation.reinforcement, 0);
         assert_eq!(mutation.timestamp.to_string(), "2026-12-04T10:27:38.661Z");
@@ -144,7 +144,10 @@ mod tests {
         assert_eq!(mutations[0].change, JourneyChange::Cancel);
         assert_eq!(mutations[0].user_stop_code.as_deref(), Some("66210420"));
         assert_eq!(mutations[0].passage_sequence, 0);
-        assert_eq!(mutations[0].journey.realtime_id(), "ARR:26201:1086");
+        assert_eq!(
+            mutations[0].journey.realtime_id().to_string(),
+            "ARR:26201:1086"
+        );
         let JourneyChange::Message(text) = &mutations[1].change else {
             panic!("expected a message, got {:?}", mutations[1].change);
         };

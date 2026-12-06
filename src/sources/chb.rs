@@ -17,7 +17,7 @@
 
 use std::{fmt, io::BufRead};
 
-use jiff::{Timestamp, civil};
+use jiff::Timestamp;
 use quick_xml::{Reader, events::Event};
 
 use crate::geo::{LatLon, Rd};
@@ -279,15 +279,7 @@ fn current<'a>(records: impl Iterator<Item = &'a Node>, now: Timestamp) -> Optio
 /// Parses `2015-08-27T00:00:00Z` or the assignment file's local
 /// `2014-12-14 00:00:00` (Dutch time).
 fn parse_time(text: &str) -> Option<Timestamp> {
-    let text = text.trim();
-    if let Ok(ts) = text.parse::<Timestamp>() {
-        return Some(ts);
-    }
-    let civil: civil::DateTime = text.replace(' ', "T").parse().ok()?;
-    civil
-        .in_tz("Europe/Amsterdam")
-        .ok()
-        .map(|zoned| zoned.timestamp())
+    crate::dutch_time::parse_timestamp(text)
 }
 
 // ---------------------------------------------------------------------------

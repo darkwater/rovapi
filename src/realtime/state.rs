@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use super::{
-    JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation,
+    JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation, RealtimeTripId, VehicleKey,
+    VehicleRef,
     infoplus::{TrainDeparture, TrainPosition, TrainRun},
     kv8::{Kv8Pass, PassStatus},
     kv15::{Kv15Change, MessageKey, StopMessage},
@@ -58,10 +59,29 @@ const LIVE_CHANNEL_CAPACITY: usize = 1024;
 /// The run a live vehicle is on, to look up its route with.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum LiveRun {
-    /// A BISON journey: its realtime ID on an operating day.
-    Journey { realtime_id: String, date: Date },
+    Journey(JourneyKey),
     /// A train, by train number; the date is not reported.
     Train(u32),
+}
+
+impl LiveRun {
+    /// The scheduled runs, as (`realtime_trip_id`, service date), that may
+    /// be this run, most likely first. A train's date is not reported, so
+    /// it is one of the service dates `running` now.
+    pub fn schedule_keys(&self, running: [Date; 2]) -> Vec<(String, Date)> {
+        match self {
+            Self::Journey(journey) => {
+                vec![(journey.realtime_id().to_string(), journey.operating_day)]
+            }
+            Self::Train(number) => {
+                let realtime_id = RealtimeTripId::Train(*number).to_string();
+                running
+                    .into_iter()
+                    .map(|date| (realtime_id.clone(), date))
+                    .collect()
+            }
+        }
+    }
 }
 
 /// A change to a vehicle's position, published to live subscribers.
@@ -80,28 +100,6 @@ pub enum LiveChange {
 
 /// The changes from one received message, in order.
 pub type LiveBatch = Arc<[LiveChange]>;
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct VehicleKey {
-    pub data_owner: String,
-    pub number: u32,
-}
-
-impl fmt::Display for VehicleKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}:{}", self.data_owner, self.number)
-    }
-}
-
-impl VehicleKey {
-    pub fn parse(id: &str) -> Option<Self> {
-        let (data_owner, number) = id.rsplit_once(':')?;
-        Some(Self {
-            data_owner: data_owner.to_owned(),
-            number: number.parse().ok()?,
-        })
-    }
-}
 
 /// Where a journey is in its life cycle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -596,7 +594,7 @@ impl RealtimeState {
                 let previous = known.map(|known| (known.position, known.heading));
                 let history = inner
                     .history
-                    .entry(train_vehicle_id(position.train_number))
+                    .entry(VehicleRef::Train(position.train_number).id())
                     .or_default();
                 history.note_run(LiveRun::Train(position.train_number), position.timestamp);
                 if previous.is_none_or(|(known, _)| known != position.position) {
@@ -759,7 +757,7 @@ impl RealtimeState {
     /// The planned (non-reinforcement) journey with this GTFS realtime ID on
     /// this operating day.
     pub fn journey_by_realtime_id(&self, realtime_id: &str, date: Date) -> Option<JourneyStatus> {
-        let key = parse_realtime_id(realtime_id, date)?;
+        let key = realtime_id.parse::<RealtimeTripId>().ok()?.on(date)?;
         self.read().journeys.get(&(key, 0)).cloned()
     }
 
@@ -807,10 +805,7 @@ impl RealtimeState {
         inner.vehicles.retain(|key, vehicle| {
             let keep = now.duration_since(vehicle.observed_at) < FORGET_VEHICLE_AFTER;
             if !keep && let Some(last) = vehicle.position {
-                forgotten.push(LiveChange::Forgotten {
-                    id: VehicleId::from(key.to_string()),
-                    last,
-                });
+                forgotten.push(LiveChange::Forgotten { id: key.id(), last });
             }
             keep
         });
@@ -832,7 +827,7 @@ impl RealtimeState {
             let keep = now.duration_since(train.timestamp) < FORGET_VEHICLE_AFTER;
             if !keep {
                 forgotten.push(LiveChange::Forgotten {
-                    id: train_vehicle_id(train.train_number),
+                    id: VehicleRef::Train(train.train_number).id(),
                     last: train.position,
                 });
             }
@@ -860,14 +855,9 @@ impl RealtimeState {
     }
 }
 
-/// The API ID of a train, as used by `/vehicles`.
-pub fn train_vehicle_id(number: u32) -> VehicleId {
-    VehicleId::from(format!("NS:{number}"))
-}
-
 fn vehicle_position(key: &VehicleKey, vehicle: &VehicleStatus, position: LatLon) -> LivePosition {
     LivePosition {
-        id: VehicleId::from(key.to_string()),
+        id: key.id(),
         latitude: position.lat,
         longitude: position.lon,
         bearing: vehicle.bearing,
@@ -884,15 +874,12 @@ fn vehicle_run(vehicle: &VehicleStatus) -> Option<LiveRun> {
     vehicle
         .journey
         .as_ref()
-        .map(|(journey, _)| LiveRun::Journey {
-            realtime_id: journey.realtime_id(),
-            date: journey.operating_day,
-        })
+        .map(|(journey, _)| LiveRun::Journey(journey.clone()))
 }
 
 fn train_position(train: &TrainPosition) -> LivePosition {
     LivePosition {
-        id: train_vehicle_id(train.train_number),
+        id: VehicleRef::Train(train.train_number).id(),
         latitude: train.position.lat,
         longitude: train.position.lon,
         bearing: train.heading,
@@ -993,18 +980,9 @@ impl Inner {
                 moved = true;
             }
         }
-        let history = self
-            .history
-            .entry(VehicleId::from(vehicle_key.to_string()))
-            .or_default();
+        let history = self.history.entry(vehicle_key.id()).or_default();
         // Every report names its run, the last one (END) included.
-        history.note_run(
-            LiveRun::Journey {
-                realtime_id: event.journey.realtime_id(),
-                date: event.journey.operating_day,
-            },
-            event.timestamp,
-        );
+        history.note_run(LiveRun::Journey(event.journey.clone()), event.timestamp);
         if moved && let Some(position) = vehicle.position {
             history.remember(position, event.timestamp);
         }
@@ -1067,19 +1045,6 @@ impl Inner {
 fn active(message: &StopMessage, now: Timestamp) -> bool {
     message.starts_at.is_none_or(|start| start <= now)
         && message.ends_at.is_none_or(|end| end > now)
-}
-
-/// Splits a GTFS `realtime_trip_id` (`OWNER:LINE:JOURNEY`). The line planning
-/// number may itself contain colons, so the outer separators are used.
-pub fn parse_realtime_id(realtime_id: &str, operating_day: Date) -> Option<JourneyKey> {
-    let (data_owner, rest) = realtime_id.split_once(':')?;
-    let (line_planning_number, journey_number) = rest.rsplit_once(':')?;
-    Some(JourneyKey {
-        data_owner: data_owner.to_owned(),
-        line_planning_number: line_planning_number.to_owned(),
-        operating_day,
-        journey_number: journey_number.parse().ok()?,
-    })
 }
 
 /// Expected times for one scheduled call, from a journey's punctuality.
@@ -1331,8 +1296,8 @@ mod tests {
             .runs
             .iter()
             .map(|span| match &span.run {
-                LiveRun::Journey { realtime_id, .. } => (
-                    realtime_id.as_str(),
+                LiveRun::Journey(journey) => (
+                    journey.realtime_id().to_string(),
                     span.from.to_string(),
                     span.until.to_string(),
                 ),
@@ -1343,12 +1308,12 @@ mod tests {
             runs,
             [
                 (
-                    "GVB:19:31484",
+                    "GVB:19:31484".to_owned(),
                     "2026-12-04T10:00:00Z".to_owned(),
                     "2026-12-04T10:30:00Z".to_owned()
                 ),
                 (
-                    "GVB:19:31486",
+                    "GVB:19:31486".to_owned(),
                     "2026-12-04T10:40:00Z".to_owned(),
                     "2026-12-04T10:40:00Z".to_owned()
                 ),
@@ -1372,11 +1337,7 @@ mod tests {
             LiveChange::Moved {
                 previous: None,
                 position,
-                run:
-                    Some(LiveRun::Journey {
-                        realtime_id,
-                        date: run_date,
-                    }),
+                run: Some(LiveRun::Journey(journey)),
             },
         ] = &batch[..]
         else {
@@ -1385,7 +1346,10 @@ mod tests {
         assert_eq!(position.id, "GVB:2090");
         assert_eq!((position.latitude, position.longitude), (52.0, 5.0));
         assert_eq!(
-            (realtime_id.as_str(), *run_date),
+            (
+                journey.realtime_id().to_string().as_str(),
+                journey.operating_day
+            ),
             ("GVB:19:31484", date(2026, 12, 4))
         );
 
@@ -1468,7 +1432,10 @@ mod tests {
         assert_eq!(status.punctuality, Some(90));
         assert_eq!(status.progress, JourneyProgress::Underway);
         let vehicle = state
-            .vehicle(&VehicleKey::parse("GVB:2090").unwrap())
+            .vehicle(&VehicleKey {
+                data_owner: "GVB".to_owned(),
+                number: 2090,
+            })
             .unwrap();
         assert_eq!(vehicle.position, Some(LatLon::new(52.371, 4.89)));
         assert_eq!(vehicle.bearing, Some(0.0));
@@ -1489,7 +1456,10 @@ mod tests {
             event(Kv6Kind::End, "2026-12-04T10:30:00Z", None, None),
         ]);
         let vehicle = state
-            .vehicle(&VehicleKey::parse("GVB:2090").unwrap())
+            .vehicle(&VehicleKey {
+                data_owner: "GVB".to_owned(),
+                number: 2090,
+            })
             .unwrap();
         assert_eq!(vehicle.journey, None);
         let journey = state
@@ -1545,16 +1515,6 @@ mod tests {
                 Some(at("2026-12-04T10:15:00Z"))
             )
         );
-    }
-
-    #[test]
-    fn realtime_ids_split_on_the_outer_colons() {
-        let key = parse_realtime_id("IFF:SPR:5722", date(2026, 12, 4)).unwrap();
-        assert_eq!(key.line_planning_number, "SPR");
-        assert_eq!(key.journey_number, 5722);
-        let key = parse_realtime_id("ARR:a:b:12", date(2026, 12, 4)).unwrap();
-        assert_eq!(key.line_planning_number, "a:b");
-        assert!(parse_realtime_id("nonsense", date(2026, 12, 4)).is_none());
     }
 
     fn stop_mutation(change: JourneyChange, code: &str, at: &str) -> Kv17Mutation {
