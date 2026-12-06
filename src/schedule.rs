@@ -12,7 +12,7 @@ use crate::{
     download::DownloadValidators,
     fs_util::{sync_directory, write_json_atomic},
     gtfs::{GtfsArchive, ImportLimits},
-    storage::{ImportSummary, SqliteStore, StorageError},
+    storage::{ImportSummary, SqliteReader, SqliteStore, StorageError},
 };
 
 const ACTIVE_FILE: &str = "active.json";
@@ -43,6 +43,17 @@ impl DownloadState {
     fn has_import_format(&self, import_format: &str) -> bool {
         self.import_format.as_deref() == Some(import_format)
     }
+}
+
+/// How [`DataDirectory::install_with`] came by a schedule version.
+#[derive(Debug)]
+pub enum Installation {
+    /// It was installed already; nothing was imported.
+    Reused,
+    Imported(ImportSummary),
+    /// The import had nothing new to install (the feed did not change, or
+    /// the build was skipped), so the version is not installed.
+    Skipped,
 }
 
 /// What `DataDirectory::prune` removed.
@@ -357,6 +368,28 @@ impl DataDirectory {
         Ok(())
     }
 
+    pub fn is_installed(&self, version: &ScheduleVersion) -> bool {
+        self.database_path(version).is_file()
+    }
+
+    /// Installs `version` unless it already is, by running `import`, which
+    /// obtains the feed (from a snapshot, a download or a build) and imports
+    /// it, or returns `None` when there is nothing to import. Activating the
+    /// version is left to the caller, which may want to open it first.
+    pub async fn install_with<E>(
+        &self,
+        version: &ScheduleVersion,
+        import: impl AsyncFnOnce() -> Result<Option<ImportSummary>, E>,
+    ) -> Result<Installation, E> {
+        if self.is_installed(version) {
+            return Ok(Installation::Reused);
+        }
+        Ok(match import().await? {
+            Some(summary) => Installation::Imported(summary),
+            None => Installation::Skipped,
+        })
+    }
+
     /// Imports a GTFS ZIP into a new immutable schedule version and activates it.
     ///
     /// Failed imports remove their private staging database and SQLite sidecars,
@@ -463,6 +496,25 @@ impl DataDirectory {
             ));
         }
         Ok(Some(active))
+    }
+
+    /// Opens the installed database of `version` for serving.
+    pub async fn open_reader(
+        &self,
+        version: &ScheduleVersion,
+    ) -> Result<SqliteReader, StorageError> {
+        SqliteReader::open(self.database_path(version)).await
+    }
+
+    /// Opens the active schedule for serving, if there is one.
+    pub async fn open_active(
+        &self,
+    ) -> Result<Option<(ActiveSchedule, SqliteReader)>, ScheduleError> {
+        let Some(active) = self.active()? else {
+            return Ok(None);
+        };
+        let reader = self.open_reader(&active.version).await?;
+        Ok(Some((active, reader)))
     }
 
     pub fn installed_versions(&self) -> Result<Vec<ScheduleVersion>, ScheduleError> {
@@ -599,6 +651,14 @@ impl DataDirectory {
             }
         }
         Ok(report)
+    }
+
+    /// [`prune`](Self::prune) for after an activation, which already
+    /// succeeded: a failure is logged, not returned.
+    pub fn prune_logged(&self, keep_schedules: usize) {
+        if let Err(error) = self.prune(keep_schedules) {
+            tracing::warn!(%error, "pruning old schedule data failed");
+        }
     }
 }
 

@@ -1,13 +1,22 @@
-use std::{env, error::Error, fs::File, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env,
+    error::Error,
+    ffi::OsStr,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use rovapi::{
     AppState, Config,
-    download::{DownloadOutcome, FeedDownloader},
+    download::{DownloadOutcome, DownloadValidators, FeedDownloader},
     gtfs::ImportLimits,
     refresh::run_static_refresh,
     router,
-    schedule::{DataDirectory, ScheduleError, ScheduleVersion},
-    storage::{SqliteReader, StorageError},
+    schedule::{DataDirectory, Installation, ScheduleError, ScheduleVersion},
+    storage::{ImportSummary, StorageError},
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -18,6 +27,8 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time to wait for runtime tasks (including blocking imports, which
 /// cannot be cancelled) once the server has stopped.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest feed `fetch` downloads.
+const MAX_FEED_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // `#[tokio::main]` would wait for running spawn_blocking imports (minutes)
@@ -30,56 +41,71 @@ fn main() -> Result<(), Box<dyn Error>> {
     result
 }
 
-/// Applies the retention policy after a successful activation. Failures are
-/// logged only: the activation itself already succeeded.
-fn prune_after_activation(data_directory: &DataDirectory) {
-    match Config::keep_schedules_from_env() {
-        Ok(keep) => prune_after_activation_with(data_directory, keep),
-        Err(error) => warn!(%error, "skipping prune"),
-    }
-}
-
-fn prune_after_activation_with(data_directory: &DataDirectory, keep: usize) {
-    if let Err(error) = data_directory.prune(keep) {
-        warn!(%error, "pruning old schedule data failed");
-    }
-}
-
 async fn run() -> Result<(), Box<dyn Error>> {
     init_tracing();
 
     match command_from_args()? {
-        Command::Import { gtfs_zip, version } => {
-            let version = ScheduleVersion::parse(version)?;
-            let data_directory = DataDirectory::open(Config::data_directory_from_env())?;
-            let file = File::open(&gtfs_zip)?;
-            info!(path = %gtfs_zip.display(), version = version.as_str(), "importing GTFS schedule");
-            let (active, summary) =
-                data_directory.import_and_activate(&version, file, ImportLimits::default())?;
-            info!(
-                version = active.version.as_str(),
-                %summary,
-                "GTFS schedule imported and activated"
-            );
-            prune_after_activation(&data_directory);
-            return Ok(());
+        Command::Serve => serve().await,
+        Command::Import { gtfs_zip, version } => import(&gtfs_zip, version),
+        Command::Fetch { url, version } => fetch(&url, version).await,
+        Command::Activate { version } => activate(version),
+        Command::Prune => prune(),
+        Command::Versions => print_versions(),
+        Command::Status => print_status().await,
+        Command::Help => {
+            print_usage();
+            Ok(())
         }
-        Command::Fetch { url, version } => {
-            let version = ScheduleVersion::parse(version)?;
-            let data_directory = DataDirectory::open(Config::data_directory_from_env())?;
-            let snapshot = data_directory.snapshot_path(&version);
-            let database = data_directory.database_path(&version);
+    }
+}
 
-            if database.is_file() {
-                let active = data_directory.activate(&version)?;
-                info!(
-                    version = active.version.as_str(),
-                    path = %database.display(),
-                    "existing GTFS schedule activated"
-                );
-                prune_after_activation(&data_directory);
-                return Ok(());
-            }
+/// Opens the data directory for writing, which fails while the server runs.
+fn open_data_directory() -> Result<DataDirectory, ScheduleError> {
+    DataDirectory::open(Config::data_directory_from_env())
+}
+
+/// Opens the data directory for reading; this works while the server holds
+/// the lock.
+fn open_data_directory_read_only() -> Result<DataDirectory, ScheduleError> {
+    DataDirectory::open_read_only(Config::data_directory_from_env())
+}
+
+/// Applies the retention policy after a successful activation. Failures are
+/// logged only: the activation itself already succeeded.
+fn prune_after_activation(data_directory: &DataDirectory) {
+    match Config::keep_schedules_from_env() {
+        Ok(keep) => data_directory.prune_logged(keep),
+        Err(error) => warn!(%error, "skipping prune"),
+    }
+}
+
+/// `rovapi import`: imports a GTFS ZIP as a new version and activates it.
+fn import(gtfs_zip: &Path, version: String) -> Result<(), Box<dyn Error>> {
+    let version = ScheduleVersion::parse(version)?;
+    let data_directory = open_data_directory()?;
+    let file = File::open(gtfs_zip)?;
+    info!(path = %gtfs_zip.display(), version = version.as_str(), "importing GTFS schedule");
+    let (active, summary) =
+        data_directory.import_and_activate(&version, file, ImportLimits::default())?;
+    info!(
+        version = active.version.as_str(),
+        %summary,
+        "GTFS schedule imported and activated"
+    );
+    prune_after_activation(&data_directory);
+    Ok(())
+}
+
+/// `rovapi fetch`: activates `version`, downloading and importing the feed
+/// at `url` unless the version or its snapshot is already here.
+async fn fetch(url: &str, version: String) -> Result<(), Box<dyn Error>> {
+    let version = ScheduleVersion::parse(version)?;
+    let data_directory = open_data_directory()?;
+    let snapshot = data_directory.snapshot_path(&version);
+
+    let mut validators = None;
+    let installation = data_directory
+        .install_with(&version, async || {
             if snapshot.is_file() {
                 info!(
                     %url,
@@ -87,140 +113,172 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     path = %snapshot.display(),
                     "resuming GTFS import from existing snapshot"
                 );
-                let file = File::open(&snapshot)?;
-                let (active, summary) =
-                    data_directory.import_and_activate(&version, file, ImportLimits::default())?;
-                info!(
-                    version = active.version.as_str(),
-                    %summary,
-                    "existing GTFS snapshot imported and activated"
-                );
-                prune_after_activation(&data_directory);
-                return Ok(());
+            } else {
+                let previous = data_directory.download_validators(url)?;
+                let Some(downloaded) = download_feed(url, &snapshot, &previous).await? else {
+                    return Ok(None);
+                };
+                validators = Some(downloaded);
             }
+            import_snapshot(&data_directory, &version, &snapshot).map(Some)
+        })
+        .await?;
 
-            let validators = data_directory.download_validators(&url)?;
-            info!(%url, version = version.as_str(), "checking GTFS feed");
-            let downloader = FeedDownloader::new(1024 * 1024 * 1024)?;
-            match downloader.download(&url, &snapshot, &validators).await? {
-                DownloadOutcome::NotModified => {
-                    info!(%url, "GTFS feed has not changed");
-                }
-                DownloadOutcome::Downloaded(downloaded) => {
-                    info!(%url, bytes = downloaded.bytes, path = %snapshot.display(), "GTFS feed downloaded");
-                    let file = File::open(&snapshot)?;
-                    let (active, summary) = data_directory.import_and_activate(
-                        &version,
-                        file,
-                        ImportLimits::default(),
-                    )?;
-                    data_directory.save_download_validators(&url, downloaded.validators)?;
-                    info!(
-                        version = active.version.as_str(),
-                        %summary,
-                        "downloaded GTFS schedule imported and activated"
-                    );
-                    prune_after_activation(&data_directory);
-                }
-            }
-            return Ok(());
+    let summary = match installation {
+        Installation::Skipped => return Ok(()),
+        Installation::Reused => None,
+        Installation::Imported(summary) => Some(summary),
+    };
+    let active = data_directory.activate(&version)?;
+    if let Some(validators) = validators {
+        data_directory.save_download_validators(url, validators)?;
+    }
+    match summary {
+        Some(summary) => info!(
+            version = active.version.as_str(),
+            %summary,
+            "GTFS schedule imported and activated"
+        ),
+        None => info!(
+            version = active.version.as_str(),
+            path = %data_directory.database_path(&version).display(),
+            "existing GTFS schedule activated"
+        ),
+    }
+    prune_after_activation(&data_directory);
+    Ok(())
+}
+
+/// Downloads the feed at `url` to `destination`, unless it has not changed
+/// since `previous`; returns the new validators.
+async fn download_feed(
+    url: &str,
+    destination: &Path,
+    previous: &DownloadValidators,
+) -> Result<Option<DownloadValidators>, Box<dyn Error>> {
+    info!(%url, "checking GTFS feed");
+    let downloader = FeedDownloader::new(MAX_FEED_BYTES)?;
+    match downloader.download(url, destination, previous).await? {
+        DownloadOutcome::NotModified => {
+            info!(%url, "GTFS feed has not changed");
+            Ok(None)
         }
-        Command::Activate { version } => {
-            let version = ScheduleVersion::parse(version)?;
-            let data_directory = DataDirectory::open(Config::data_directory_from_env())?;
-            let active = data_directory.activate(&version)?;
+        DownloadOutcome::Downloaded(downloaded) => {
+            info!(%url, bytes = downloaded.bytes, path = %destination.display(), "GTFS feed downloaded");
+            Ok(Some(downloaded.validators))
+        }
+    }
+}
+
+fn import_snapshot(
+    data_directory: &DataDirectory,
+    version: &ScheduleVersion,
+    snapshot: &Path,
+) -> Result<ImportSummary, Box<dyn Error>> {
+    let file = File::open(snapshot)?;
+    Ok(data_directory.import_and_install(version, file, ImportLimits::default())?)
+}
+
+/// `rovapi activate`: switches to an installed version.
+fn activate(version: String) -> Result<(), Box<dyn Error>> {
+    let version = ScheduleVersion::parse(version)?;
+    let data_directory = open_data_directory()?;
+    let active = data_directory.activate(&version)?;
+    info!(
+        version = active.version.as_str(),
+        path = %data_directory.database_path(&version).display(),
+        "GTFS schedule activated"
+    );
+    prune_after_activation(&data_directory);
+    Ok(())
+}
+
+/// `rovapi prune`: applies the retention policy now.
+fn prune() -> Result<(), Box<dyn Error>> {
+    let data_directory = open_data_directory()?;
+    let report = data_directory.prune(Config::keep_schedules_from_env()?)?;
+    println!(
+        "removed {} files, freed {} bytes",
+        report.removed.len(),
+        report.bytes_freed
+    );
+    Ok(())
+}
+
+/// `rovapi versions`: lists the installed versions.
+fn print_versions() -> Result<(), Box<dyn Error>> {
+    let data_directory = open_data_directory_read_only()?;
+    let active = data_directory.active()?.map(|active| active.version);
+    for version in data_directory.installed_versions()? {
+        let marker = if active.as_ref() == Some(&version) {
+            "active"
+        } else {
+            "installed"
+        };
+        println!("{}\t{marker}", version.as_str());
+    }
+    Ok(())
+}
+
+/// `rovapi status`: prints the active schedule and its metadata as JSON.
+async fn print_status() -> Result<(), Box<dyn Error>> {
+    let data_directory = open_data_directory_read_only()?;
+    let Some((active, reader)) = data_directory.open_active().await? else {
+        println!("null");
+        return Ok(());
+    };
+    let metadata = reader.run(|store| store.schedule_metadata()).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "active": active,
+            "metadata": metadata,
+        }))?
+    );
+    Ok(())
+}
+
+/// Opens the active schedule to start serving with. A missing or outdated
+/// database is not fatal: the refresh loop rebuilds it in the background.
+async fn initial_state(data_directory: &DataDirectory) -> Result<AppState, ScheduleError> {
+    match data_directory.open_active().await {
+        Ok(Some((active, reader))) => {
             info!(
                 version = active.version.as_str(),
-                path = %data_directory.database_path(&version).display(),
-                "GTFS schedule activated"
+                path = %data_directory.database_path(&active.version).display(),
+                "loaded schedule"
             );
-            prune_after_activation(&data_directory);
-            return Ok(());
+            Ok(AppState::with_schedule(reader))
         }
-        Command::Prune => {
-            let data_directory = DataDirectory::open(Config::data_directory_from_env())?;
-            let report = data_directory.prune(Config::keep_schedules_from_env()?)?;
-            println!(
-                "removed {} files, freed {} bytes",
-                report.removed.len(),
-                report.bytes_freed
+        Ok(None) => {
+            info!(path = %data_directory.root().display(), "no active schedule found");
+            Ok(AppState::new())
+        }
+        Err(ScheduleError::MissingDatabase(path)) => {
+            warn!(path = %path.display(), "active schedule database is missing; waiting for a refresh");
+            Ok(AppState::new())
+        }
+        Err(ScheduleError::Storage(StorageError::UnsupportedSchema { actual, expected })) => {
+            warn!(
+                actual_schema = actual,
+                expected_schema = expected,
+                "active schedule uses an unsupported schema; rebuilding in background"
             );
-            return Ok(());
+            // The refresh loop sees the same unsupported schema and
+            // rebuilds from the snapshot (or downloads it again).
+            Ok(AppState::new())
         }
-        Command::Versions => {
-            // Read-only commands must work while the server holds the lock.
-            let data_directory = DataDirectory::open_read_only(Config::data_directory_from_env())?;
-            let active = data_directory.active()?.map(|active| active.version);
-            for version in data_directory.installed_versions()? {
-                let marker = if active.as_ref() == Some(&version) {
-                    "active"
-                } else {
-                    "installed"
-                };
-                println!("{}\t{marker}", version.as_str());
-            }
-            return Ok(());
-        }
-        Command::Status => {
-            let data_directory = DataDirectory::open_read_only(Config::data_directory_from_env())?;
-            let Some(active) = data_directory.active()? else {
-                println!("null");
-                return Ok(());
-            };
-            let reader = SqliteReader::open(data_directory.database_path(&active.version)).await?;
-            let metadata = reader.run(|store| store.schedule_metadata()).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "active": active,
-                    "metadata": metadata,
-                }))?
-            );
-            return Ok(());
-        }
-        Command::Help => {
-            print_usage();
-            return Ok(());
-        }
-        Command::Serve => {}
+        Err(error) => Err(error),
     }
+}
 
+/// `rovapi` without a command: serves the API until a shutdown signal.
+async fn serve() -> Result<(), Box<dyn Error>> {
     let config = Config::from_env()?;
     let data_directory = Arc::new(DataDirectory::open(&config.data_directory)?);
     // Cleans up staging files and downloads orphaned by a killed process.
-    prune_after_activation_with(&data_directory, config.keep_schedules);
-    let active = match data_directory.active() {
-        Err(ScheduleError::MissingDatabase(path)) => {
-            warn!(path = %path.display(), "active schedule database is missing; waiting for a refresh");
-            None
-        }
-        other => other?,
-    };
-    let mut state = match active {
-        Some(active) => {
-            let database = data_directory.database_path(&active.version);
-            info!(version = active.version.as_str(), path = %database.display(), "loading schedule");
-            match SqliteReader::open(database).await {
-                Ok(reader) => AppState::with_schedule(reader),
-                Err(StorageError::UnsupportedSchema { actual, expected }) => {
-                    warn!(
-                        version = active.version.as_str(),
-                        actual_schema = actual,
-                        expected_schema = expected,
-                        "active schedule uses an unsupported schema; rebuilding in background"
-                    );
-                    // The refresh loop sees the same unsupported schema and
-                    // rebuilds from the snapshot (or downloads it again).
-                    AppState::new()
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        None => {
-            info!(path = %config.data_directory.display(), "no active schedule found");
-            AppState::new()
-        }
-    };
+    data_directory.prune_logged(config.keep_schedules);
+    let mut state = initial_state(&data_directory).await?;
     let mut realtime_tasks = Vec::new();
     if !config.realtime_feeds.is_empty() {
         let realtime = Arc::new(rovapi::realtime::state::RealtimeState::new());
@@ -289,35 +347,17 @@ fn command_from_args() -> Result<Command, io::Error> {
     match arguments.as_slice() {
         [] => Ok(Command::Serve),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
-        [command, gtfs_zip, version] if command == "import" => {
-            let version = version.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "version must be valid UTF-8")
-            })?;
-            Ok(Command::Import {
-                gtfs_zip: PathBuf::from(gtfs_zip),
-                version: version.to_owned(),
-            })
-        }
-        [command, url, version] if command == "fetch" => {
-            let url = url.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "URL must be valid UTF-8")
-            })?;
-            let version = version.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "version must be valid UTF-8")
-            })?;
-            Ok(Command::Fetch {
-                url: url.to_owned(),
-                version: version.to_owned(),
-            })
-        }
-        [command, version] if command == "activate" => {
-            let version = version.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "version must be valid UTF-8")
-            })?;
-            Ok(Command::Activate {
-                version: version.to_owned(),
-            })
-        }
+        [command, gtfs_zip, version] if command == "import" => Ok(Command::Import {
+            gtfs_zip: PathBuf::from(gtfs_zip),
+            version: utf8_argument(version, "version")?,
+        }),
+        [command, url, version] if command == "fetch" => Ok(Command::Fetch {
+            url: utf8_argument(url, "URL")?,
+            version: utf8_argument(version, "version")?,
+        }),
+        [command, version] if command == "activate" => Ok(Command::Activate {
+            version: utf8_argument(version, "version")?,
+        }),
         [command] if command == "prune" => Ok(Command::Prune),
         [command] if command == "versions" => Ok(Command::Versions),
         [command] if command == "status" => Ok(Command::Status),
@@ -326,6 +366,16 @@ fn command_from_args() -> Result<Command, io::Error> {
             "usage: rovapi [import <gtfs.zip> <version> | fetch <url> <version> | activate <version> | prune | versions | status]",
         )),
     }
+}
+
+/// A command-line argument that must be text; `name` is for the error.
+fn utf8_argument(argument: &OsStr, name: &str) -> Result<String, io::Error> {
+    argument.to_str().map(str::to_owned).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} must be valid UTF-8"),
+        )
+    })
 }
 
 fn print_usage() {

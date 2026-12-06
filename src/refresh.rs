@@ -10,14 +10,13 @@ use tracing::{error, info, warn};
 
 use crate::{
     AppState,
-    download::DownloadError,
     gtfs::ImportLimits,
-    schedule::{DataDirectory, ScheduleError, ScheduleVersion},
+    schedule::{DataDirectory, Installation, ScheduleError, ScheduleVersion},
     sources::{
         fetch::{DEFAULT_LOGIN, Mirror},
         pipeline,
     },
-    storage::{SCHEMA_VERSION, SqliteReader, StorageError},
+    storage::{ImportSummary, SCHEMA_VERSION, StorageError},
 };
 const INITIAL_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
@@ -29,7 +28,6 @@ fn import_format() -> String {
 
 #[derive(Debug)]
 pub enum RefreshError {
-    Download(DownloadError),
     Sources(String),
     Schedule(ScheduleError),
     Storage(StorageError),
@@ -119,51 +117,64 @@ pub async fn refresh_once(
         return Ok(());
     }
 
-    let reader = match SqliteReader::open(data.database_path(&version)).await {
-        Ok(reader) => {
-            info!(
-                version = version.as_str(),
-                "schedule is already installed; reusing it"
-            );
-            reader
-        }
-        Err(_) => {
-            if failed_build(&data)?.as_deref() == Some(version.as_str()) {
-                warn!(
-                    version = version.as_str(),
-                    "skipping build: these sources failed before; waiting for new ones"
-                );
-                return Ok(());
-            }
-            let build_data = Arc::clone(&data);
-            let build_version = version.clone();
-            let built = tokio::task::spawn_blocking(move || {
-                build_and_install(&build_data, &inputs, &build_version)
-            })
-            .await?;
-            if let Err(error) = built {
-                // Only invalid data fails the same way every time; a full
-                // disk or a lost connection deserves another attempt.
-                if error.is_invalid_data() {
-                    remember_failed_build(&data, &version);
-                }
-                return Err(error);
-            }
-            SqliteReader::open(data.database_path(&version)).await?
-        }
-    };
+    let installation = data
+        .install_with(&version, async || {
+            build_schedule(&data, inputs, &version).await
+        })
+        .await?;
+    match installation {
+        Installation::Skipped => return Ok(()),
+        Installation::Reused => info!(
+            version = version.as_str(),
+            "schedule is already installed; reusing it"
+        ),
+        Installation::Imported(_) => {}
+    }
 
+    // Opened before activating, so a database that cannot be served never
+    // becomes the active one.
+    let reader = data.open_reader(&version).await?;
     data.activate(&version)?;
     drop(state.replace_schedule(reader));
     info!(version = version.as_str(), "schedule activated");
 
     let prune_data = Arc::clone(&data);
-    match tokio::task::spawn_blocking(move || prune_data.prune(keep_schedules)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => warn!(%error, "pruning old schedule data failed"),
-        Err(error) => warn!(%error, "pruning old schedule data panicked"),
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || prune_data.prune_logged(keep_schedules)).await
+    {
+        warn!(%error, "pruning old schedule data panicked");
     }
     Ok(())
+}
+
+/// Builds the feed for `version` from the mirrored sources and imports it,
+/// unless these very sources failed to build before.
+async fn build_schedule(
+    data: &Arc<DataDirectory>,
+    inputs: pipeline::Inputs,
+    version: &ScheduleVersion,
+) -> Result<Option<ImportSummary>, RefreshError> {
+    if failed_build(data)?.as_deref() == Some(version.as_str()) {
+        warn!(
+            version = version.as_str(),
+            "skipping build: these sources failed before; waiting for new ones"
+        );
+        return Ok(None);
+    }
+    let build_data = Arc::clone(data);
+    let build_version = version.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        build_and_install(&build_data, &inputs, &build_version)
+    })
+    .await?;
+    // Only invalid data fails the same way every time; a full disk or a
+    // lost connection deserves another attempt.
+    if let Err(error) = &built
+        && error.is_invalid_data()
+    {
+        remember_failed_build(data, version);
+    }
+    built.map(Some)
 }
 
 /// Builds a GTFS feed from the mirrored sources and imports it.
@@ -171,7 +182,7 @@ fn build_and_install(
     data: &DataDirectory,
     inputs: &pipeline::Inputs,
     version: &ScheduleVersion,
-) -> Result<(), RefreshError> {
+) -> Result<ImportSummary, RefreshError> {
     let work = data
         .root()
         .join("schedules")
@@ -197,7 +208,7 @@ fn build_and_install(
                 %summary,
                 "schedule imported"
             );
-            Ok(())
+            Ok(summary)
         })
 }
 
@@ -258,7 +269,6 @@ fn remember_failed_build(data: &DataDirectory, version: &ScheduleVersion) {
 impl fmt::Display for RefreshError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Download(error) => write!(formatter, "{error}"),
             Self::Sources(error) => write!(formatter, "{error}"),
             Self::Schedule(error) => write!(formatter, "{error}"),
             Self::Storage(error) => write!(formatter, "{error}"),
@@ -269,11 +279,6 @@ impl fmt::Display for RefreshError {
 
 impl std::error::Error for RefreshError {}
 
-impl From<DownloadError> for RefreshError {
-    fn from(value: DownloadError) -> Self {
-        Self::Download(value)
-    }
-}
 impl From<ScheduleError> for RefreshError {
     fn from(value: ScheduleError) -> Self {
         Self::Schedule(value)
