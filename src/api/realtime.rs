@@ -13,6 +13,7 @@ use rovapi_models::{CallRealtime, CallStatus, TrainUnit, TripProgress, TripRealt
 use crate::{
     realtime::{
         RealtimeTripId, VehicleKey, VehicleRef,
+        infoplus::{TrainDeparture, TrainRun, TrainStop},
         progress::{
             CallTimes, PlacedJourney, TripCalls, delay_seconds as delay_seconds_between, shifted,
         },
@@ -193,33 +194,74 @@ fn train_realtime(
             .find(|stop| stop.station == station)
             .cloned()
     });
-    if departure.is_none() && run.is_none() {
-        return None;
-    }
-    let now = Timestamp::now();
-    let delay_seconds = departure
+    let observed_at = departure
         .as_ref()
+        .map(|departure| departure.timestamp)
+        .into_iter()
+        .chain(run.as_ref().map(|run| run.timestamp))
+        .max()?;
+    let skipped = stop.as_ref().is_some_and(|stop| stop.cancelled);
+    let (times, delay_seconds) = train_times(departure.as_ref(), stop.as_ref(), call.scheduled);
+    let (platform, platform_changed) = train_platform(departure.as_ref(), stop.as_ref());
+    Some(CallRealtime {
+        delay_seconds,
+        expected_arrival: times.arrival.filter(|_| !skipped),
+        expected_departure: times.departure.filter(|_| !skipped),
+        cancelled: departure
+            .as_ref()
+            .is_some_and(|departure| departure.cancelled)
+            || run.as_ref().is_some_and(|run| run.cancelled),
+        progress: run
+            .as_ref()
+            .map_or(TripProgress::NotStarted, train_progress),
+        vehicle_id: realtime
+            .train_position(number)
+            .map(|_| VehicleRef::Train(number).id()),
+        observed_at,
+        status: skipped.then_some(CallStatus::Skipped),
+        messages: departure.as_ref().map(train_messages).unwrap_or_default(),
+        platform,
+        platform_changed,
+        composition: departure.map(train_composition).unwrap_or_default(),
+    })
+}
+
+/// A train's expected (or actual) times at a station and its delay there:
+/// the departure board's, else the run's, else the scheduled times shifted
+/// by the delay.
+fn train_times(
+    departure: Option<&TrainDeparture>,
+    stop: Option<&TrainStop>,
+    scheduled: CallTimes,
+) -> (CallTimes, Option<i32>) {
+    let delay = departure
         .and_then(|departure| departure.delay_seconds)
         .or_else(|| {
-            let stop = stop.as_ref()?;
+            let stop = stop?;
             let (planned, actual) = stop
                 .planned_departure
                 .zip(stop.actual_departure)
                 .or(stop.planned_arrival.zip(stop.actual_arrival))?;
             delay_seconds_between(actual, planned)
         });
-    let shift = |time: Option<Timestamp>| Some(shifted(time?, delay_seconds?));
-    let skipped = stop.as_ref().is_some_and(|stop| stop.cancelled);
-    let expected_departure = departure
-        .as_ref()
-        .and_then(|departure| departure.actual_departure)
-        .or_else(|| stop.as_ref().and_then(|stop| stop.actual_departure))
-        .or_else(|| shift(call.scheduled.departure));
-    let expected_arrival = stop
-        .as_ref()
-        .and_then(|stop| stop.actual_arrival)
-        .or_else(|| shift(call.scheduled.arrival));
-    let (planned_track, actual_track) = match (&departure, &stop) {
+    let shift = |time: Option<Timestamp>| Some(shifted(time?, delay?));
+    let times = CallTimes::new(
+        stop.and_then(|stop| stop.actual_arrival)
+            .or_else(|| shift(scheduled.arrival)),
+        departure
+            .and_then(|departure| departure.actual_departure)
+            .or_else(|| stop.and_then(|stop| stop.actual_departure))
+            .or_else(|| shift(scheduled.departure)),
+    );
+    (times, delay)
+}
+
+/// The track a train uses, and whether that is not the planned one.
+fn train_platform(
+    departure: Option<&TrainDeparture>,
+    stop: Option<&TrainStop>,
+) -> (Option<String>, bool) {
+    let (planned, actual) = match (departure, stop) {
         (Some(departure), _) => (
             departure.planned_track.clone(),
             departure.actual_track.clone(),
@@ -227,78 +269,55 @@ fn train_realtime(
         (None, Some(stop)) => (stop.planned_track.clone(), stop.actual_track.clone()),
         (None, None) => (None, None),
     };
-    let progress = match &run {
-        Some(run)
-            if run
-                .stops
-                .last()
-                .and_then(|stop| stop.actual_arrival)
-                .is_some_and(|at| at < now) =>
-        {
-            TripProgress::Finished
-        }
-        Some(run)
-            if run
-                .stops
-                .first()
-                .and_then(|stop| stop.actual_departure.or(stop.planned_departure))
-                .is_some_and(|at| at < now) =>
-        {
-            TripProgress::Underway
-        }
-        _ => TripProgress::NotStarted,
-    };
+    let changed = actual.is_some() && actual != planned;
+    (actual.or(planned), changed)
+}
+
+/// Finished once it arrived at its last station, underway once it left
+/// (or was due to leave) its first.
+fn train_progress(run: &TrainRun) -> TripProgress {
+    let now = Timestamp::now();
+    let arrived = run.stops.last().and_then(|stop| stop.actual_arrival);
+    let left = run
+        .stops
+        .first()
+        .and_then(|stop| stop.actual_departure.or(stop.planned_departure));
+    if arrived.is_some_and(|at| at < now) {
+        TripProgress::Finished
+    } else if left.is_some_and(|at| at < now) {
+        TripProgress::Underway
+    } else {
+        TripProgress::NotStarted
+    }
+}
+
+/// The departure's change notes and travel tips, each once.
+fn train_messages(departure: &TrainDeparture) -> Vec<String> {
     let mut messages: Vec<String> = Vec::new();
-    if let Some(departure) = &departure {
-        for text in departure
-            .changes
-            .iter()
-            .filter_map(|change| change.text.clone())
-            .chain(departure.tips.iter().cloned())
-        {
-            if !messages.contains(&text) {
-                messages.push(text);
-            }
+    for text in departure
+        .changes
+        .iter()
+        .filter_map(|change| change.text.clone())
+        .chain(departure.tips.iter().cloned())
+    {
+        if !messages.contains(&text) {
+            messages.push(text);
         }
     }
-    let observed_at = departure
-        .as_ref()
-        .map(|departure| departure.timestamp)
+    messages
+}
+
+fn train_composition(departure: TrainDeparture) -> Vec<TrainUnit> {
+    departure
+        .units
         .into_iter()
-        .chain(run.as_ref().map(|run| run.timestamp))
-        .max()?;
-    Some(CallRealtime {
-        delay_seconds,
-        expected_arrival: (!skipped).then_some(expected_arrival).flatten(),
-        expected_departure: (!skipped).then_some(expected_departure).flatten(),
-        cancelled: departure
-            .as_ref()
-            .is_some_and(|departure| departure.cancelled)
-            || run.as_ref().is_some_and(|run| run.cancelled),
-        progress,
-        vehicle_id: realtime
-            .train_position(number)
-            .map(|_| VehicleRef::Train(number).id()),
-        observed_at,
-        status: skipped.then_some(CallStatus::Skipped),
-        messages,
-        platform_changed: actual_track.is_some() && actual_track != planned_track,
-        platform: actual_track.or(planned_track),
-        composition: departure
-            .map(|departure| {
-                departure
-                    .units
-                    .into_iter()
-                    .map(|unit| TrainUnit {
-                        kind: unit.kind,
-                        designation: unit.designation,
-                        length_metres: unit.length_m,
-                        destination: unit.destination,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    })
+        .map(|unit| TrainUnit {
+            kind: unit.kind,
+            designation: unit.designation,
+            length_metres: unit.length_m,
+            destination: unit.destination,
+        })
+        .collect()
 }
 
 /// The lowercase IFF station code of a rail stop ID: `NL:S:ut:5` or
