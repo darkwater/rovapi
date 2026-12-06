@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
+    fmt,
     io::{Read, Seek},
     time::Instant,
 };
@@ -12,26 +13,46 @@ use super::{
 };
 use crate::geo::LatLon;
 use crate::gtfs::{
-    Agency, Calendar, CalendarDate, FeedInfo, GtfsArchive, GtfsDate, Route, ShapePoint, Stop,
-    StopCode, StopTime, TrainNumber, Transfer, Trip, service_day, validate,
+    Agency, Calendar, CalendarDate, FeedCounts, FeedInfo, GtfsArchive, GtfsDate, Route, ShapePoint,
+    Stop, StopCode, StopTime, TrainNumber, Transfer, Trip, service_day, validate,
 };
 
-/// Rows imported per GTFS file, plus derived counts.
+/// What an import loaded: the rows of each GTFS file, plus what it derived.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ImportSummary {
-    pub feed_info: u64,
-    pub agencies: u64,
-    pub stops: u64,
-    pub routes: u64,
-    pub calendars: u64,
-    pub calendar_dates: u64,
-    pub service_dates: u64,
-    pub shape_points: u64,
-    pub transfers: u64,
+    /// Rows per core GTFS file, the same files validation counts.
+    pub rows: FeedCounts,
+    /// Rows of the ROVAPI extension `stop_codes.txt`.
     pub stop_codes: u64,
-    pub trips: u64,
-    pub stop_times: u64,
+    /// Dates on which some service runs, from calendars and their exceptions.
+    pub service_dates: u64,
     pub patterns: u64,
+}
+
+/// `name=count` pairs, for logging.
+impl fmt::Display for ImportSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let FeedCounts {
+            feed_info,
+            agencies,
+            stops,
+            routes,
+            calendars,
+            calendar_dates,
+            shape_points,
+            transfers,
+            trips,
+            stop_times,
+        } = self.rows;
+        write!(
+            formatter,
+            "feed_info={feed_info} agencies={agencies} stops={stops} routes={routes} \
+             calendars={calendars} calendar_dates={calendar_dates} \
+             service_dates={} shape_points={shape_points} transfers={transfers} \
+             stop_codes={} trips={trips} stop_times={stop_times} patterns={}",
+            self.service_dates, self.stop_codes, self.patterns
+        )
+    }
 }
 
 /// Indexes that are cheaper to build once after the bulk load.
@@ -69,12 +90,12 @@ impl SqliteStore {
         let mut importer = Importer {
             transaction: &transaction,
             summary: ImportSummary::default(),
-            agencies: HashMap::new(),
-            stops: HashMap::new(),
-            routes: HashMap::new(),
-            services: HashMap::new(),
-            shapes: HashMap::new(),
-            trips: HashMap::new(),
+            agencies: IdMap::new("agency"),
+            stops: IdMap::new("stop"),
+            routes: IdMap::new("route"),
+            services: IdMap::new("service"),
+            shapes: IdMap::new("shape"),
+            trips: IdMap::new("trip"),
             started,
         };
         importer.run(archive)?;
@@ -82,7 +103,7 @@ impl SqliteStore {
         transaction.commit()?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
-            ?summary,
+            %summary,
             "GTFS import completed"
         );
         Ok(summary)
@@ -92,12 +113,12 @@ impl SqliteStore {
 struct Importer<'a> {
     transaction: &'a Transaction<'a>,
     summary: ImportSummary,
-    agencies: HashMap<String, i64>,
-    stops: HashMap<String, i64>,
-    routes: HashMap<String, i64>,
-    services: HashMap<String, i64>,
-    shapes: HashMap<String, i64>,
-    trips: HashMap<String, i64>,
+    agencies: IdMap,
+    stops: IdMap,
+    routes: IdMap,
+    services: IdMap,
+    shapes: IdMap,
+    trips: IdMap,
     started: Instant,
 }
 
@@ -149,7 +170,7 @@ impl Importer<'_> {
                 start_date, end_date, source_version, contact_email, contact_url
              ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        self.summary.feed_info = archive.visit(|feed: FeedInfo| {
+        self.summary.rows.feed_info = archive.visit(|feed: FeedInfo| {
             statement.execute(params![
                 feed.feed_publisher_name,
                 feed.feed_publisher_url,
@@ -176,7 +197,7 @@ impl Importer<'_> {
         )?;
         let mut timezone = None;
         let agencies = &mut self.agencies;
-        self.summary.agencies = archive.visit(|agency: Agency| {
+        self.summary.rows.agencies = archive.visit(|agency: Agency| {
             statement.execute(params![
                 agency.agency_id,
                 agency.agency_name,
@@ -209,7 +230,7 @@ impl Importer<'_> {
         )?;
         let mut parents = Vec::new();
         let stops = &mut self.stops;
-        self.summary.stops = archive.visit(|stop: Stop| {
+        self.summary.rows.stops = archive.visit(|stop: Stop| {
             // Some feeds use (0, 0) for "unknown"; nothing in this feed is there.
             let position = stop
                 .stop_lat
@@ -241,7 +262,7 @@ impl Importer<'_> {
             .transaction
             .prepare("UPDATE stops SET parent_id = ?2 WHERE id = ?1")?;
         for (id, parent) in parents {
-            parent_statement.execute(params![id, lookup(&self.stops, "stop", &parent)?])?;
+            parent_statement.execute(params![id, self.stops.get(&parent)?])?;
         }
         self.transaction.execute_batch(
             "INSERT INTO place_search(rowid, name, town, code)
@@ -262,15 +283,13 @@ impl Importer<'_> {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         // agency_id may be omitted when the feed has a single agency.
-        let only_agency = (self.agencies.len() == 1)
-            .then(|| self.agencies.values().next().copied())
-            .flatten();
+        let only_agency = self.agencies.only();
         let agencies = &self.agencies;
         let routes = &mut self.routes;
-        self.summary.routes = archive.visit(|route: Route| {
+        self.summary.rows.routes = archive.visit(|route: Route| {
             let agency = match route.agency_id.as_str() {
                 "" => only_agency,
-                id => Some(lookup(agencies, "agency", id)?),
+                id => Some(agencies.get(id)?),
             };
             statement.execute(params![
                 route.route_id,
@@ -295,7 +314,7 @@ impl Importer<'_> {
         archive: &mut GtfsArchive<R>,
     ) -> Result<(), StorageError> {
         let mut dates: HashMap<String, BTreeSet<u32>> = HashMap::new();
-        self.summary.calendars = archive.visit(|calendar: Calendar| {
+        self.summary.rows.calendars = archive.visit(|calendar: Calendar| {
             let service_dates = calendar.dates().map(service_day::compact);
             dates
                 .entry(calendar.service_id)
@@ -303,7 +322,7 @@ impl Importer<'_> {
                 .extend(service_dates);
             Ok::<_, StorageError>(())
         })?;
-        self.summary.calendar_dates = archive.visit(|exception: CalendarDate| {
+        self.summary.rows.calendar_dates = archive.visit(|exception: CalendarDate| {
             let entry = dates.entry(exception.service_id).or_default();
             let date = service_day::compact(exception.date.to_civil());
             if exception.exception_type == 1 {
@@ -314,16 +333,13 @@ impl Importer<'_> {
             Ok::<_, StorageError>(())
         })?;
 
-        let mut service_statement = self
-            .transaction
-            .prepare("INSERT INTO services(source_id) VALUES (?1)")?;
         let mut date_statement = self
             .transaction
             .prepare("INSERT INTO service_dates(date, service_id) VALUES (?1, ?2)")?;
         for (source_id, dates) in dates {
-            service_statement.execute([&source_id])?;
-            let id = self.transaction.last_insert_rowid();
-            self.services.insert(source_id, id);
+            let id = self.services.get_or_insert(source_id, |source_id| {
+                insert_source_id(self.transaction, INSERT_SERVICE, source_id)
+            })?;
             for date in dates {
                 date_statement.execute(params![date, id])?;
                 self.summary.service_dates += 1;
@@ -333,22 +349,15 @@ impl Importer<'_> {
     }
 
     fn shapes<R: Read + Seek>(&mut self, archive: &mut GtfsArchive<R>) -> Result<(), StorageError> {
-        let mut shape_statement = self
-            .transaction
-            .prepare("INSERT INTO shapes(source_id) VALUES (?1)")?;
         let mut point_statement = self.transaction.prepare(
             "INSERT INTO shape_points(shape_id, sequence, latitude, longitude, distance_traveled)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         let shapes = &mut self.shapes;
-        self.summary.shape_points = archive.visit(|point: ShapePoint| {
-            let shape = match shapes.entry(point.shape_id) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    shape_statement.execute([entry.key()])?;
-                    *entry.insert(self.transaction.last_insert_rowid())
-                }
-            };
+        self.summary.rows.shape_points = archive.visit(|point: ShapePoint| {
+            let shape = shapes.get_or_insert(point.shape_id, |source_id| {
+                insert_source_id(self.transaction, INSERT_SHAPE, source_id)
+            })?;
             point_statement.execute(params![
                 shape,
                 point.shape_pt_sequence,
@@ -369,31 +378,21 @@ impl Importer<'_> {
                 bikes_allowed
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
-        let mut service_statement = self
-            .transaction
-            .prepare("INSERT INTO services(source_id) VALUES (?1)")?;
         let (routes, shapes, services, trips) = (
             &self.routes,
             &self.shapes,
             &mut self.services,
             &mut self.trips,
         );
-        self.summary.trips = archive.visit(|trip: Trip| {
+        self.summary.rows.trips = archive.visit(|trip: Trip| {
             // A service without any dates is valid GTFS; its trips never run.
-            let service = match services.entry(trip.service_id) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    service_statement.execute([entry.key()])?;
-                    *entry.insert(self.transaction.last_insert_rowid())
-                }
-            };
-            let shape = match trip.shape_id.as_str() {
-                "" => None,
-                id => Some(lookup(shapes, "shape", id)?),
-            };
+            let service = services.get_or_insert(trip.service_id, |source_id| {
+                insert_source_id(self.transaction, INSERT_SERVICE, source_id)
+            })?;
+            let shape = shapes.get_optional(&trip.shape_id)?;
             statement.execute(params![
                 trip.trip_id,
-                lookup(routes, "route", &trip.route_id)?,
+                routes.get(&trip.route_id)?,
                 service,
                 non_empty(&trip.realtime_trip_id),
                 non_empty(&trip.trip_headsign),
@@ -422,11 +421,11 @@ impl Importer<'_> {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let (trips, stops) = (&self.trips, &self.stops);
-        self.summary.stop_times = archive.visit(|stop_time: StopTime| {
+        self.summary.rows.stop_times = archive.visit(|stop_time: StopTime| {
             statement.execute(params![
-                lookup(trips, "trip", &stop_time.trip_id)?,
+                trips.get(&stop_time.trip_id)?,
                 stop_time.stop_sequence,
-                lookup(stops, "stop", &stop_time.stop_id)?,
+                stops.get(&stop_time.stop_id)?,
                 stop_time
                     .arrival_time
                     .map(|time| time.seconds_since_service_day_start()),
@@ -456,7 +455,7 @@ impl Importer<'_> {
             statement.execute(params![
                 code.data_owner,
                 code.user_stop_code,
-                lookup(stops, "stop", &code.stop_id)?,
+                stops.get(&code.stop_id)?,
             ])?;
             Ok::<_, StorageError>(())
         })?;
@@ -474,7 +473,7 @@ impl Importer<'_> {
         let trips = &self.trips;
         archive.visit(|number: TrainNumber| {
             statement.execute(params![
-                lookup(trips, "trip", &number.trip_id)?,
+                trips.get(&number.trip_id)?,
                 number.train_number,
                 number.first_stop_sequence,
                 number.last_stop_sequence,
@@ -495,14 +494,14 @@ impl Importer<'_> {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let (stops, routes, trips) = (&self.stops, &self.routes, &self.trips);
-        self.summary.transfers = archive.visit(|transfer: Transfer| {
+        self.summary.rows.transfers = archive.visit(|transfer: Transfer| {
             statement.execute(params![
-                optional_lookup(stops, "stop", &transfer.from_stop_id)?,
-                optional_lookup(stops, "stop", &transfer.to_stop_id)?,
-                optional_lookup(routes, "route", &transfer.from_route_id)?,
-                optional_lookup(routes, "route", &transfer.to_route_id)?,
-                optional_lookup(trips, "trip", &transfer.from_trip_id)?,
-                optional_lookup(trips, "trip", &transfer.to_trip_id)?,
+                stops.get_optional(&transfer.from_stop_id)?,
+                stops.get_optional(&transfer.to_stop_id)?,
+                routes.get_optional(&transfer.from_route_id)?,
+                routes.get_optional(&transfer.to_route_id)?,
+                trips.get_optional(&transfer.from_trip_id)?,
+                trips.get_optional(&transfer.to_trip_id)?,
                 transfer.transfer_type(),
                 transfer.min_transfer_time,
             ])?;
@@ -514,60 +513,48 @@ impl Importer<'_> {
     /// Groups trips into patterns (route, direction, ordered stops) and records
     /// each trip's first and last call.
     fn derive_trip_patterns(&mut self) -> Result<(), StorageError> {
-        struct TripCalls {
-            first_sequence: i64,
-            last_sequence: i64,
-            first_departure: Option<i64>,
-            last_arrival: Option<i64>,
-            stops: Vec<i64>,
-            shape_distances: Vec<Option<f64>>,
-        }
+        let (patterns, spans) = self.group_trips_into_patterns()?;
+        self.insert_patterns(&patterns)?;
+        self.summary.patterns = patterns.len() as u64;
+        self.derive_stop_bearings(&patterns)?;
+        self.update_trip_spans(spans)
+    }
 
+    /// Streams the trips and their calls (both ordered by trip) once,
+    /// numbering patterns in the order their first trip appears.
+    fn group_trips_into_patterns(&self) -> Result<(PatternMap, Vec<TripSpan>), StorageError> {
         let mut patterns = PatternMap::new();
-        let mut trip_updates = Vec::with_capacity(self.trips.len());
+        let mut spans = Vec::with_capacity(self.trips.len());
 
         let mut trip_statement = self.transaction.prepare(
             "SELECT id, route_id, direction_id, headsign, shape_id FROM trips ORDER BY id",
         )?;
-        let mut trips = trip_statement.query([])?;
+        let mut trips = trip_statement.query_map([], read_trip)?;
         let mut call_statement = self.transaction.prepare(
             "SELECT trip_id, stop_sequence, stop_id, arrival_seconds, departure_seconds,
                     shape_dist_traveled
              FROM stop_times ORDER BY trip_id, stop_sequence",
         )?;
         let mut calls = call_statement.query([])?;
-        let mut pending_call = calls.next()?.map(read_call).transpose()?;
 
-        while let Some(trip) = trips.next()? {
-            let trip_id: i64 = trip.get(0)?;
-            let route_id: i64 = trip.get(1)?;
-            let direction_id: Option<i64> = trip.get(2)?;
-            let headsign: Option<String> = trip.get(3)?;
-            let shape_id: Option<i64> = trip.get(4)?;
-
-            let mut current: Option<TripCalls> = None;
-            while let Some(call) = pending_call.filter(|call| call.trip_id == trip_id) {
-                let calls_so_far = current.get_or_insert_with(|| TripCalls {
-                    first_sequence: call.sequence,
-                    last_sequence: call.sequence,
-                    first_departure: call.departure.or(call.arrival),
-                    last_arrival: None,
-                    stops: Vec::new(),
-                    shape_distances: Vec::new(),
-                });
-                calls_so_far.last_sequence = call.sequence;
-                calls_so_far.last_arrival = call.arrival.or(call.departure);
-                calls_so_far.stops.push(call.stop_id);
-                calls_so_far.shape_distances.push(call.shape_distance);
-                pending_call = calls.next()?.map(read_call).transpose()?;
-            }
-            let Some(trip_calls) = current else {
-                continue;
+        for_each_run(&mut calls, read_call, |trip_id, calls| {
+            // Trips without calls have no run and are passed over.
+            let trip = loop {
+                match trips.next().transpose()? {
+                    Some(trip) if trip.id == trip_id => break trip,
+                    Some(trip) if trip.id < trip_id => continue,
+                    _ => {
+                        return Err(StorageError::Integrity(format!(
+                            "stop times refer to unknown trip {trip_id}"
+                        )));
+                    }
+                }
             };
-
+            let (first, last) = (calls[0], calls[calls.len() - 1]);
+            let stops = calls.iter().map(|call| call.stop_id).collect();
             let next_id = patterns.len() as i64 + 1;
             let pattern = patterns
-                .entry((route_id, direction_id, trip_calls.stops))
+                .entry((trip.route_id, trip.direction_id, stops))
                 .or_insert_with(|| PatternAccumulator {
                     id: next_id,
                     trip_count: 0,
@@ -576,23 +563,26 @@ impl Importer<'_> {
                 });
             pattern.trip_count += 1;
             if pattern.geometry.is_none() {
-                pattern.geometry = shape_id.map(|shape| (shape, trip_calls.shape_distances));
+                pattern.geometry = trip.shape_id.map(|shape| {
+                    let distances = calls.iter().map(|call| call.shape_distance).collect();
+                    (shape, distances)
+                });
             }
-            *pattern.headsigns.entry(headsign).or_default() += 1;
-            trip_updates.push((
+            *pattern.headsigns.entry(trip.headsign).or_default() += 1;
+            spans.push(TripSpan {
                 trip_id,
-                pattern.id,
-                trip_calls.first_sequence,
-                trip_calls.last_sequence,
-                trip_calls.first_departure,
-                trip_calls.last_arrival,
-            ));
-        }
-        drop(trips);
-        drop(calls);
-        drop(trip_statement);
-        drop(call_statement);
+                pattern_id: pattern.id,
+                first_sequence: first.sequence,
+                last_sequence: last.sequence,
+                first_departure: first.departure.or(first.arrival),
+                last_arrival: last.arrival.or(last.departure),
+            });
+            Ok(())
+        })?;
+        Ok((patterns, spans))
+    }
 
+    fn insert_patterns(&self, patterns: &PatternMap) -> Result<(), StorageError> {
         let mut pattern_statement = self.transaction.prepare(
             "INSERT INTO patterns(id, route_id, direction_id, headsign, stop_count, trip_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -600,17 +590,12 @@ impl Importer<'_> {
         let mut stop_statement = self.transaction.prepare(
             "INSERT INTO pattern_stops(pattern_id, position, stop_id) VALUES (?1, ?2, ?3)",
         )?;
-        for ((route_id, direction_id, stops), pattern) in &patterns {
-            let headsign = pattern
-                .headsigns
-                .iter()
-                .max_by(|left, right| left.1.cmp(right.1).then_with(|| right.0.cmp(left.0)))
-                .and_then(|(headsign, _)| headsign.clone());
+        for ((route_id, direction_id, stops), pattern) in patterns {
             pattern_statement.execute(params![
                 pattern.id,
                 route_id,
                 direction_id,
-                headsign,
+                pattern.most_common_headsign(),
                 stops.len() as i64,
                 pattern.trip_count,
             ])?;
@@ -618,17 +603,23 @@ impl Importer<'_> {
                 stop_statement.execute(params![pattern.id, position as i64, stop_id])?;
             }
         }
-        self.summary.patterns = patterns.len() as u64;
-        self.derive_stop_bearings(&patterns)?;
+        Ok(())
+    }
 
-        let mut update_statement = self.transaction.prepare(
+    fn update_trip_spans(&self, spans: Vec<TripSpan>) -> Result<(), StorageError> {
+        let mut statement = self.transaction.prepare(
             "UPDATE trips SET pattern_id = ?2, first_sequence = ?3, last_sequence = ?4,
                               first_departure = ?5, last_arrival = ?6
              WHERE id = ?1",
         )?;
-        for update in trip_updates {
-            update_statement.execute(params![
-                update.0, update.1, update.2, update.3, update.4, update.5
+        for span in spans {
+            statement.execute(params![
+                span.trip_id,
+                span.pattern_id,
+                span.first_sequence,
+                span.last_sequence,
+                span.first_departure,
+                span.last_arrival,
             ])?;
         }
         Ok(())
@@ -682,22 +673,14 @@ impl Importer<'_> {
              FROM shape_points ORDER BY shape_id, sequence",
         )?;
         let mut rows = statement.query([])?;
-        let mut current: Option<i64> = None;
-        let mut points = Vec::new();
-        while let Some(row) = rows.next()? {
-            let shape_id: i64 = row.get(0)?;
-            if current != Some(shape_id) {
-                if let Some(previous) = current {
-                    apply(previous, &points);
-                }
-                current = Some(shape_id);
-                points.clear();
-            }
-            points.push((LatLon::new(row.get(1)?, row.get(2)?), row.get(3)?));
-        }
-        if let Some(previous) = current {
-            apply(previous, &points);
-        }
+        let read_point = |row: &rusqlite::Row<'_>| {
+            let point = (LatLon::new(row.get(1)?, row.get(2)?), row.get(3)?);
+            Ok((row.get(0)?, point))
+        };
+        for_each_run(&mut rows, read_point, |shape_id, points| {
+            apply(shape_id, points);
+            Ok(())
+        })?;
         drop(rows);
 
         let mut update = self
@@ -742,12 +725,50 @@ struct PatternAccumulator {
     geometry: Option<(i64, Vec<Option<f64>>)>,
 }
 
+impl PatternAccumulator {
+    /// The headsign most trips show; ties go to the alphabetically first.
+    fn most_common_headsign(&self) -> Option<String> {
+        self.headsigns
+            .iter()
+            .max_by(|left, right| left.1.cmp(right.1).then_with(|| right.0.cmp(left.0)))
+            .and_then(|(headsign, _)| headsign.clone())
+    }
+}
+
 /// Patterns keyed by (route, direction, ordered stops).
 type PatternMap = HashMap<(i64, Option<i64>, Vec<i64>), PatternAccumulator>;
 
+/// A trip's place in the derived tables: its pattern and its first and last
+/// call.
+struct TripSpan {
+    trip_id: i64,
+    pattern_id: i64,
+    first_sequence: i64,
+    last_sequence: i64,
+    first_departure: Option<i64>,
+    last_arrival: Option<i64>,
+}
+
+struct TripRow {
+    id: i64,
+    route_id: i64,
+    direction_id: Option<i64>,
+    headsign: Option<String>,
+    shape_id: Option<i64>,
+}
+
+fn read_trip(row: &rusqlite::Row<'_>) -> rusqlite::Result<TripRow> {
+    Ok(TripRow {
+        id: row.get(0)?,
+        route_id: row.get(1)?,
+        direction_id: row.get(2)?,
+        headsign: row.get(3)?,
+        shape_id: row.get(4)?,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Call {
-    trip_id: i64,
     sequence: i64,
     stop_id: i64,
     arrival: Option<i64>,
@@ -755,15 +776,42 @@ struct Call {
     shape_distance: Option<f64>,
 }
 
-fn read_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<Call> {
-    Ok(Call {
-        trip_id: row.get(0)?,
+/// A stop time keyed by its trip.
+fn read_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Call)> {
+    let call = Call {
         sequence: row.get(1)?,
         stop_id: row.get(2)?,
         arrival: row.get(3)?,
         departure: row.get(4)?,
         shape_distance: row.get(5)?,
-    })
+    };
+    Ok((row.get(0)?, call))
+}
+
+/// Calls `each` with every run of consecutive rows that share a key, so a
+/// query ordered by that key is processed a group at a time without holding
+/// all its rows.
+fn for_each_run<K: PartialEq, T>(
+    rows: &mut rusqlite::Rows<'_>,
+    mut read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<(K, T)>,
+    mut each: impl FnMut(K, &[T]) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let mut current = None;
+    let mut run = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (key, item) = read(row)?;
+        if current.as_ref() != Some(&key) {
+            if let Some(previous) = current.replace(key) {
+                each(previous, &run)?;
+            }
+            run.clear();
+        }
+        run.push(item);
+    }
+    if let Some(previous) = current {
+        each(previous, &run)?;
+    }
+    Ok(())
 }
 
 fn compact_date(date: GtfsDate) -> u32 {
@@ -774,22 +822,84 @@ fn non_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-fn lookup(ids: &HashMap<String, i64>, entity: &'static str, id: &str) -> Result<i64, StorageError> {
-    ids.get(id)
-        .copied()
-        .ok_or_else(|| StorageError::InvalidReference {
-            entity,
-            source_id: id.to_owned(),
-        })
+const INSERT_SERVICE: &str = "INSERT INTO services(source_id) VALUES (?1)";
+const INSERT_SHAPE: &str = "INSERT INTO shapes(source_id) VALUES (?1)";
+
+/// Inserts a row that holds only a source id (`INSERT_SERVICE`,
+/// `INSERT_SHAPE`) and returns its database id.
+fn insert_source_id(
+    transaction: &Transaction<'_>,
+    sql: &'static str,
+    source_id: &str,
+) -> rusqlite::Result<i64> {
+    transaction.prepare_cached(sql)?.execute([source_id])?;
+    Ok(transaction.last_insert_rowid())
 }
 
-fn optional_lookup(
-    ids: &HashMap<String, i64>,
+/// Database ids by GTFS id, for one kind of record.
+struct IdMap {
+    /// The kind of record, for errors about unknown references.
     entity: &'static str,
-    id: &str,
-) -> Result<Option<i64>, StorageError> {
-    match id {
-        "" => Ok(None),
-        id => lookup(ids, entity, id).map(Some),
+    ids: HashMap<String, i64>,
+}
+
+impl IdMap {
+    fn new(entity: &'static str) -> Self {
+        Self {
+            entity,
+            ids: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn insert(&mut self, source_id: String, id: i64) {
+        self.ids.insert(source_id, id);
+    }
+
+    /// The database id of a referenced record, which must exist.
+    fn get(&self, source_id: &str) -> Result<i64, StorageError> {
+        self.ids
+            .get(source_id)
+            .copied()
+            .ok_or_else(|| StorageError::InvalidReference {
+                entity: self.entity,
+                source_id: source_id.to_owned(),
+            })
+    }
+
+    /// Like [`get`](Self::get), but an empty reference means none.
+    fn get_optional(&self, source_id: &str) -> Result<Option<i64>, StorageError> {
+        match source_id {
+            "" => Ok(None),
+            source_id => self.get(source_id).map(Some),
+        }
+    }
+
+    /// The database id of `source_id`, inserting its row with `insert` the
+    /// first time it is seen.
+    fn get_or_insert(
+        &mut self,
+        source_id: String,
+        insert: impl FnOnce(&str) -> rusqlite::Result<i64>,
+    ) -> Result<i64, StorageError> {
+        match self.ids.entry(source_id) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let id = insert(entry.key())?;
+                Ok(*entry.insert(id))
+            }
+        }
+    }
+
+    /// The id of the only record, when there is exactly one.
+    fn only(&self) -> Option<i64> {
+        let mut ids = self.ids.values();
+        match (ids.next(), ids.next()) {
+            (Some(&id), None) => Some(id),
+            _ => None,
+        }
     }
 }

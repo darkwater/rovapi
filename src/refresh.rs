@@ -194,10 +194,7 @@ fn build_and_install(
             let summary = data.import_and_install(version, file, ImportLimits::large())?;
             info!(
                 version = version.as_str(),
-                stops = summary.stops,
-                routes = summary.routes,
-                trips = summary.trips,
-                stop_times = summary.stop_times,
+                %summary,
                 "schedule imported"
             );
             Ok(())

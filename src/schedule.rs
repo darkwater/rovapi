@@ -834,7 +834,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(active.version, version);
-        assert_eq!(summary.stop_times, 1);
+        assert_eq!(summary.rows.stop_times, 1);
         assert!(data.database_path(&version).is_file());
         assert!(!data.staging_path(&version).exists());
         assert_eq!(data.installed_versions().unwrap(), vec![version.clone()]);

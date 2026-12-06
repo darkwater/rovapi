@@ -113,10 +113,10 @@ async fn fixture_app_with(
     let (active, summary) = data
         .import_and_activate(&version, fixture_zip(&fixture), ImportLimits::default())
         .unwrap();
-    assert_eq!(summary.stops, 10);
-    assert_eq!(summary.stop_times, 11);
+    assert_eq!(summary.rows.stops, 10);
+    assert_eq!(summary.rows.stop_times, 11);
     assert_eq!(summary.patterns, 3);
-    assert_eq!(summary.transfers, 1);
+    assert_eq!(summary.rows.transfers, 1);
     assert_eq!(data.active().unwrap(), Some(active));
     let reader = SqliteReader::open(data.database_path(&version))
         .await

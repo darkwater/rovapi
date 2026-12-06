@@ -58,17 +58,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 data_directory.import_and_activate(&version, file, ImportLimits::default())?;
             info!(
                 version = active.version.as_str(),
-                feed_info = summary.feed_info,
-                agencies = summary.agencies,
-                stops = summary.stops,
-                patterns = summary.patterns,
-                routes = summary.routes,
-                calendars = summary.calendars,
-                calendar_dates = summary.calendar_dates,
-                shape_points = summary.shape_points,
-                transfers = summary.transfers,
-                trips = summary.trips,
-                stop_times = summary.stop_times,
+                %summary,
                 "GTFS schedule imported and activated"
             );
             prune_after_activation(&data_directory);
@@ -102,11 +92,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     data_directory.import_and_activate(&version, file, ImportLimits::default())?;
                 info!(
                     version = active.version.as_str(),
-                    stops = summary.stops,
-                    patterns = summary.patterns,
-                    routes = summary.routes,
-                    trips = summary.trips,
-                    stop_times = summary.stop_times,
+                    %summary,
                     "existing GTFS snapshot imported and activated"
                 );
                 prune_after_activation(&data_directory);
@@ -131,11 +117,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     data_directory.save_download_validators(&url, downloaded.validators)?;
                     info!(
                         version = active.version.as_str(),
-                        stops = summary.stops,
-                        patterns = summary.patterns,
-                        routes = summary.routes,
-                        trips = summary.trips,
-                        stop_times = summary.stop_times,
+                        %summary,
                         "downloaded GTFS schedule imported and activated"
                     );
                     prune_after_activation(&data_directory);
