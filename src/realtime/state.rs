@@ -690,10 +690,7 @@ impl RealtimeState {
                 messages: inner.messages.values().cloned().collect(),
             }
         };
-        let bytes = serde_json::to_vec(&checkpoint).map_err(std::io::Error::other)?;
-        let temporary = path.with_extension("tmp");
-        std::fs::write(&temporary, bytes)?;
-        std::fs::rename(temporary, path)
+        crate::fs_util::write_json_atomic(path, &checkpoint)
     }
 
     /// Restores a checkpoint written by [`save_checkpoint`](Self::save_checkpoint).
