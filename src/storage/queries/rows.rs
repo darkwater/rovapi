@@ -1,93 +1,232 @@
 //! Mapping result rows to API models.
+//!
+//! A model that several queries select implements [`Columns`]: it names the
+//! columns it reads, and reads them from a [`Cols`] cursor. The cursor
+//! advances as it reads, so each read follows the SELECT order instead of
+//! hand-counted offsets that break silently when a column is added.
 
 use rovapi_models::{
     Agency, LocationType, Mode, RouteSummary, Stop, StopRef, TripSummary, gtfs_tristate,
 };
-use rusqlite::Row;
+use rusqlite::{Row, types::FromSql};
 
-pub(super) const STOP_COLUMNS: &str = "s.source_id, s.name, s.code, s.latitude, s.longitude,
-    s.location_type, parent.source_id, s.platform_code, s.wheelchair_boarding, s.bearing,
-    s.town";
-pub(super) const STOP_JOIN: &str = "LEFT JOIN stops AS parent ON parent.id = s.parent_id";
-pub(super) const ROUTE_COLUMNS: &str = "r.source_id, a.source_id, r.short_name, r.long_name,
-    r.route_type, r.color, r.text_color";
-pub(super) const ROUTE_JOIN: &str = "LEFT JOIN agencies AS a ON a.id = r.agency_id";
+/// A model read from consecutive columns of a result row.
+pub(super) trait Columns: Sized {
+    /// How many columns [`Columns::read`] takes.
+    const WIDTH: usize;
 
-pub(super) fn map_stop(row: &Row<'_>) -> rusqlite::Result<Stop> {
-    map_stop_at(row, 0)
+    /// The select list [`Columns::read`] expects, from the table aliased
+    /// `alias`.
+    fn columns(alias: &str) -> String;
+
+    /// The joins [`Columns::columns`] needs besides the table itself. Joined
+    /// tables are aliased after `alias`, so one query can select a model
+    /// twice.
+    fn joins(_alias: &str) -> String {
+        String::new()
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self>;
 }
 
-pub(super) fn map_stop_with_id(row: &Row<'_>) -> rusqlite::Result<(i64, Stop)> {
-    Ok((row.get(0)?, map_stop_at(row, 1)?))
+/// A position in a result row that advances as columns are read.
+pub(super) struct Cols<'r> {
+    row: &'r Row<'r>,
+    at: usize,
 }
 
-fn map_stop_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Stop> {
-    let location_type: u8 = row.get(offset + 5)?;
-    Ok(Stop {
-        id: row.get::<_, String>(offset)?.into(),
-        name: row.get(offset + 1)?,
-        code: row.get(offset + 2)?,
-        latitude: row.get(offset + 3)?,
-        longitude: row.get(offset + 4)?,
-        location_type: LocationType::from_gtfs(location_type).unwrap_or_default(),
-        parent_id: row.get::<_, Option<String>>(offset + 6)?.map(Into::into),
-        platform_code: row.get(offset + 7)?,
-        wheelchair_boarding: gtfs_tristate(row.get(offset + 8)?),
-        bearing: row.get(offset + 9)?,
-        town: row.get(offset + 10)?,
-    })
+impl<'r> Cols<'r> {
+    pub(super) fn new(row: &'r Row<'r>) -> Self {
+        Self { row, at: 0 }
+    }
+
+    /// The next column.
+    pub(super) fn get<T: FromSql>(&mut self) -> rusqlite::Result<T> {
+        let value = self.row.get(self.at)?;
+        self.at += 1;
+        Ok(value)
+    }
+
+    /// The model in the next columns.
+    pub(super) fn take<T: Columns>(&mut self) -> rusqlite::Result<T> {
+        T::read(self)
+    }
 }
 
-pub(super) fn map_stop_ref(row: &Row<'_>, offset: usize) -> rusqlite::Result<StopRef> {
-    Ok(StopRef {
-        id: row.get::<_, String>(offset)?.into(),
-        name: row.get(offset + 1)?,
-        platform_code: row.get(offset + 2)?,
-        town: row.get(offset + 3)?,
-    })
+/// A whole row as one model, for `query_map` and `query_row`.
+pub(super) fn read<T: Columns>(row: &Row<'_>) -> rusqlite::Result<T> {
+    Cols::new(row).take()
 }
 
-pub(super) fn map_route_summary(row: &Row<'_>) -> rusqlite::Result<RouteSummary> {
-    map_route_summary_at(row, 0)
+/// A model from an outer join: absent when its first column, a key that is
+/// never NULL in the table itself, is NULL.
+impl<T: Columns> Columns for Option<T> {
+    const WIDTH: usize = T::WIDTH;
+
+    fn columns(alias: &str) -> String {
+        T::columns(alias)
+    }
+
+    fn joins(alias: &str) -> String {
+        T::joins(alias)
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self> {
+        if cols.row.get_ref(cols.at)?.data_type() == rusqlite::types::Type::Null {
+            cols.at += T::WIDTH;
+            return Ok(None);
+        }
+        cols.take().map(Some)
+    }
 }
 
-pub(super) fn map_route_summary_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<RouteSummary> {
-    let route_type: u16 = row.get(offset + 4)?;
-    Ok(RouteSummary {
-        id: row.get::<_, String>(offset)?.into(),
-        agency_id: row.get::<_, Option<String>>(offset + 1)?.map(Into::into),
-        short_name: row.get(offset + 2)?,
-        long_name: row.get(offset + 3)?,
-        mode: Mode::from_route_type(route_type),
-        route_type,
-        color: row.get(offset + 5)?,
-        text_color: row.get(offset + 6)?,
-    })
+impl Columns for Stop {
+    const WIDTH: usize = 11;
+
+    fn columns(s: &str) -> String {
+        format!(
+            "{s}.source_id, {s}.name, {s}.code, {s}.latitude, {s}.longitude,
+             {s}.location_type, {s}_parent.source_id, {s}.platform_code,
+             {s}.wheelchair_boarding, {s}.bearing, {s}.town"
+        )
+    }
+
+    fn joins(s: &str) -> String {
+        format!("LEFT JOIN stops AS {s}_parent ON {s}_parent.id = {s}.parent_id")
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self> {
+        Ok(Stop {
+            id: cols.get::<String>()?.into(),
+            name: cols.get()?,
+            code: cols.get()?,
+            latitude: cols.get()?,
+            longitude: cols.get()?,
+            location_type: LocationType::from_gtfs(cols.get()?).unwrap_or_default(),
+            parent_id: cols.get::<Option<String>>()?.map(Into::into),
+            platform_code: cols.get()?,
+            wheelchair_boarding: gtfs_tristate(cols.get()?),
+            bearing: cols.get()?,
+            town: cols.get()?,
+        })
+    }
 }
 
-pub(super) fn map_trip_summary(row: &Row<'_>, offset: usize) -> rusqlite::Result<TripSummary> {
-    Ok(TripSummary {
-        id: row.get::<_, String>(offset)?.into(),
-        realtime_id: row.get(offset + 1)?,
-        headsign: row.get(offset + 2)?,
-        short_name: row.get(offset + 3)?,
-        long_name: row.get(offset + 4)?,
-        direction_id: row.get(offset + 5)?,
-        wheelchair_accessible: gtfs_tristate(row.get(offset + 6)?),
-        bikes_allowed: gtfs_tristate(row.get(offset + 7)?),
-    })
+impl Columns for StopRef {
+    const WIDTH: usize = 4;
+
+    fn columns(s: &str) -> String {
+        format!("{s}.source_id, {s}.name, {s}.platform_code, {s}.town")
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self> {
+        Ok(StopRef {
+            id: cols.get::<String>()?.into(),
+            name: cols.get()?,
+            platform_code: cols.get()?,
+            town: cols.get()?,
+        })
+    }
 }
 
-pub(super) fn map_agency(row: &Row<'_>) -> rusqlite::Result<Agency> {
-    map_agency_at(row, 0)
+impl Columns for RouteSummary {
+    const WIDTH: usize = 7;
+
+    fn columns(r: &str) -> String {
+        format!(
+            "{r}.source_id, {r}_agency.source_id, {r}.short_name, {r}.long_name,
+             {r}.route_type, {r}.color, {r}.text_color"
+        )
+    }
+
+    fn joins(r: &str) -> String {
+        format!("LEFT JOIN agencies AS {r}_agency ON {r}_agency.id = {r}.agency_id")
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self> {
+        let id = cols.get::<String>()?.into();
+        let agency_id = cols.get::<Option<String>>()?.map(Into::into);
+        let short_name = cols.get()?;
+        let long_name = cols.get()?;
+        let route_type: u16 = cols.get()?;
+        Ok(RouteSummary {
+            id,
+            agency_id,
+            short_name,
+            long_name,
+            mode: Mode::from_route_type(route_type),
+            route_type,
+            color: cols.get()?,
+            text_color: cols.get()?,
+        })
+    }
 }
 
-pub(super) fn map_agency_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<Agency> {
-    Ok(Agency {
-        id: row.get::<_, String>(offset)?.into(),
-        name: row.get(offset + 1)?,
-        url: row.get(offset + 2)?,
-        timezone: row.get(offset + 3)?,
-        phone: row.get(offset + 4)?,
-    })
+impl Columns for TripSummary {
+    const WIDTH: usize = 8;
+
+    fn columns(t: &str) -> String {
+        format!(
+            "{t}.source_id, {t}.realtime_id, {t}.headsign, {t}.short_name, {t}.long_name,
+             {t}.direction_id, {t}.wheelchair_accessible, {t}.bikes_allowed"
+        )
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self> {
+        Ok(TripSummary {
+            id: cols.get::<String>()?.into(),
+            realtime_id: cols.get()?,
+            headsign: cols.get()?,
+            short_name: cols.get()?,
+            long_name: cols.get()?,
+            direction_id: cols.get()?,
+            wheelchair_accessible: gtfs_tristate(cols.get()?),
+            bikes_allowed: gtfs_tristate(cols.get()?),
+        })
+    }
+}
+
+impl Columns for Agency {
+    const WIDTH: usize = 5;
+
+    fn columns(a: &str) -> String {
+        format!("{a}.source_id, {a}.name, {a}.url, {a}.timezone, {a}.phone")
+    }
+
+    fn read(cols: &mut Cols<'_>) -> rusqlite::Result<Self> {
+        Ok(Agency {
+            id: cols.get::<String>()?.into(),
+            name: cols.get()?,
+            url: cols.get()?,
+            timezone: cols.get()?,
+            phone: cols.get()?,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::storage::SqliteStore;
+
+    /// Asserts that `T` selects as many columns as it reads, from `table`.
+    pub(in crate::storage::queries) fn assert_width<T: Columns>(table: &str) {
+        let store = SqliteStore::create_in_memory().unwrap();
+        let sql = format!(
+            "SELECT {} FROM {table} AS x {}",
+            T::columns("x"),
+            T::joins("x")
+        );
+        let statement = store.connection.prepare(&sql).unwrap();
+        assert_eq!(statement.column_count(), T::WIDTH, "{sql}");
+    }
+
+    #[test]
+    fn models_select_as_many_columns_as_they_read() {
+        assert_width::<Stop>("stops");
+        assert_width::<StopRef>("stops");
+        assert_width::<RouteSummary>("routes");
+        assert_width::<TripSummary>("trips");
+        assert_width::<Agency>("agencies");
+    }
 }

@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
-use rovapi_models::{Pattern, Route, RouteDetails, RouteSummary, RouteTripsPage, ScheduledTrip};
+use rovapi_models::{
+    Agency, Pattern, Route, RouteDetails, RouteSummary, RouteTripsPage, ScheduledTrip, StopRef,
+    TripSummary,
+};
 use rusqlite::{OptionalExtension, named_params, params};
 
-use super::rows::{
-    ROUTE_COLUMNS, ROUTE_JOIN, map_agency_at, map_route_summary, map_route_summary_at,
-    map_stop_ref, map_trip_summary,
-};
+use super::rows::{Cols, Columns, read};
 use crate::gtfs::service_day::{self, OperatingDay, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
 
@@ -33,15 +33,17 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT {ROUTE_COLUMNS} FROM routes AS r {ROUTE_JOIN}
+            "SELECT {columns} FROM routes AS r {joins}
              WHERE r.source_id = ?1
                 OR instr(lower(COALESCE(r.short_name, '')), lower(?1)) > 0
                 OR instr(lower(COALESCE(r.long_name, '')), lower(?1)) > 0
              ORDER BY lower(r.short_name) = lower(?1) DESC,
                       length(r.short_name), r.short_name, r.long_name, r.source_id
-             LIMIT ?2"
+             LIMIT ?2",
+            columns = RouteSummary::columns("r"),
+            joins = RouteSummary::joins("r"),
         ))?;
-        let rows = statement.query_map(params![query, limit as i64], map_route_summary)?;
+        let rows = statement.query_map(params![query, limit as i64], read::<RouteSummary>)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -49,21 +51,22 @@ impl SqliteStore {
         let Some((id, route, agency)) = self
             .connection
             .prepare_cached(&format!(
-                "SELECT r.id, {ROUTE_COLUMNS}, r.description, r.url,
-                        a.source_id, a.name, a.url, a.timezone, a.phone
-                 FROM routes AS r {ROUTE_JOIN} WHERE r.source_id = ?1"
+                "SELECT r.id, {route}, r.description, r.url, {agency}
+                 FROM routes AS r {joins} WHERE r.source_id = ?1",
+                route = RouteSummary::columns("r"),
+                // The agency the route summary joins for its agency ID.
+                agency = Agency::columns("r_agency"),
+                joins = RouteSummary::joins("r"),
             ))?
             .query_row([source_id], |row| {
+                let mut cols = Cols::new(row);
+                let id: i64 = cols.get()?;
                 let route = Route {
-                    summary: map_route_summary_at(row, 1)?,
-                    description: row.get(8)?,
-                    url: row.get(9)?,
+                    summary: cols.take()?,
+                    description: cols.get()?,
+                    url: cols.get()?,
                 };
-                let agency = match row.get::<_, Option<String>>(10)? {
-                    Some(_) => Some(map_agency_at(row, 10)?),
-                    None => None,
-                };
-                Ok((row.get::<_, i64>(0)?, route, agency))
+                Ok((id, route, cols.take::<Option<Agency>>()?))
             })
             .optional()?
         else {
@@ -84,16 +87,16 @@ impl SqliteStore {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut stop_statement = self.connection.prepare_cached(
-            "SELECT s.source_id, s.name, s.platform_code, s.town
-             FROM pattern_stops AS ps JOIN stops AS s ON s.id = ps.stop_id
+        let mut stop_statement = self.connection.prepare_cached(&format!(
+            "SELECT {} FROM pattern_stops AS ps JOIN stops AS s ON s.id = ps.stop_id
              WHERE ps.pattern_id = ?1 ORDER BY ps.position",
-        )?;
+            StopRef::columns("s"),
+        ))?;
         let patterns = patterns
             .into_iter()
             .map(|(id, direction_id, headsign, trip_count)| {
                 let stops = stop_statement
-                    .query_map([id], |row| map_stop_ref(row, 0))?
+                    .query_map([id], read::<StopRef>)?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Pattern {
                     id: id.to_string().into(),
@@ -120,9 +123,8 @@ impl SqliteStore {
             return Ok(None);
         };
         let timezone = self.timezone()?;
-        let mut statement = self.connection.prepare_cached(
-            "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
-                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed, t.pattern_id,
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT t.id, {}, t.pattern_id,
                     t.first_sequence, t.last_sequence, t.first_departure, t.last_arrival
              FROM trips AS t
              JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
@@ -132,7 +134,8 @@ impl SqliteStore {
                AND (t.first_departure, t.source_id) > (:after_seconds, :after_trip)
              ORDER BY t.first_departure, t.source_id
              LIMIT :limit",
-        )?;
+            TripSummary::columns("t"),
+        ))?;
         let mut rows = Vec::new();
         for (date, first) in filter.day.parts() {
             let day = ServiceDay::new(date, &timezone);
@@ -151,16 +154,16 @@ impl SqliteStore {
                 ":limit": filter.limit as i64 + 1,
             })?;
             while let Some(row) = query.next()? {
-                let first_departure: Option<u32> = row.get(12)?;
+                let mut cols = Cols::new(row);
                 let at = |seconds: Option<u32>| seconds.map(|seconds| day.at(seconds));
                 rows.push((
-                    row.get::<_, i64>(0)?,
-                    map_trip_summary(row, 1)?,
-                    row.get::<_, Option<i64>>(9)?,
-                    row.get::<_, Option<u32>>(10)?,
-                    row.get::<_, Option<u32>>(11)?,
-                    at(first_departure),
-                    at(row.get(13)?),
+                    cols.get::<i64>()?,
+                    cols.take::<TripSummary>()?,
+                    cols.get::<Option<i64>>()?,
+                    cols.get::<Option<u32>>()?,
+                    cols.get::<Option<u32>>()?,
+                    at(cols.get()?),
+                    at(cols.get()?),
                     date,
                 ));
             }
@@ -244,9 +247,11 @@ impl RouteCache {
         let route = store
             .connection
             .prepare_cached(&format!(
-                "SELECT {ROUTE_COLUMNS} FROM routes AS r {ROUTE_JOIN} WHERE r.id = ?1"
+                "SELECT {} FROM routes AS r {} WHERE r.id = ?1",
+                RouteSummary::columns("r"),
+                RouteSummary::joins("r"),
             ))?
-            .query_row([id], map_route_summary)?;
+            .query_row([id], read::<RouteSummary>)?;
         self.0.insert(id, route.clone());
         Ok(route)
     }

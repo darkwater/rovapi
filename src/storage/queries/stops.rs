@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use rovapi_models::{Bounds, NearbyStop, Stop, StopDetails, StopWithLines, StopsInRect};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 use super::{
     id_array,
     lines::LinesWindow,
-    rows::{STOP_COLUMNS, STOP_JOIN, map_stop, map_stop_with_id},
+    rows::{Cols, Columns, read},
 };
 use crate::geo::{EARTH_RADIUS_METRES, LatLon};
 use crate::storage::{SqliteStore, StorageError};
@@ -18,9 +18,11 @@ impl SqliteStore {
         Ok(self
             .connection
             .prepare_cached(&format!(
-                "SELECT {STOP_COLUMNS} FROM stops AS s {STOP_JOIN} WHERE s.source_id = ?1"
+                "SELECT {columns} FROM stops AS s {joins} WHERE s.source_id = ?1",
+                columns = Stop::columns("s"),
+                joins = Stop::joins("s"),
             ))?
-            .query_row([source_id], map_stop)
+            .query_row([source_id], read::<Stop>)
             .optional()?)
     }
 
@@ -42,12 +44,14 @@ impl SqliteStore {
         let stop = self.stop_by_id(id)?;
         let parent = parent_id.map(|id| self.stop_by_id(id)).transpose()?;
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT {STOP_COLUMNS} FROM stops AS s {STOP_JOIN}
+            "SELECT {columns} FROM stops AS s {joins}
              WHERE s.parent_id = ?1
-             ORDER BY s.platform_code IS NULL, length(s.platform_code), s.platform_code, s.source_id"
+             ORDER BY s.platform_code IS NULL, length(s.platform_code), s.platform_code, s.source_id",
+            columns = Stop::columns("s"),
+            joins = Stop::joins("s"),
         ))?;
         let children = statement
-            .query_map([id], map_stop)?
+            .query_map([id], read::<Stop>)?
             .collect::<Result<Vec<_>, _>>()?;
         let lines = self
             .lines_departing(&[id], window)?
@@ -72,15 +76,17 @@ impl SqliteStore {
             return Ok(Vec::new());
         };
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT s.id, {STOP_COLUMNS}
-             FROM place_search JOIN stops AS s ON s.id = place_search.rowid {STOP_JOIN}
+            "SELECT s.id, {columns}
+             FROM place_search JOIN stops AS s ON s.id = place_search.rowid {joins}
              WHERE place_search MATCH ?1
              ORDER BY s.departure_count = 0, bm25(place_search), s.departure_count DESC,
                       length(s.name), s.source_id
-             LIMIT ?2"
+             LIMIT ?2",
+            columns = Stop::columns("s"),
+            joins = Stop::joins("s"),
         ))?;
         let stops = statement
-            .query_map(params![query, limit as i64], map_stop_with_id)?
+            .query_map(params![query, limit as i64], stop_with_id)?
             .collect::<Result<Vec<_>, _>>()?;
         self.with_lines(stops, Some(window))
     }
@@ -97,11 +103,13 @@ impl SqliteStore {
         let longitude_delta =
             latitude_delta / centre.lat.to_radians().cos().abs().max(f64::EPSILON);
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT s.id, {STOP_COLUMNS}
-             FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {STOP_JOIN}
+            "SELECT s.id, {columns}
+             FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {joins}
              WHERE sp.min_latitude <= ?2 AND sp.max_latitude >= ?1
                AND sp.min_longitude <= ?4 AND sp.max_longitude >= ?3
-               AND s.location_type = 0"
+               AND s.location_type = 0",
+            columns = Stop::columns("s"),
+            joins = Stop::joins("s"),
         ))?;
         let rows = statement.query_map(
             params![
@@ -110,7 +118,7 @@ impl SqliteStore {
                 centre.lon - longitude_delta,
                 centre.lon + longitude_delta,
             ],
-            map_stop_with_id,
+            stop_with_id,
         )?;
         let mut candidates = Vec::new();
         for row in rows {
@@ -157,11 +165,13 @@ impl SqliteStore {
         lines: Option<LinesWindow>,
     ) -> Result<StopsInRect, StorageError> {
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT s.id, {STOP_COLUMNS}
-             FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {STOP_JOIN}
+            "SELECT s.id, {columns}
+             FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {joins}
              WHERE sp.min_latitude <= ?3 AND sp.max_latitude >= ?1
                AND sp.min_longitude <= ?4 AND sp.max_longitude >= ?2
-             LIMIT ?5"
+             LIMIT ?5",
+            columns = Stop::columns("s"),
+            joins = Stop::joins("s"),
         ))?;
         let rows = statement.query_map(
             params![
@@ -171,7 +181,7 @@ impl SqliteStore {
                 bounds.max_lon,
                 limit as i64 + 1
             ],
-            map_stop_with_id,
+            stop_with_id,
         )?;
         let mut stops = rows.collect::<Result<Vec<_>, _>>()?;
         let truncated = stops.len() > limit;
@@ -231,9 +241,11 @@ impl SqliteStore {
         Ok(self
             .connection
             .prepare_cached(&format!(
-                "SELECT {STOP_COLUMNS} FROM stops AS s {STOP_JOIN} WHERE s.id = ?1"
+                "SELECT {columns} FROM stops AS s {joins} WHERE s.id = ?1",
+                columns = Stop::columns("s"),
+                joins = Stop::joins("s"),
             ))?
-            .query_row([id], map_stop)?)
+            .query_row([id], read::<Stop>)?)
     }
 
     /// A stop plus its child platforms, for a station.
@@ -247,6 +259,12 @@ impl SqliteStore {
         }
         Ok(ids)
     }
+}
+
+/// A stop with its internal ID, from `s.id` followed by its columns.
+fn stop_with_id(row: &Row<'_>) -> rusqlite::Result<(i64, Stop)> {
+    let mut cols = Cols::new(row);
+    Ok((cols.get()?, cols.take()?))
 }
 
 fn fts_prefix_query(query: &str) -> Option<String> {

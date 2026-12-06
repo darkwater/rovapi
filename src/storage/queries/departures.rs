@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use super::{
     Lookup, NotFound, id_array,
     routes::RouteCache,
-    rows::{map_stop_ref, map_trip_summary},
+    rows::{Cols, Columns},
 };
 use crate::gtfs::service_day::{self, OperatingDay, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
@@ -75,10 +75,7 @@ impl SqliteStore {
         let sql = format!(
             "SELECT st.trip_id, st.stop_sequence, st.arrival_seconds, st.departure_seconds,
                     st.stop_headsign, st.pickup_type, st.drop_off_type,
-                    t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
-                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed, t.route_id,
-                    t.first_sequence, t.last_sequence,
-                    s.source_id, s.name, s.platform_code, s.town
+                    {trip}, t.route_id, t.first_sequence, t.last_sequence, {stop}
              FROM stop_times AS st
              JOIN trips AS t ON t.id = st.trip_id
              JOIN service_dates AS sd ON sd.date = :date AND sd.service_id = t.service_id
@@ -96,6 +93,8 @@ impl SqliteStore {
                {to}
              ORDER BY st.departure_seconds, t.source_id, st.stop_sequence
              LIMIT :limit",
+            trip = TripSummary::columns("t"),
+            stop = StopRef::columns("s"),
             routes = if routes.is_some() {
                 "AND t.route_id IN rarray(:routes)"
             } else {
@@ -204,27 +203,29 @@ impl SqliteStore {
         row: &DepartureRow,
         to_stops: &[i64],
     ) -> Result<Option<DestinationCall>, StorageError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT st.stop_sequence, st.arrival_seconds, st.departure_seconds,
-                    s.source_id, s.name, s.platform_code, s.town
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT st.stop_sequence, st.arrival_seconds, st.departure_seconds, {}
              FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
              WHERE st.trip_id = ?1 AND st.stop_sequence > ?2
                AND st.stop_id IN rarray(?3)
                AND COALESCE(st.drop_off_type, 0) != 1
              ORDER BY st.stop_sequence LIMIT 1",
-        )?;
+            StopRef::columns("s"),
+        ))?;
         Ok(statement
             .query_row(
                 params![row.trip_id, row.stop_sequence, id_array(to_stops)],
                 |call| {
-                    let arrival: Option<u32> = call.get(1)?;
-                    let departure: Option<u32> = call.get(2)?;
+                    let mut cols = Cols::new(call);
+                    let stop_sequence = cols.get()?;
+                    let arrival: Option<u32> = cols.get()?;
+                    let departure: Option<u32> = cols.get()?;
                     Ok(DestinationCall {
-                        stop_sequence: call.get(0)?,
+                        stop_sequence,
                         arrival: arrival
                             .or(departure)
                             .map(|seconds| row.service_day.at(seconds)),
-                        stop: map_stop_ref(call, 3)?,
+                        stop: cols.take()?,
                     })
                 },
             )
@@ -250,19 +251,20 @@ struct DepartureRow {
 
 impl DepartureRow {
     fn read(row: &Row<'_>, service_day: ServiceDay) -> rusqlite::Result<Self> {
+        let mut cols = Cols::new(row);
         Ok(Self {
-            trip_id: row.get(0)?,
-            stop_sequence: row.get(1)?,
-            arrival_seconds: row.get(2)?,
-            departure_at: service_day.at(row.get(3)?),
-            stop_headsign: row.get(4)?,
-            pickup: BoardingRule::from_gtfs(row.get(5)?),
-            drop_off: BoardingRule::from_gtfs(row.get(6)?),
-            trip: map_trip_summary(row, 7)?,
-            route_id: row.get(15)?,
-            first_sequence: row.get(16)?,
-            last_sequence: row.get(17)?,
-            stop: map_stop_ref(row, 18)?,
+            trip_id: cols.get()?,
+            stop_sequence: cols.get()?,
+            arrival_seconds: cols.get()?,
+            departure_at: service_day.at(cols.get()?),
+            stop_headsign: cols.get()?,
+            pickup: BoardingRule::from_gtfs(cols.get()?),
+            drop_off: BoardingRule::from_gtfs(cols.get()?),
+            trip: cols.take()?,
+            route_id: cols.get()?,
+            first_sequence: cols.get()?,
+            last_sequence: cols.get()?,
+            stop: cols.take()?,
             service_day,
         })
     }

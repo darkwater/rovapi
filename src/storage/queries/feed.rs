@@ -4,7 +4,7 @@ use jiff::{Timestamp, civil::Date};
 use rovapi_models::{Agency, FeedInfo, ScheduleMetadata};
 use rusqlite::OptionalExtension;
 
-use super::rows::map_agency;
+use super::rows::{Columns, read};
 use crate::gtfs::service_day;
 use crate::storage::{SqliteStore, StorageError};
 
@@ -56,10 +56,11 @@ impl SqliteStore {
     }
 
     pub fn agencies(&self) -> Result<Vec<Agency>, StorageError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT source_id, name, url, timezone, phone FROM agencies ORDER BY name",
-        )?;
-        let rows = statement.query_map([], map_agency)?;
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {} FROM agencies AS a ORDER BY a.name",
+            Agency::columns("a")
+        ))?;
+        let rows = statement.query_map([], read::<Agency>)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }

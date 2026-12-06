@@ -4,14 +4,14 @@ use std::collections::HashMap;
 
 use jiff::{Timestamp, civil::Date};
 use rovapi_models::{
-    BoardingRule, RouteSummary, StopCall, StopRef, TripDetails, TripShape, TripSummary,
+    BoardingRule, RouteSummary, Stop, StopCall, StopRef, TripDetails, TripShape, TripSummary,
 };
 use rusqlite::{OptionalExtension, params};
 
 use super::{
     Lookup, NotFound,
     routes::RouteCache,
-    rows::{STOP_COLUMNS, STOP_JOIN, map_stop, map_stop_ref, map_trip_summary},
+    rows::{Cols, Columns, read},
 };
 use crate::gtfs::service_day::{self, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
@@ -41,22 +41,23 @@ impl SqliteStore {
     ) -> Result<Option<TripDetails>, StorageError> {
         let Some((id, trip, route_id, pattern_id, shape_id, block_id, service_id)) = self
             .connection
-            .prepare_cached(
-                "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
-                        t.direction_id, t.wheelchair_accessible, t.bikes_allowed,
-                        t.route_id, t.pattern_id, sh.source_id, t.block_id, t.service_id
+            .prepare_cached(&format!(
+                "SELECT t.id, {}, t.route_id, t.pattern_id, sh.source_id, t.block_id,
+                        t.service_id
                  FROM trips AS t LEFT JOIN shapes AS sh ON sh.id = t.shape_id
                  WHERE t.source_id = ?1",
-            )?
+                TripSummary::columns("t"),
+            ))?
             .query_row([source_id], |row| {
+                let mut cols = Cols::new(row);
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    map_trip_summary(row, 1)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, Option<i64>>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                    row.get::<_, Option<String>>(12)?,
-                    row.get::<_, i64>(13)?,
+                    cols.get::<i64>()?,
+                    cols.take::<TripSummary>()?,
+                    cols.get::<i64>()?,
+                    cols.get::<Option<i64>>()?,
+                    cols.get::<Option<String>>()?,
+                    cols.get::<Option<String>>()?,
+                    cols.get::<i64>()?,
                 ))
             })
             .optional()?
@@ -72,30 +73,35 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut statement = self.connection.prepare_cached(&format!(
-            "SELECT {STOP_COLUMNS}, st.stop_sequence, st.arrival_seconds, st.departure_seconds,
+            "SELECT {columns}, st.stop_sequence, st.arrival_seconds, st.departure_seconds,
                     st.stop_headsign, st.pickup_type, st.drop_off_type, st.timepoint,
                     st.shape_dist_traveled
-             FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id {STOP_JOIN}
-             WHERE st.trip_id = ?1 ORDER BY st.stop_sequence"
+             FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id {joins}
+             WHERE st.trip_id = ?1 ORDER BY st.stop_sequence",
+            columns = Stop::columns("s"),
+            joins = Stop::joins("s"),
         ))?;
         let day = date.map(|date| ServiceDay::new(date, &timezone));
         let at = |seconds: Option<u32>| day.zip(seconds).map(|(day, seconds)| day.at(seconds));
         let calls = statement
             .query_map([id], |row| {
-                let arrival_seconds: Option<u32> = row.get(12)?;
-                let departure_seconds: Option<u32> = row.get(13)?;
+                let mut cols = Cols::new(row);
+                let stop = cols.take()?;
+                let stop_sequence = cols.get()?;
+                let arrival_seconds: Option<u32> = cols.get()?;
+                let departure_seconds: Option<u32> = cols.get()?;
                 Ok(StopCall {
-                    stop: map_stop(row)?,
-                    stop_sequence: row.get(11)?,
+                    stop,
+                    stop_sequence,
                     arrival: at(arrival_seconds),
                     departure: at(departure_seconds),
                     arrival_seconds,
                     departure_seconds,
-                    headsign: row.get(14)?,
-                    pickup: BoardingRule::from_gtfs(row.get(15)?),
-                    drop_off: BoardingRule::from_gtfs(row.get(16)?),
-                    timepoint: row.get::<_, Option<u8>>(17)? != Some(0),
-                    shape_distance: row.get(18)?,
+                    headsign: cols.get()?,
+                    pickup: BoardingRule::from_gtfs(cols.get()?),
+                    drop_off: BoardingRule::from_gtfs(cols.get()?),
+                    timepoint: cols.get::<Option<u8>>()? != Some(0),
+                    shape_distance: cols.get()?,
                     realtime: None,
                 })
             })?
@@ -157,25 +163,25 @@ impl SqliteStore {
         &self,
         runs: &[(String, Date)],
     ) -> Result<HashMap<(String, Date), ScheduledRun>, StorageError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
-                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed,
-                    t.route_id, t.last_sequence
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT t.id, {}, t.route_id, t.last_sequence
              FROM trips AS t
              JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = t.service_id
              WHERE t.realtime_id = ?1
              LIMIT 1",
-        )?;
+            TripSummary::columns("t"),
+        ))?;
         let mut routes = RouteCache::default();
         let mut found = HashMap::with_capacity(runs.len());
         for (realtime_id, date) in runs {
             let Some((id, trip, route_id, last_sequence)) = statement
                 .query_row(params![realtime_id, service_day::compact(*date)], |row| {
+                    let mut cols = Cols::new(row);
                     Ok((
-                        row.get::<_, i64>(0)?,
-                        map_trip_summary(row, 1)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, Option<u32>>(10)?,
+                        cols.get::<i64>()?,
+                        cols.take::<TripSummary>()?,
+                        cols.get::<i64>()?,
+                        cols.get::<Option<u32>>()?,
                     ))
                 })
                 .optional()?
@@ -216,26 +222,26 @@ impl SqliteStore {
     /// trips are left out.
     pub fn day_trips(&self, trips: &[(String, Date)]) -> Result<Vec<DayTrip>, StorageError> {
         let timezone = self.timezone()?;
-        let mut statement = self.connection.prepare_cached(
-            "SELECT t.id, t.source_id, t.realtime_id, t.headsign, t.short_name, t.long_name,
-                    t.direction_id, t.wheelchair_accessible, t.bikes_allowed,
-                    t.route_id, t.first_sequence, t.last_sequence,
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT t.id, {}, t.route_id, t.first_sequence, t.last_sequence,
                     t.first_departure, t.last_arrival
              FROM trips AS t WHERE t.source_id = ?1",
-        )?;
+            TripSummary::columns("t"),
+        ))?;
         let mut routes = RouteCache::default();
         let mut found = Vec::with_capacity(trips.len());
         for (source_id, date) in trips {
             let Some((id, trip, route_id, first, last, departure, arrival)) = statement
                 .query_row([source_id], |row| {
+                    let mut cols = Cols::new(row);
                     Ok((
-                        row.get::<_, i64>(0)?,
-                        map_trip_summary(row, 1)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, Option<u32>>(10)?,
-                        row.get::<_, Option<u32>>(11)?,
-                        row.get::<_, Option<u32>>(12)?,
-                        row.get::<_, Option<u32>>(13)?,
+                        cols.get::<i64>()?,
+                        cols.take::<TripSummary>()?,
+                        cols.get::<i64>()?,
+                        cols.get::<Option<u32>>()?,
+                        cols.get::<Option<u32>>()?,
+                        cols.get::<Option<u32>>()?,
+                        cols.get::<Option<u32>>()?,
                     ))
                 })
                 .optional()?
@@ -318,12 +324,12 @@ impl SqliteStore {
     ) -> Result<Option<StopRef>, StorageError> {
         Ok(self
             .connection
-            .prepare_cached(
-                "SELECT s.source_id, s.name, s.platform_code, s.town
-                 FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
+            .prepare_cached(&format!(
+                "SELECT {} FROM stop_times AS st JOIN stops AS s ON s.id = st.stop_id
                  WHERE st.trip_id = ?1 AND st.stop_sequence = ?2",
-            )?
-            .query_row(params![trip_id, stop_sequence], |row| map_stop_ref(row, 0))
+                StopRef::columns("s"),
+            ))?
+            .query_row(params![trip_id, stop_sequence], read::<StopRef>)
             .optional()?)
     }
 }
