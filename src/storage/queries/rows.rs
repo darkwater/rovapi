@@ -204,6 +204,20 @@ impl Columns for Agency {
     }
 }
 
+/// Rows ordered by a key, grouped into runs of equal keys.
+pub(super) fn group_consecutive<K: PartialEq, V>(
+    rows: impl IntoIterator<Item = (K, V)>,
+) -> Vec<(K, Vec<V>)> {
+    let mut groups: Vec<(K, Vec<V>)> = Vec::new();
+    for (key, value) in rows {
+        match groups.last_mut() {
+            Some((last, values)) if *last == key => values.push(value),
+            _ => groups.push((key, vec![value])),
+        }
+    }
+    groups
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -228,5 +242,14 @@ pub(super) mod tests {
         assert_width::<RouteSummary>("routes");
         assert_width::<TripSummary>("trips");
         assert_width::<Agency>("agencies");
+    }
+
+    #[test]
+    fn consecutive_rows_group_by_key() {
+        let groups = group_consecutive([(1, 'a'), (1, 'b'), (2, 'c'), (1, 'd')]);
+        assert_eq!(
+            groups,
+            [(1, vec!['a', 'b']), (2, vec!['c']), (1, vec!['d'])]
+        );
     }
 }

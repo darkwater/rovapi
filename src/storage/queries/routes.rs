@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, named_params, params};
 
 use super::{
     paging::{RouteTripsCursor, page},
-    rows::{Cols, Columns, read},
+    rows::{Cols, Columns, group_consecutive, read},
     trips::TripRun,
 };
 use crate::gtfs::service_day::{self, OperatingDay, ServiceDay};
@@ -50,7 +50,22 @@ impl SqliteStore {
     }
 
     pub fn route_details(&self, source_id: &str) -> Result<Option<RouteDetails>, StorageError> {
-        let Some((id, route, agency)) = self
+        let Some((id, route, agency)) = self.route_with_agency(source_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(RouteDetails {
+            route,
+            agency,
+            patterns: self.route_patterns(id)?,
+        }))
+    }
+
+    /// A route by source ID, with its internal ID and its operator.
+    fn route_with_agency(
+        &self,
+        source_id: &str,
+    ) -> Result<Option<(i64, Route, Option<Agency>)>, StorageError> {
+        Ok(self
             .connection
             .prepare_cached(&format!(
                 "SELECT r.id, {route}, r.description, r.url, {agency}
@@ -70,17 +85,17 @@ impl SqliteStore {
                 };
                 Ok((id, route, cols.take::<Option<Agency>>()?))
             })
-            .optional()?
-        else {
-            return Ok(None);
-        };
+            .optional()?)
+    }
 
+    /// A route's patterns, most trips first, with their stops.
+    fn route_patterns(&self, route_id: i64) -> Result<Vec<Pattern>, StorageError> {
         let mut statement = self.connection.prepare_cached(
             "SELECT id, direction_id, headsign, trip_count FROM patterns
              WHERE route_id = ?1 ORDER BY trip_count DESC, id",
         )?;
         let patterns = statement
-            .query_map([id], |row| {
+            .query_map([route_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<u8>>(1)?,
@@ -89,31 +104,39 @@ impl SqliteStore {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut stop_statement = self.connection.prepare_cached(&format!(
-            "SELECT {} FROM pattern_stops AS ps JOIN stops AS s ON s.id = ps.stop_id
-             WHERE ps.pattern_id = ?1 ORDER BY ps.position",
+        let mut stops = self.route_pattern_stops(route_id)?;
+        Ok(patterns
+            .into_iter()
+            .map(|(id, direction_id, headsign, trip_count)| Pattern {
+                id: id.to_string().into(),
+                direction_id,
+                headsign,
+                trip_count,
+                stops: stops.remove(&id).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// The stops of each of a route's patterns, in order, in one query.
+    fn route_pattern_stops(
+        &self,
+        route_id: i64,
+    ) -> Result<HashMap<i64, Vec<StopRef>>, StorageError> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT ps.pattern_id, {}
+             FROM patterns AS p
+             JOIN pattern_stops AS ps ON ps.pattern_id = p.id
+             JOIN stops AS s ON s.id = ps.stop_id
+             WHERE p.route_id = ?1 ORDER BY ps.pattern_id, ps.position",
             StopRef::columns("s"),
         ))?;
-        let patterns = patterns
-            .into_iter()
-            .map(|(id, direction_id, headsign, trip_count)| {
-                let stops = stop_statement
-                    .query_map([id], read::<StopRef>)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Pattern {
-                    id: id.to_string().into(),
-                    direction_id,
-                    headsign,
-                    trip_count,
-                    stops,
-                })
-            })
-            .collect::<Result<Vec<_>, StorageError>>()?;
-        Ok(Some(RouteDetails {
-            route,
-            agency,
-            patterns,
-        }))
+        let rows = statement
+            .query_map([route_id], |row| {
+                let mut cols = Cols::new(row);
+                Ok((cols.get::<i64>()?, cols.take::<StopRef>()?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(group_consecutive(rows).into_iter().collect())
     }
 
     pub fn route_trips(

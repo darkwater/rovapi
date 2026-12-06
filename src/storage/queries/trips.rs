@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{
     Lookup, NotFound,
-    rows::{Cols, Columns, read},
+    rows::{Cols, Columns, group_consecutive, read},
 };
 use crate::gtfs::service_day::{self, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
@@ -362,17 +362,16 @@ impl SqliteStore {
              WHERE t.source_id = ?1
              ORDER BY st.stop_sequence",
         )?;
-        let mut calls: Vec<(u32, Vec<String>)> = Vec::new();
-        let mut rows = statement.query(params![trip_source_id, data_owner])?;
-        while let Some(row) = rows.next()? {
-            let sequence: u32 = row.get(0)?;
-            let code: Option<String> = row.get(1)?;
-            match calls.last_mut() {
-                Some((last, codes)) if *last == sequence => codes.extend(code),
-                _ => calls.push((sequence, code.into_iter().collect())),
-            }
-        }
-        Ok(calls)
+        let rows = statement
+            .query_map(params![trip_source_id, data_owner], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        // A call at a stop without codes has one row, with no code.
+        Ok(group_consecutive(rows)
+            .into_iter()
+            .map(|(sequence, codes)| (sequence, codes.into_iter().flatten().collect()))
+            .collect())
     }
 }
 
