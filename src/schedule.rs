@@ -1,7 +1,7 @@
 use std::{
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
-    io::{BufReader, BufWriter, Read, Seek, Write},
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -10,18 +10,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     download::DownloadValidators,
+    fs_util::{sync_directory, write_json_atomic},
     gtfs::{GtfsArchive, ImportLimits},
     storage::{ImportSummary, SqliteStore, StorageError},
 };
 
 const ACTIVE_FILE: &str = "active.json";
-const ACTIVE_TEMP_FILE: &str = ".active.json.tmp";
 const LOCK_FILE: &str = ".rovapi.lock";
 /// Lock file name used by older releases; stale copies are removed by `prune`.
 const LEGACY_LOCK_FILE: &str = ".ovapi.lock";
 const MAX_ACTIVE_FILE_BYTES: u64 = 4 * 1024;
 const DOWNLOAD_STATE_FILE: &str = "static-feed.json";
-const DOWNLOAD_STATE_TEMP_FILE: &str = ".static-feed.json.tmp";
 const MAX_DOWNLOAD_STATE_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -353,22 +352,7 @@ impl DataDirectory {
     }
 
     fn write_download_state(&self, state: DownloadState) -> Result<(), ScheduleError> {
-        let state_directory = self.root.join("state");
-        let temporary_path = state_directory.join(DOWNLOAD_STATE_TEMP_FILE);
-        let final_path = state_directory.join(DOWNLOAD_STATE_FILE);
-        let temporary = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary_path)?;
-        let mut writer = BufWriter::new(temporary);
-        serde_json::to_writer(&mut writer, &state)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
-        fs::rename(temporary_path, final_path)?;
-        sync_directory(&state_directory)?;
+        write_json_atomic(&self.root.join("state").join(DOWNLOAD_STATE_FILE), &state)?;
         Ok(())
     }
 
@@ -457,21 +441,7 @@ impl DataDirectory {
             version: version.clone(),
             database: version.database_filename(),
         };
-        let temporary_path = self.root.join(ACTIVE_TEMP_FILE);
-        let active_path = self.root.join(ACTIVE_FILE);
-        let temporary = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary_path)?;
-        let mut writer = BufWriter::new(temporary);
-        serde_json::to_writer(&mut writer, &active)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
-        fs::rename(temporary_path, active_path)?;
-        sync_directory(&self.root)?;
+        write_json_atomic(&self.root.join(ACTIVE_FILE), &active)?;
         Ok(active)
     }
 
@@ -689,16 +659,6 @@ fn remove_staging_files(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<(), std::io::Error> {
-    File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
 impl fmt::Display for ScheduleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -774,7 +734,7 @@ impl From<StorageError> for ScheduleError {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Cursor,
+        io::{Cursor, Write},
         sync::atomic::{AtomicU64, Ordering},
     };
 

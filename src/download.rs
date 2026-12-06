@@ -1,7 +1,6 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use reqwest::{
@@ -48,17 +47,8 @@ pub enum DownloadError {
 
 impl FeedDownloader {
     pub fn new(max_bytes: u64) -> Result<Self, DownloadError> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            // No total timeout: slow links are fine as long as bytes keep
-            // arriving. The size limit bounds the overall transfer.
-            .read_timeout(Duration::from_secs(60))
-            .user_agent(concat!(
-                "rovapi/",
-                env!("CARGO_PKG_VERSION"),
-                " (+https://github.com/darkwater/rovapi)"
-            ))
-            .build()?;
+        // The size limit bounds the overall transfer; see `http_client`.
+        let client = crate::http::http_client()?;
         Ok(Self { client, max_bytes })
     }
 
@@ -74,11 +64,10 @@ impl FeedDownloader {
             .await;
         match result {
             Ok(DownloadOutcome::Downloaded(downloaded)) => {
-                if let Err(error) = fs::rename(&temporary, destination).await {
+                if let Err(error) = install_download(&temporary, destination).await {
                     let _ = fs::remove_file(&temporary).await;
                     return Err(error.into());
                 }
-                sync_parent_directory(destination).await?;
                 Ok(DownloadOutcome::Downloaded(downloaded))
             }
             Ok(DownloadOutcome::NotModified) => {
@@ -150,21 +139,12 @@ impl FeedDownloader {
     }
 }
 
-#[cfg(unix)]
-async fn sync_parent_directory(path: &Path) -> Result<(), DownloadError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("download destination has no parent directory"))?
-        .to_owned();
-    tokio::task::spawn_blocking(move || std::fs::File::open(parent)?.sync_all())
+/// Moves a completed download into place durably.
+async fn install_download(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    let (temporary, destination) = (temporary.to_owned(), destination.to_owned());
+    tokio::task::spawn_blocking(move || crate::fs_util::rename_durably(&temporary, &destination))
         .await
-        .map_err(std::io::Error::other)??;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-async fn sync_parent_directory(_path: &Path) -> Result<(), DownloadError> {
-    Ok(())
+        .map_err(std::io::Error::other)?
 }
 
 async fn write_limited(
