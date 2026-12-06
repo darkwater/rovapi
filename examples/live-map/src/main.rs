@@ -95,7 +95,7 @@ struct MapView {
 struct LiveMap {
     url: String,
     /// The HTTP API next to the live stream, for details.
-    api: String,
+    api: api::Client,
     tiles: HttpTiles,
     memory: MapMemory,
     connection: Connection,
@@ -125,7 +125,7 @@ impl LiveMap {
             memory.center_at(lat_lon(view.latitude, view.longitude));
         }
         Self {
-            api: http_base(&url),
+            api: api::Client::beside_stream(&url),
             url,
             tiles: HttpTiles::new(basemap::DarkMatter, context.clone()),
             memory,
@@ -268,23 +268,6 @@ impl LiveMap {
     }
 }
 
-/// The HTTP API serving the live stream at `url`: the same host, without
-/// the stream's path.
-fn http_base(url: &str) -> String {
-    let url = url
-        .strip_prefix("wss://")
-        .map(|rest| format!("https://{rest}"))
-        .or_else(|| {
-            url.strip_prefix("ws://")
-                .map(|rest| format!("http://{rest}"))
-        })
-        .unwrap_or_else(|| url.to_owned());
-    url.strip_suffix("/vehicles/live")
-        .unwrap_or(&url)
-        .trim_end_matches('/')
-        .to_owned()
-}
-
 /// The area the map shows.
 fn viewport(projector: &Projector) -> Bounds {
     let rect = projector.map_rect();
@@ -336,7 +319,7 @@ impl eframe::App for LiveMap {
         let portrait = ui.available_height() > ui.available_width();
         let times = self.tracks.settings.times;
         if let Some(selection) = &mut self.selection {
-            selection.refresh(&context, &self.api, now);
+            selection.refresh(&context, &self.api, &self.shapes, now);
             selection.remember(self.tracks.latest(&selection.id));
             let panel = if portrait {
                 egui::Panel::bottom("vehicle")
@@ -364,18 +347,7 @@ impl eframe::App for LiveMap {
         }
 
         // The route of the selected vehicle's trip, once known.
-        let shape = self
-            .selection
-            .as_ref()
-            .and_then(Selection::trip_id)
-            .and_then(|trip| {
-                let url = format!(
-                    "{}/trips/{}/shape",
-                    self.api,
-                    rovapi_models::encode_path_segment(trip.as_str())
-                );
-                self.shapes.get(&context, &url, now)
-            });
+        let shape = self.selection.as_ref().and_then(Selection::shape);
         let trip = self.selection.as_ref().and_then(Selection::trip);
         // Remembered, so the route keeps its colour with the vehicle out of
         // view.
@@ -444,7 +416,7 @@ impl eframe::App for LiveMap {
         }
         self.follow(&context, viewport, now);
         if let Some(tap) = tap {
-            selection::apply_tap(&mut self.selection, tap);
+            selection::apply_tap(&mut self.selection, tap, &self.api);
         }
 
         let before = self.tracks.settings.clone();
@@ -525,21 +497,4 @@ fn main() {
             log::error!("failed to start: {error:?}");
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_http_api_sits_beside_the_stream() {
-        assert_eq!(
-            http_base("wss://rovapi.dark.red/vehicles/live"),
-            "https://rovapi.dark.red"
-        );
-        assert_eq!(
-            http_base("ws://127.0.0.1:3000/vehicles/live"),
-            "http://127.0.0.1:3000"
-        );
-    }
 }

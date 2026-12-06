@@ -1,16 +1,16 @@
 //! The selected vehicle: its details, fetched from the API, and the panel
 //! that shows them.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
 use rovapi_models::{
-    CallStatus, Date, LivePosition, StopCall, TripDetails, TripId, Vehicle, VehicleActivity,
-    VehicleDay, VehicleId,
+    CallStatus, Date, LivePosition, StopCall, TripDetails, TripId, TripShape, Vehicle,
+    VehicleActivity, VehicleDay, VehicleId,
 };
 
 use crate::{
-    api,
+    api::{self, Remote},
     look::{self, VehicleLook},
     times,
 };
@@ -22,23 +22,37 @@ pub struct Selection {
     pub id: VehicleId,
     /// The vehicle as last seen on the map, kept while it is out of view.
     live: Option<LivePosition>,
-    details: Arc<Mutex<Details>>,
-    fetched_at: f64,
-    /// Its trip with live times per stop, and which trip was last asked for.
-    trip: Arc<Mutex<Option<Arc<TripDetails>>>>,
+    details: Remote<Vehicle>,
     /// The trips it ran and those planned for it.
-    day: Arc<Mutex<Option<VehicleDay>>>,
-    trip_fetched: Option<(TripId, f64)>,
-    /// The trip whose stop list has been scrolled to where the vehicle is.
-    scrolled: Option<TripId>,
+    day: Remote<VehicleDay>,
+    /// The scheduled trip it is on, once its details tell.
+    trip: Option<SelectedTrip>,
     /// Whether the map keeps the vehicle in its centre; until panned by hand.
     pub following: bool,
 }
 
-enum Details {
-    Loading,
-    Loaded(Box<Vehicle>),
-    Failed(String),
+/// The trip the selected vehicle is on, replaced as a whole when the
+/// vehicle moves on to another, so nothing of the last one lingers.
+struct SelectedTrip {
+    id: TripId,
+    date: Date,
+    /// Its stops, with live times.
+    details: Remote<TripDetails>,
+    shape: Option<Arc<TripShape>>,
+    /// Whether its stop list has been scrolled to where the vehicle is.
+    scrolled: bool,
+}
+
+impl SelectedTrip {
+    fn new(api: &api::Client, id: TripId, date: Date) -> Self {
+        Self {
+            details: Remote::new(api.trip(&id, date), REFRESH_SECONDS),
+            id,
+            date,
+            shape: None,
+            scrolled: false,
+        }
+    }
 }
 
 /// A tap on the map: near a vehicle, or away from all of them.
@@ -49,27 +63,24 @@ pub enum Tap {
 
 /// Selects a tapped vehicle, or follows it again when it was selected
 /// already; a tap away from vehicles clears the selection.
-pub fn apply_tap(selection: &mut Option<Selection>, tap: Tap) {
+pub fn apply_tap(selection: &mut Option<Selection>, tap: Tap, api: &api::Client) {
     match tap {
         Tap::Vehicle(id) => match selection {
             Some(selected) if selected.id == id => selected.following = true,
-            _ => *selection = Some(Selection::new(id)),
+            _ => *selection = Some(Selection::new(id, api)),
         },
         Tap::Empty => *selection = None,
     }
 }
 
 impl Selection {
-    pub fn new(id: VehicleId) -> Self {
+    pub fn new(id: VehicleId, api: &api::Client) -> Self {
         Self {
+            details: Remote::new(api.vehicle(&id), REFRESH_SECONDS),
+            day: Remote::new(api.vehicle_trips(&id), REFRESH_SECONDS),
             id,
             live: None,
-            details: Arc::new(Mutex::new(Details::Loading)),
-            fetched_at: f64::NEG_INFINITY,
-            trip: Arc::new(Mutex::new(None)),
-            day: Arc::new(Mutex::new(None)),
-            trip_fetched: None,
-            scrolled: None,
+            trip: None,
             following: true,
         }
     }
@@ -86,86 +97,42 @@ impl Selection {
         self.live.as_ref()
     }
 
-    /// Fetches the vehicle's details and its trip's when they are due,
-    /// keeping the last ones shown meanwhile.
-    pub fn refresh(&mut self, context: &egui::Context, api: &str, now: f64) {
-        if now - self.fetched_at >= REFRESH_SECONDS {
-            self.fetched_at = now;
-            let details = Arc::clone(&self.details);
-            let url = format!(
-                "{api}/vehicles/{}",
-                rovapi_models::encode_path_segment(self.id.as_str())
-            );
-            api::fetch_json::<Vehicle>(context, url, move |result| {
-                let fetched = match result {
-                    Ok(vehicle) => Details::Loaded(Box::new(vehicle)),
-                    Err(error) => Details::Failed(error),
-                };
-                let mut details = details.lock().unwrap_or_else(PoisonError::into_inner);
-                // A failed refresh keeps what was already shown.
-                if matches!(fetched, Details::Loaded(_)) || !matches!(*details, Details::Loaded(_))
-                {
-                    *details = fetched;
-                }
-            });
-            let day = Arc::clone(&self.day);
-            let url = format!(
-                "{api}/vehicles/{}/trips",
-                rovapi_models::encode_path_segment(self.id.as_str())
-            );
-            api::fetch_json::<VehicleDay>(context, url, move |result| {
-                if let Ok(fetched) = result {
-                    *day.lock().unwrap_or_else(PoisonError::into_inner) = Some(fetched);
-                }
-            });
+    /// Fetches the vehicle's details, its day and its trip's when they are
+    /// due, keeping the last ones shown meanwhile. The trip is fetched
+    /// right away once known (or changed), its shape once.
+    pub fn refresh(
+        &mut self,
+        context: &egui::Context,
+        api: &api::Client,
+        shapes: &api::Cache<TripShape>,
+        now: f64,
+    ) {
+        self.details.poll(context, now);
+        self.day.poll(context, now);
+        let current = self.details.value().and_then(|vehicle| {
+            let trip = vehicle.trip.as_ref()?;
+            Some((trip.trip.as_ref()?.id.clone(), trip.service_date))
+        });
+        let known = self.trip.as_ref().map(|trip| (&trip.id, trip.date));
+        if current.as_ref().map(|(id, date)| (id, *date)) != known {
+            self.trip = current.map(|(id, date)| SelectedTrip::new(api, id, date));
         }
-        // The trip right away once known (or changed), then along with the
-        // vehicle.
-        if let Some((trip, date)) = self.current_trip()
-            && self
-                .trip_fetched
-                .as_ref()
-                .is_none_or(|(fetched, at)| *fetched != trip || now - at >= REFRESH_SECONDS)
-        {
-            let shared = Arc::clone(&self.trip);
-            let url = format!(
-                "{api}/trips/{}?date={date}",
-                rovapi_models::encode_path_segment(trip.as_str())
-            );
-            self.trip_fetched = Some((trip, now));
-            api::fetch_json::<TripDetails>(context, url, move |result| match result {
-                Ok(details) => {
-                    *shared.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(Arc::new(details));
-                }
-                Err(error) => log::warn!("could not fetch the trip: {error}"),
-            });
+        if let Some(trip) = &mut self.trip {
+            trip.details.poll(context, now);
+            if trip.shape.is_none() {
+                trip.shape = shapes.get(context, &api.shape(&trip.id), now);
+            }
         }
-        context.request_repaint_after_secs((self.fetched_at + REFRESH_SECONDS - now) as f32);
-    }
-
-    /// The scheduled trip the vehicle is on and its service date, once its
-    /// details are in.
-    fn current_trip(&self) -> Option<(TripId, Date)> {
-        let details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
-        let Details::Loaded(vehicle) = &*details else {
-            return None;
-        };
-        let trip = vehicle.trip.as_ref()?;
-        Some((trip.trip.as_ref()?.id.clone(), trip.service_date))
-    }
-
-    pub fn trip_id(&self) -> Option<TripId> {
-        self.current_trip().map(|(trip, _)| trip)
     }
 
     /// The current trip's stops and live times, once fetched.
     pub fn trip(&self) -> Option<Arc<TripDetails>> {
-        let current = self.trip_id()?;
-        let trip = self.trip.lock().unwrap_or_else(PoisonError::into_inner);
-        trip.as_ref()
-            .filter(|trip| trip.trip.id == current)
-            .map(Arc::clone)
+        self.trip.as_ref()?.details.value()
+    }
+
+    /// The current trip's route, once fetched.
+    pub fn shape(&self) -> Option<Arc<TripShape>> {
+        self.trip.as_ref()?.shape.clone()
     }
 
     /// The panel's contents, times with seconds or not. Returns false when
@@ -202,46 +169,44 @@ impl Selection {
             },
         );
 
-        {
-            let details = self.details.lock().unwrap_or_else(PoisonError::into_inner);
-            match &*details {
-                Details::Loading => {
-                    ui.spinner();
+        // A failed refresh keeps what was already shown.
+        match (self.details.value(), self.details.error()) {
+            (Some(vehicle), _) => {
+                if let Some(destination) = vehicle
+                    .trip
+                    .as_ref()
+                    .and_then(|trip| trip.destination.as_ref())
+                {
+                    let name = place_name(
+                        ui,
+                        &format!("to {}", destination.name),
+                        destination.town.as_deref(),
+                        |text| text.size(16.0),
+                    );
+                    ui.add(egui::Label::new(name).truncate());
                 }
-                Details::Failed(error) => {
-                    ui.label(format!("Could not load details: {error}"));
-                }
-                Details::Loaded(vehicle) => {
-                    if let Some(destination) = vehicle
-                        .trip
-                        .as_ref()
-                        .and_then(|trip| trip.destination.as_ref())
-                    {
-                        let name = place_name(
-                            ui,
-                            &format!("to {}", destination.name),
-                            destination.town.as_deref(),
-                            |text| text.size(16.0),
-                        );
-                        ui.add(egui::Label::new(name).truncate());
-                    }
-                    ui.add_space(6.0);
-                    rows(ui, vehicle);
-                }
+                ui.add_space(6.0);
+                rows(ui, &vehicle);
+            }
+            (None, Some(error)) => {
+                ui.label(format!("Could not load details: {error}"));
+            }
+            (None, None) => {
+                ui.spinner();
             }
         }
 
-        if let Some(trip) = self.trip() {
+        if let Some(trip) = &mut self.trip
+            && let Some(details) = trip.details.value()
+        {
             ui.separator();
-            let scroll = self.scrolled.as_ref() != Some(&trip.trip.id);
-            stops(ui, &trip, scroll, times);
-            self.scrolled = Some(trip.trip.id.clone());
+            stops(ui, &details, !trip.scrolled, times);
+            trip.scrolled = true;
         }
-        let day = self.day.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(day) = day.as_ref().filter(|day| day.trips.len() > 1) {
+        if let Some(day) = self.day.value().filter(|day| day.trips.len() > 1) {
             ui.separator();
             let line = self.live.as_ref().and_then(|live| live.line.as_deref());
-            day_trips(ui, day, line, times);
+            day_trips(ui, &day, line, times);
         }
         open
     }
@@ -512,7 +477,8 @@ mod tests {
     #[test]
     fn the_header_is_one_line_high_in_a_scrolling_panel() {
         let context = egui::Context::default();
-        let mut selection = Selection::new(VehicleId::from("QBUZZ:7468".to_owned()));
+        let api = api::Client::beside_stream("ws://127.0.0.1/vehicles/live");
+        let mut selection = Selection::new(VehicleId::from("QBUZZ:7468".to_owned()), &api);
         let mut height = 0.0;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(

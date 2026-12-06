@@ -1,15 +1,69 @@
-//! Talking to the HTTP API: fetching JSON, and keeping what does not change.
+//! Talking to the HTTP API: where things are, fetching JSON, keeping it
+//! fresh, and keeping what does not change.
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use eframe::egui;
+use rovapi_models::{Date, TripId, VehicleId, encode_path_segment};
 use serde::de::DeserializeOwned;
 
 /// Seconds before a failed fetch is tried again.
 const RETRY_SECONDS: f64 = 30.0;
+
+/// Where the HTTP API's resources are.
+pub struct Client {
+    base: String,
+}
+
+impl Client {
+    /// The HTTP API serving the live stream at `url`: the same host,
+    /// without the stream's path.
+    pub fn beside_stream(url: &str) -> Self {
+        let url = url
+            .strip_prefix("wss://")
+            .map(|rest| format!("https://{rest}"))
+            .or_else(|| {
+                url.strip_prefix("ws://")
+                    .map(|rest| format!("http://{rest}"))
+            })
+            .unwrap_or_else(|| url.to_owned());
+        let base = url
+            .strip_suffix("/vehicles/live")
+            .unwrap_or(&url)
+            .trim_end_matches('/')
+            .to_owned();
+        Self { base }
+    }
+
+    pub fn vehicle(&self, id: &VehicleId) -> String {
+        format!(
+            "{}/vehicles/{}",
+            self.base,
+            encode_path_segment(id.as_str())
+        )
+    }
+
+    /// The trips the vehicle ran and those planned for it.
+    pub fn vehicle_trips(&self, id: &VehicleId) -> String {
+        format!("{}/trips", self.vehicle(id))
+    }
+
+    /// The trip with its stops, and live times on `date`.
+    pub fn trip(&self, id: &TripId, date: Date) -> String {
+        format!("{}?date={date}", self.trip_path(id))
+    }
+
+    pub fn shape(&self, id: &TripId) -> String {
+        format!("{}/shape", self.trip_path(id))
+    }
+
+    fn trip_path(&self, id: &TripId) -> String {
+        format!("{}/trips/{}", self.base, encode_path_segment(id.as_str()))
+    }
+}
 
 /// Fetches `url` and decodes its JSON, then calls `done` (on another
 /// thread natively) and wakes the UI.
@@ -29,6 +83,95 @@ pub fn fetch_json<T: DeserializeOwned>(
         });
         context.request_repaint();
     });
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A value at one URL that changes, such as a vehicle's details: fetched
+/// when first polled and again every so often, the last one kept through
+/// failed refreshes.
+pub struct Remote<T> {
+    url: String,
+    /// Seconds between fetches, on the UI's clock.
+    every: f64,
+    requested_at: f64,
+    /// Requests sent, numbering them.
+    sent: u64,
+    shared: Arc<Mutex<Received<T>>>,
+}
+
+struct Received<T> {
+    value: Option<Arc<T>>,
+    /// Why the latest fetch failed, if it did.
+    error: Option<String>,
+    /// The request the latest answer was for: answers to older ones that
+    /// arrive late are dropped.
+    answered: u64,
+}
+
+impl<T: DeserializeOwned + Send + Sync + 'static> Remote<T> {
+    pub fn new(url: String, every: f64) -> Self {
+        Self {
+            url,
+            every,
+            requested_at: f64::NEG_INFINITY,
+            sent: 0,
+            shared: Arc::new(Mutex::new(Received {
+                value: None,
+                error: None,
+                answered: 0,
+            })),
+        }
+    }
+
+    /// Fetches the value when it is due, and wakes the UI when it next
+    /// will be. `now` is the UI's clock.
+    pub fn poll(&mut self, context: &egui::Context, now: f64) {
+        if now - self.requested_at >= self.every {
+            self.requested_at = now;
+            self.sent += 1;
+            let request = self.sent;
+            let shared = Arc::clone(&self.shared);
+            let url = self.url.clone();
+            fetch_json::<T>(context, self.url.clone(), move |result| {
+                if let Err(error) = &result {
+                    log::warn!("could not fetch {url}: {error}");
+                }
+                lock(&shared).receive(request, result);
+            });
+        }
+        context.request_repaint_after_secs((self.requested_at + self.every - now) as f32);
+    }
+
+    /// The latest value received, if any.
+    pub fn value(&self) -> Option<Arc<T>> {
+        lock(&self.shared).value.clone()
+    }
+
+    /// Why the latest fetch failed, if it did.
+    pub fn error(&self) -> Option<String> {
+        lock(&self.shared).error.clone()
+    }
+}
+
+impl<T> Received<T> {
+    /// Takes in the answer to request number `request`, unless a later
+    /// request was answered already. A failure keeps the last value.
+    fn receive(&mut self, request: u64, result: Result<T, String>) {
+        if request < self.answered {
+            return;
+        }
+        self.answered = request;
+        match result {
+            Ok(value) => {
+                self.value = Some(Arc::new(value));
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
 }
 
 /// Values that never change for a URL, such as a trip's shape: each is
@@ -65,7 +208,7 @@ impl<V: DeserializeOwned + Send + Sync + 'static> Cache<V> {
     /// The value at `url` if it has arrived; asks for it otherwise. `now`
     /// is the UI's clock, for retrying failures.
     pub fn get(&self, context: &egui::Context, url: &str, now: f64) -> Option<Arc<V>> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = lock(&self.inner);
         match inner.entries.get(url) {
             Some(Entry::Ready(value)) => return Some(Arc::clone(value)),
             Some(Entry::Loading) => return None,
@@ -86,7 +229,7 @@ impl<V: DeserializeOwned + Send + Sync + 'static> Cache<V> {
         let shared = Arc::clone(&self.inner);
         let key = url.to_owned();
         fetch_json::<V>(context, url.to_owned(), move |result| {
-            let mut inner = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut inner = lock(&shared);
             // Dropped meanwhile: not wanted any more.
             if let Some(entry) = inner.entries.get_mut(&key) {
                 *entry = match result {
@@ -99,5 +242,56 @@ impl<V: DeserializeOwned + Send + Sync + 'static> Cache<V> {
             }
         });
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_http_api_sits_beside_the_stream() {
+        let client = Client::beside_stream("wss://rovapi.dark.red/vehicles/live");
+        assert_eq!(client.base, "https://rovapi.dark.red");
+        let client = Client::beside_stream("ws://127.0.0.1:3000/vehicles/live");
+        assert_eq!(client.base, "http://127.0.0.1:3000");
+    }
+
+    #[test]
+    fn late_answers_are_dropped_and_failures_keep_the_value() {
+        let mut received = Received {
+            value: None,
+            error: None,
+            answered: 0,
+        };
+        received.receive(2, Ok("newer"));
+        received.receive(1, Ok("older"));
+        assert_eq!(received.value.as_deref(), Some(&"newer"));
+        received.receive(3, Err("down".to_owned()));
+        assert_eq!(received.value.as_deref(), Some(&"newer"));
+        assert_eq!(received.error.as_deref(), Some("down"));
+        received.receive(4, Ok("newest"));
+        assert_eq!(
+            (received.value.as_deref(), received.error),
+            (Some(&"newest"), None)
+        );
+    }
+
+    #[test]
+    fn urls_name_resources_by_their_ids() {
+        let client = Client::beside_stream("ws://host/vehicles/live");
+        let vehicle = VehicleId::new("GVB:2090");
+        assert_eq!(client.vehicle(&vehicle), "http://host/vehicles/GVB:2090");
+        assert_eq!(
+            client.vehicle_trips(&vehicle),
+            "http://host/vehicles/GVB:2090/trips"
+        );
+        let trip = TripId::new("a/b");
+        let date = Date::constant(2026, 12, 6);
+        assert_eq!(
+            client.trip(&trip, date),
+            "http://host/trips/a%2Fb?date=2026-12-06"
+        );
+        assert_eq!(client.shape(&trip), "http://host/trips/a%2Fb/shape");
     }
 }
