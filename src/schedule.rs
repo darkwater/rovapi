@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use crate::{
     download::DownloadValidators,
@@ -37,6 +37,12 @@ struct DownloadState {
     /// publishes different content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failed_sha256: Option<String>,
+}
+
+impl DownloadState {
+    fn has_import_format(&self, import_format: &str) -> bool {
+        self.import_format.as_deref() == Some(import_format)
+    }
 }
 
 /// What `DataDirectory::prune` removed.
@@ -107,6 +113,7 @@ pub enum ScheduleError {
     Metadata(serde_json::Error),
     MissingDatabase(PathBuf),
     Storage(StorageError),
+    VersionExists(ScheduleVersion),
 }
 
 impl DataDirectory {
@@ -180,23 +187,10 @@ impl DataDirectory {
     }
 
     pub fn download_validators(&self, url: &str) -> Result<DownloadValidators, ScheduleError> {
-        let Some(state) = self.read_download_state()? else {
+        let Some(state) = self.download_state_for(url)? else {
             return Ok(DownloadValidators::default());
         };
-        if state.url != url {
-            return Ok(DownloadValidators::default());
-        }
-        if state.content_sha256.is_some() {
-            let Some(version) = &state.schedule_version else {
-                return Ok(DownloadValidators::default());
-            };
-            if !self.snapshot_path(version).is_file() && !self.database_path(version).is_file() {
-                // A validator is only useful while the representation it refers
-                // to remains available locally. Otherwise force a full response.
-                return Ok(DownloadValidators::default());
-            }
-        }
-        Ok(state.validators)
+        Ok(self.usable_validators(state))
     }
 
     /// Returns validators only when they are tied to locally usable content.
@@ -205,17 +199,29 @@ impl DataDirectory {
         url: &str,
         import_format: &str,
     ) -> Result<DownloadValidators, ScheduleError> {
-        let Some(state) = self.read_download_state()? else {
+        let Some(state) = self.download_state_for(url)? else {
             return Ok(DownloadValidators::default());
         };
-        if state.url != url
-            || state.content_sha256.is_none()
+        if state.content_sha256.is_none()
             || state.schedule_version.is_none()
-            || state.import_format.as_deref() != Some(import_format)
+            || !state.has_import_format(import_format)
         {
             return Ok(DownloadValidators::default());
         }
-        self.download_validators(url)
+        Ok(self.usable_validators(state))
+    }
+
+    /// A validator is only useful while the representation it refers to
+    /// remains available locally. Otherwise force a full response.
+    fn usable_validators(&self, state: DownloadState) -> DownloadValidators {
+        let available = state
+            .schedule_version
+            .as_ref()
+            .is_some_and(|version| self.is_available_locally(version));
+        if state.content_sha256.is_some() && !available {
+            return DownloadValidators::default();
+        }
+        state.validators
     }
 
     pub fn cached_download(
@@ -223,20 +229,25 @@ impl DataDirectory {
         url: &str,
         import_format: &str,
     ) -> Result<Option<(ScheduleVersion, PathBuf)>, ScheduleError> {
-        let Some(state) = self.read_download_state()? else {
+        let Some(state) = self.download_state_for(url)? else {
             return Ok(None);
         };
-        if state.url != url || state.import_format.as_deref() != Some(import_format) {
+        if !state.has_import_format(import_format) {
             return Ok(None);
         }
         let Some(version) = state.schedule_version else {
             return Ok(None);
         };
         let snapshot = self.snapshot_path(&version);
-        Ok(
-            (snapshot.is_file() || self.database_path(&version).is_file())
-                .then_some((version, snapshot)),
-        )
+        Ok(self
+            .is_available_locally(&version)
+            .then_some((version, snapshot)))
+    }
+
+    /// Whether `version` can be served without downloading it again: its
+    /// snapshot or its database is still here.
+    fn is_available_locally(&self, version: &ScheduleVersion) -> bool {
+        self.snapshot_path(version).is_file() || self.database_path(version).is_file()
     }
 
     /// After an import-format change, renames the last downloaded snapshot to
@@ -248,10 +259,10 @@ impl DataDirectory {
         import_format: &str,
         version_for: impl FnOnce(&str) -> Result<ScheduleVersion, ScheduleError>,
     ) -> Result<Option<ScheduleVersion>, ScheduleError> {
-        let Some(state) = self.read_download_state()? else {
+        let Some(state) = self.download_state_for(url)? else {
             return Ok(None);
         };
-        if state.url != url || state.import_format.as_deref() == Some(import_format) {
+        if state.has_import_format(import_format) {
             return Ok(None);
         }
         let (Some(sha256), Some(old_version)) = (state.content_sha256, state.schedule_version)
@@ -271,21 +282,16 @@ impl DataDirectory {
     }
 
     fn read_download_state(&self) -> Result<Option<DownloadState>, ScheduleError> {
-        let path = self.root.join("state").join(DOWNLOAD_STATE_FILE);
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if file.metadata()?.len() > MAX_DOWNLOAD_STATE_BYTES {
-            return Err(ScheduleError::InvalidDownloadState(
-                "feed download state is too large",
-            ));
-        }
-        let state: DownloadState = serde_json::from_reader(BufReader::new(file))?;
-        Ok(Some(state))
+        read_json_bounded(
+            &self.root.join("state").join(DOWNLOAD_STATE_FILE),
+            MAX_DOWNLOAD_STATE_BYTES,
+            ScheduleError::InvalidDownloadState("feed download state is too large"),
+        )
+    }
+
+    /// The download state, if it is about the feed at `url`.
+    fn download_state_for(&self, url: &str) -> Result<Option<DownloadState>, ScheduleError> {
+        Ok(self.read_download_state()?.filter(|state| state.url == url))
     }
 
     pub fn save_download_validators(
@@ -331,12 +337,9 @@ impl DataDirectory {
     /// Records that importing the content currently referenced by the download
     /// state failed, so identical content is not re-imported on every poll.
     pub fn mark_import_failed(&self, url: &str) -> Result<(), ScheduleError> {
-        let Some(mut state) = self.read_download_state()? else {
+        let Some(mut state) = self.download_state_for(url)? else {
             return Ok(());
         };
-        if state.url != url {
-            return Ok(());
-        }
         state.failed_sha256 = state.content_sha256.clone();
         self.write_download_state(state)
     }
@@ -344,10 +347,8 @@ impl DataDirectory {
     /// True when the content the download state refers to already failed to
     /// import.
     pub fn import_failed(&self, url: &str) -> Result<bool, ScheduleError> {
-        Ok(self.read_download_state()?.is_some_and(|state| {
-            state.url == url
-                && state.content_sha256.is_some()
-                && state.failed_sha256 == state.content_sha256
+        Ok(self.download_state_for(url)?.is_some_and(|state| {
+            state.content_sha256.is_some() && state.failed_sha256 == state.content_sha256
         }))
     }
 
@@ -379,9 +380,7 @@ impl DataDirectory {
         limits: ImportLimits,
     ) -> Result<ImportSummary, ScheduleError> {
         if self.database_path(version).exists() {
-            return Err(ScheduleError::InvalidActiveFile(
-                "schedule version already exists",
-            ));
+            return Err(ScheduleError::VersionExists(version.clone()));
         }
 
         let staging = self.staging_path(version);
@@ -420,9 +419,7 @@ impl DataDirectory {
         }
         let database = self.database_path(version);
         if database.exists() {
-            return Err(ScheduleError::InvalidActiveFile(
-                "schedule version already exists",
-            ));
+            return Err(ScheduleError::VersionExists(version.clone()));
         }
         fs::rename(&staging, &database)?;
         sync_directory(&self.schedules)?;
@@ -446,18 +443,14 @@ impl DataDirectory {
     }
 
     pub fn active(&self) -> Result<Option<ActiveSchedule>, ScheduleError> {
-        let path = self.root.join(ACTIVE_FILE);
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(active) = read_json_bounded::<ActiveSchedule>(
+            &self.root.join(ACTIVE_FILE),
+            MAX_ACTIVE_FILE_BYTES,
+            ScheduleError::InvalidActiveFile("active metadata is too large"),
+        )?
+        else {
+            return Ok(None);
         };
-        if file.metadata()?.len() > MAX_ACTIVE_FILE_BYTES {
-            return Err(ScheduleError::InvalidActiveFile(
-                "active metadata is too large",
-            ));
-        }
-        let active: ActiveSchedule = serde_json::from_reader(BufReader::new(file))?;
         let expected = active.version.database_filename();
         if active.database != expected {
             return Err(ScheduleError::InvalidActiveFile(
@@ -473,10 +466,21 @@ impl DataDirectory {
     }
 
     pub fn installed_versions(&self) -> Result<Vec<ScheduleVersion>, ScheduleError> {
-        let mut versions = Vec::new();
+        let mut versions: Vec<_> = self
+            .scan_schedules()?
+            .databases
+            .into_iter()
+            .map(|(version, _)| version)
+            .collect();
+        versions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        Ok(versions)
+    }
+
+    fn scan_schedules(&self) -> Result<ScheduleFiles, ScheduleError> {
+        let mut files = ScheduleFiles::default();
         let entries = match fs::read_dir(&self.schedules) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(versions),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
@@ -484,19 +488,28 @@ impl DataDirectory {
             if !entry.file_type()?.is_file() {
                 continue;
             }
-            let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Some(value) = filename.strip_suffix(".sqlite") else {
-                continue;
-            };
-            if let Ok(version) = ScheduleVersion::parse(value.to_owned()) {
-                versions.push(version);
+            if name.starts_with('.') && name.contains(".sqlite.building") {
+                files.staging.push(entry.path());
+            } else if let Some(value) = name.strip_suffix(".sqlite")
+                && let Ok(version) = ScheduleVersion::parse(value)
+            {
+                files.databases.push((version, entry.path()));
             }
         }
-        versions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-        Ok(versions)
+        Ok(files)
     }
+}
+
+/// What the schedules directory holds.
+#[derive(Default)]
+struct ScheduleFiles {
+    /// Installed databases, by version.
+    databases: Vec<(ScheduleVersion, PathBuf)>,
+    /// Staging databases and their sidecars, left by interrupted imports.
+    staging: Vec<PathBuf>,
 }
 
 impl DataDirectory {
@@ -518,24 +531,11 @@ impl DataDirectory {
         let mut report = PruneReport::default();
 
         // Schedule databases.
+        let schedules = self.scan_schedules()?;
         let mut others = Vec::new();
-        let mut orphans = Vec::new();
-        for entry in fs::read_dir(&self.schedules)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if name.starts_with('.') && name.contains(".sqlite.building") {
-                orphans.push(entry.path());
-            } else if let Some(value) = name.strip_suffix(".sqlite")
-                && let Ok(version) = ScheduleVersion::parse(value.to_owned())
-                && active.as_ref() != Some(&version)
-            {
-                let modified = entry
-                    .metadata()?
+        for (version, path) in schedules.databases {
+            if active.as_ref() != Some(&version) {
+                let modified = fs::metadata(path)?
                     .modified()
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 others.push((modified, version));
@@ -553,14 +553,11 @@ impl DataDirectory {
             keep_schedules
         };
         for (_, version) in others.into_iter().skip(spare) {
-            let database = self.database_path(&version);
-            for suffix in ["", "-wal", "-shm"] {
-                let mut path = database.clone().into_os_string();
-                path.push(suffix);
-                remove_counted(&PathBuf::from(path), &mut report)?;
+            for path in sqlite_files(&self.database_path(&version)) {
+                remove_counted(&path, &mut report)?;
             }
         }
-        for path in orphans {
+        for path in schedules.staging {
             remove_counted(&path, &mut report)?;
         }
 
@@ -647,16 +644,41 @@ impl Drop for StagingGuard {
 }
 
 fn remove_staging_files(path: &Path) -> Result<(), std::io::Error> {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut candidate = path.as_os_str().to_os_string();
-        candidate.push(suffix);
-        match fs::remove_file(PathBuf::from(candidate)) {
+    for candidate in sqlite_files(path) {
+        match fs::remove_file(candidate) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
     Ok(())
+}
+
+/// A SQLite database and the sidecar files it may leave next to it.
+fn sqlite_files(database: &Path) -> [PathBuf; 3] {
+    ["", "-wal", "-shm"].map(|suffix| {
+        let mut path = database.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    })
+}
+
+/// Reads a small JSON state file, or `None` when there is none. A file over
+/// `max_bytes` is refused with `too_large` before it is parsed.
+fn read_json_bounded<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+    too_large: ScheduleError,
+) -> Result<Option<T>, ScheduleError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if file.metadata()?.len() > max_bytes {
+        return Err(too_large);
+    }
+    Ok(Some(serde_json::from_reader(BufReader::new(file))?))
 }
 
 impl fmt::Display for ScheduleError {
@@ -684,6 +706,11 @@ impl fmt::Display for ScheduleError {
                 )
             }
             Self::Storage(error) => write!(formatter, "invalid schedule database: {error}"),
+            Self::VersionExists(version) => write!(
+                formatter,
+                "schedule version {:?} is already installed",
+                version.as_str()
+            ),
         }
     }
 }
@@ -843,6 +870,21 @@ mod tests {
         let metadata = store.schedule_metadata().unwrap();
         assert_eq!(metadata.schedule_version.as_deref(), Some("2026-09-28"));
         assert!(metadata.imported_at.is_some());
+    }
+
+    #[test]
+    fn refuses_to_import_an_installed_version_again() {
+        let temporary = TempDirectory::new();
+        let data = DataDirectory::open(&temporary.0).unwrap();
+        let version = ScheduleVersion::parse("2026-09-28").unwrap();
+        data.import_and_install(&version, gtfs("stop-1"), ImportLimits::default())
+            .unwrap();
+
+        let again = data.import_and_install(&version, gtfs("stop-1"), ImportLimits::default());
+
+        assert!(
+            matches!(again, Err(ScheduleError::VersionExists(existing)) if existing == version)
+        );
     }
 
     #[test]
