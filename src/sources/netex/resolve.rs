@@ -209,37 +209,11 @@ fn operating_days(raw: &Collected, j: &RawJourney, validity: DateRange) -> DaySe
 
     // Day types: every referenced type must hold (explicit dates and days of
     // the week combine as an intersection).
-    let mut result: Option<DaySet> = None;
-    let mut mask: Option<u8> = None;
-    for id in &j.day_types {
-        let Some(dt) = raw.day_types.get(id) else {
-            continue;
-        };
-        if let Some(m) = dt.days_of_week {
-            mask = Some(mask.map_or(m, |old| old & m));
-        }
-        if !dt.dates.is_empty() {
-            let set: DaySet = dt
-                .dates
-                .iter()
-                .filter(|(_, available)| *available)
-                .map(|(d, _)| *d)
-                .collect();
-            result = Some(match result {
-                None => set,
-                Some(prev) => prev.intersection(&set),
-            });
-        }
-    }
-    let mut days = match (result, mask) {
-        (Some(days), _) => days,
-        (None, Some(_)) => validity.days().collect(),
-        (None, None) => DaySet::default(),
-    };
-    if let Some(m) = mask {
-        days.retain_weekdays(m);
-    }
-    days
+    j.day_types
+        .iter()
+        .filter_map(|id| raw.day_types.get(id)?.days(validity))
+        .reduce(|days, more| days.intersection(&more))
+        .unwrap_or_default()
 }
 
 /// Accumulates run and wait times along a pattern.

@@ -204,6 +204,41 @@ fn day_types_are_used_without_availability_conditions() {
 }
 
 #[test]
+fn unavailable_day_type_dates_are_left_out() {
+    // Journey 31487 on weekdays only, with Wednesday 9 December marked
+    // unavailable for that day type. This once left the journey without
+    // any day, as an unavailable date counted as the type's only date.
+    let xml = MINI
+        .replace(
+            r#"<DayTypeRef ref="NL:GVB:DayType:weekday" version="1"/>
+                                <DayTypeRef ref="NL:GVB:DayType:dates" version="1"/>"#,
+            r#"<DayTypeRef ref="NL:GVB:DayType:weekday" version="1"/>"#,
+        )
+        .replace(
+            r#"<Date>2026-12-12</Date>
+                            <DayTypeRef ref="NL:GVB:DayType:dates" version="1"/>"#,
+            r#"<Date>2026-12-09</Date>
+                            <DayTypeRef ref="NL:GVB:DayType:weekday" version="1"/>
+                            <IsAvailable>false</IsAvailable>"#,
+        );
+    assert_ne!(xml, MINI);
+    let table = parse(xml.as_bytes()).unwrap();
+    let days = dates(&table, 31487);
+    assert_eq!(
+        days[..4],
+        [
+            date(2026, 12, 7),
+            date(2026, 12, 8),
+            date(2026, 12, 10),
+            date(2026, 12, 11)
+        ]
+    );
+    // Every weekday of the validity period (65 from 7 December to 7 March)
+    // but the one.
+    assert_eq!(days.len(), 64);
+}
+
+#[test]
 fn dead_runs_are_not_journeys() {
     let table = mini();
     assert_eq!(table.journeys.len(), 5);

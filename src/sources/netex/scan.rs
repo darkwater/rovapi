@@ -69,6 +69,33 @@ pub(super) struct DayTypeDef {
     pub dates: Vec<(Date, bool)>,
 }
 
+impl DayTypeDef {
+    /// The days this day type stands for within `validity`: its available
+    /// dates, or else every day; on its days of the week, less its
+    /// unavailable dates. `None` when it says nothing about days at all.
+    pub fn days(&self, validity: DateRange) -> Option<DaySet> {
+        let dates = |available: bool| -> DaySet {
+            self.dates
+                .iter()
+                .filter(|(_, is_available)| *is_available == available)
+                .map(|(date, _)| *date)
+                .collect()
+        };
+        let (available, unavailable) = (dates(true), dates(false));
+        let mut days = if !available.is_empty() {
+            available
+        } else if self.days_of_week.is_some() || !unavailable.is_empty() {
+            validity.days().collect()
+        } else {
+            return None;
+        };
+        if let Some(mask) = self.days_of_week {
+            days.retain_weekdays(mask);
+        }
+        Some(days.difference(&unavailable))
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Passing {
     pub pattern_point: Option<String>,
