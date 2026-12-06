@@ -2,7 +2,8 @@
 //! requested entity does not exist.
 //!
 //! Split by what is asked about: the feed itself, stops, the lines at a
-//! stop, departures, routes and trips. `rows` maps result rows to models.
+//! stop, departures, routes and trips. `rows` maps result rows to models and
+//! `paging` pages lists that span service dates.
 
 mod departures;
 mod feed;
