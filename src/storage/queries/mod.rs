@@ -7,6 +7,7 @@
 mod departures;
 mod feed;
 mod lines;
+mod paging;
 mod routes;
 mod rows;
 mod stops;
@@ -18,12 +19,12 @@ use rusqlite::types::Value;
 
 use super::StorageError;
 
-pub use departures::{
-    DepartureCursor, DepartureFilter, DepartureWindow, decode_departure_cursor,
-    encode_departure_cursor,
-};
+pub use departures::{DepartureFilter, DepartureWindow};
 pub use lines::LinesWindow;
-pub use routes::{RouteTripsFilter, decode_route_trips_cursor};
+pub use paging::{
+    DepartureCursor, RouteTripsCursor, decode_departure_cursor, decode_route_trips_cursor,
+};
+pub use routes::RouteTripsFilter;
 pub use trips::{DayTrip, ScheduledRun, TrainPart, TrainParts};
 
 /// A referenced entity that does not exist.

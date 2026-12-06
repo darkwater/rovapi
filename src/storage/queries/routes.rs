@@ -9,6 +9,7 @@ use rovapi_models::{
 use rusqlite::{OptionalExtension, named_params, params};
 
 use super::{
+    paging::{RouteTripsCursor, page},
     rows::{Cols, Columns, read},
     trips::TripRun,
 };
@@ -19,8 +20,7 @@ use crate::storage::{SqliteStore, StorageError};
 pub struct RouteTripsFilter {
     pub day: OperatingDay,
     pub direction: Option<u8>,
-    /// Continue after this (first departure instant, trip ID).
-    pub after: Option<(Timestamp, String)>,
+    pub after: Option<RouteTripsCursor>,
     pub limit: usize,
 }
 
@@ -138,7 +138,7 @@ impl SqliteStore {
         for (date, first) in filter.day.parts() {
             let day = ServiceDay::new(date, &timezone);
             let (after_seconds, after_trip) = match &filter.after {
-                Some((at, trip)) => (day.seconds_until(*at), trip.as_str()),
+                Some(after) => (day.seconds_until(after.at), after.trip.as_str()),
                 None => (-1, ""),
             };
             let mut query = statement.query(named_params! {
@@ -155,19 +155,14 @@ impl SqliteStore {
                 rows.push((day, read::<TripRun>(row)?));
             }
         }
-        rows.sort_by(|(left_day, left), (right_day, right)| {
-            left.departure(*left_day)
-                .cmp(&right.departure(*right_day))
-                .then_with(|| left.trip.id.cmp(&right.trip.id))
+        // The query only lists trips with a first departure.
+        let (rows, next) = page(rows, filter.limit, |(day, run)| RouteTripsCursor {
+            at: run.departure(*day).unwrap_or(Timestamp::UNIX_EPOCH),
+            trip: run.trip.id.to_string(),
         });
-        let next_cursor = (rows.len() > filter.limit).then(|| {
-            let (day, last) = &rows[filter.limit - 1];
-            let at = last.departure(*day).map_or(0, |at| at.as_second());
-            format!("{at}_{}", last.trip.id)
-        });
+        let next_cursor = next.map(|cursor| cursor.encode());
         let trips = rows
             .into_iter()
-            .take(filter.limit)
             .map(|(day, run)| ScheduledTrip {
                 service_date: day.date(),
                 first_departure: run.departure(day),
@@ -189,14 +184,6 @@ impl SqliteStore {
             .query_row([source_id], |row| row.get(0))
             .optional()?)
     }
-}
-
-pub fn decode_route_trips_cursor(cursor: &str) -> Option<(Timestamp, String)> {
-    let (seconds, trip) = cursor.split_once('_')?;
-    Some((
-        Timestamp::from_second(seconds.parse().ok()?).ok()?,
-        trip.to_owned(),
-    ))
 }
 
 /// Route summaries by internal ID, each read once per query.

@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, Row, params};
 
 use super::{
     Lookup, NotFound, id_array,
+    paging::{DepartureCursor, page},
     rows::{Cols, Columns},
     trips::TripRun,
 };
@@ -24,9 +25,6 @@ pub enum DepartureWindow {
     /// Every departure of trips belonging to an operating day.
     OperatingDay(OperatingDay),
 }
-
-/// A position in a departure list: after this (instant, trip, stop sequence).
-pub type DepartureCursor = (Timestamp, String, u32);
 
 #[derive(Clone, Debug)]
 pub struct DepartureFilter {
@@ -118,7 +116,7 @@ impl SqliteStore {
         let mut rows = Vec::new();
         for branch in departure_branches(&filter.window, filter.after.as_ref(), &timezone) {
             let (after_trip, after_sequence) = match (&filter.after, branch.tie) {
-                (Some((_, trip, sequence)), true) => (trip.as_str(), i64::from(*sequence)),
+                (Some(after), true) => (after.trip.as_str(), i64::from(after.sequence)),
                 _ => ("", -1),
             };
             let compact_date = service_day::compact(branch.day.date());
@@ -148,21 +146,8 @@ impl SqliteStore {
                 rows.push(DepartureRow::read(row, branch.day)?);
             }
         }
-        rows.sort_by(|left, right| {
-            left.departure_at
-                .cmp(&right.departure_at)
-                .then_with(|| left.run.trip.id.cmp(&right.run.trip.id))
-                .then_with(|| left.stop_sequence.cmp(&right.stop_sequence))
-        });
-        let next_cursor = (rows.len() > filter.limit).then(|| {
-            let last = &rows[filter.limit - 1];
-            encode_departure_cursor(
-                last.departure_at,
-                last.run.trip.id.as_str(),
-                last.stop_sequence,
-            )
-        });
-        rows.truncate(filter.limit);
+        let (rows, next) = page(rows, filter.limit, DepartureRow::cursor);
+        let next_cursor = next.map(|cursor| cursor.encode());
 
         let departures = rows
             .into_iter()
@@ -248,6 +233,15 @@ struct DepartureRow {
 }
 
 impl DepartureRow {
+    /// Where the departure list continues after this row.
+    fn cursor(&self) -> DepartureCursor {
+        DepartureCursor {
+            at: self.departure_at,
+            trip: self.run.trip.id.to_string(),
+            sequence: self.stop_sequence,
+        }
+    }
+
     fn read(row: &Row<'_>, service_day: ServiceDay) -> rusqlite::Result<Self> {
         let mut cols = Cols::new(row);
         Ok(Self {
@@ -263,21 +257,6 @@ impl DepartureRow {
             service_day,
         })
     }
-}
-
-/// Cursor for the departure after (instant, trip, sequence).
-pub fn encode_departure_cursor(at: Timestamp, trip: &str, sequence: u32) -> String {
-    format!("{}_{sequence}_{trip}", at.as_second())
-}
-
-pub fn decode_departure_cursor(cursor: &str) -> Option<(Timestamp, String, u32)> {
-    let (seconds, rest) = cursor.split_once('_')?;
-    let (sequence, trip) = rest.split_once('_')?;
-    Some((
-        Timestamp::from_second(seconds.parse().ok()?).ok()?,
-        trip.to_owned(),
-        sequence.parse().ok()?,
-    ))
 }
 
 /// One service date's share of a departure query.
@@ -309,7 +288,7 @@ pub(super) fn departure_branches(
             tie: after.is_some() && low >= 0,
         })
     };
-    let cursor = after.map(|(at, _, _)| *at);
+    let cursor = after.map(|after| after.at);
     match *window {
         // Each page looks a horizon ahead of where it starts.
         DepartureWindow::From(from) => {
@@ -334,20 +313,5 @@ pub(super) fn departure_branches(
             .into_iter()
             .filter_map(|(date, first)| branch(date, cursor, None, first))
             .collect(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn departure_cursors_round_trip_trip_ids_with_separators() {
-        let at = Timestamp::from_second(1_791_025_661).unwrap();
-        let cursor = encode_departure_cursor(at, "trip_1_x", 7);
-        assert_eq!(
-            decode_departure_cursor(&cursor),
-            Some((at, "trip_1_x".to_owned(), 7))
-        );
     }
 }
