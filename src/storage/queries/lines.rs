@@ -174,7 +174,8 @@ impl SqliteStore {
     }
 }
 
-/// By mode, line number, route and direction; the busier variant first.
+/// By mode, line number, route and direction; the busier variant first,
+/// then by headsign, so equal variants keep a stable order.
 fn line_order(left: &StopLine, right: &StopLine) -> Ordering {
     mode_rank(left.route.mode)
         .cmp(&mode_rank(right.route.mode))
@@ -187,6 +188,8 @@ fn line_order(left: &StopLine, right: &StopLine) -> Ordering {
         .then_with(|| left.route.id.cmp(&right.route.id))
         .then_with(|| left.direction_id.cmp(&right.direction_id))
         .then_with(|| right.departures.cmp(&left.departures))
+        .then_with(|| left.headsign.cmp(&right.headsign))
+        .then_with(|| left.next_departure.cmp(&right.next_departure))
 }
 
 fn mode_rank(mode: Mode) -> u8 {

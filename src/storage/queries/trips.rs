@@ -255,6 +255,7 @@ impl SqliteStore {
         let mut statement = self.connection.prepare_cached(&TripRun::query(
             "JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = t.service_id
              WHERE t.realtime_id = ?1
+             ORDER BY t.first_departure, t.source_id
              LIMIT 1",
         ))?;
         let mut found = HashMap::with_capacity(runs.len());
