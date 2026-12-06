@@ -2,11 +2,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use eframe::egui::{self, Color32, Mesh, Pos2, Response, Stroke, Ui};
+use eframe::egui::{Color32, Mesh, Pos2, Shape, Stroke};
 use rovapi_models::{LiveMessage, LivePosition, Timestamp, VehicleId};
-
-use crate::look;
 use walkers::{Projector, lat_lon};
+
+use crate::{
+    look,
+    stroke::{PathPoint, Pen},
+};
 
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
 /// that was gone for a while; its path starts over.
@@ -14,10 +17,6 @@ const MAX_STEP_DEGREES: f64 = 0.02;
 /// How close (in points) the pointer or a tap must be to a vehicle to
 /// describe or select it: generous, for fingers.
 const TAP_RADIUS: f32 = 64.0;
-/// Path points closer than this many physical pixels to the previous one
-/// are skipped: tiny segments (roundabouts, seen from afar) overlap at
-/// their joins and show as bright specks.
-pub const MIN_SPACING_PIXELS: f32 = 2.0;
 
 /// How paths and vehicles are drawn; adjustable in the debug window.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,19 +58,29 @@ pub struct PaintStats {
     pub triangles: usize,
 }
 
-/// What a frame draws, in layers for the caller to stack: with a vehicle
-/// selected, its route goes between its trail and its dot.
-pub struct Painted {
-    /// Paths (under) and dots of the vehicles not selected.
-    pub others: Vec<egui::Shape>,
-    /// The selected vehicle's dot and the ring marking it.
-    pub selected_dot: Vec<egui::Shape>,
-    /// Highlights that go over everything, such as the hovered vehicle's ring.
-    pub overlay: Vec<egui::Shape>,
+/// A vehicle in view this frame, and where its dot goes.
+pub struct Dot<'a> {
+    pub vehicle: &'a LivePosition,
+    pub at: Pos2,
+    colour: Color32,
+}
+
+/// The vehicles in view, projected onto the screen for one frame.
+pub struct Projected<'a> {
+    dots: Vec<Dot<'a>>,
+    /// Their paths, faded by age, when drawn.
+    paths: Mesh,
+    dot_radius: f32,
     pub stats: PaintStats,
-    /// `Some` when the map was tapped: the vehicle nearest the tap, or
-    /// `None` when none was close.
-    pub tapped: Option<Option<VehicleId>>,
+}
+
+/// What a frame draws of the vehicles, in layers for the caller to stack
+/// around the selected vehicle's route.
+pub struct Layers {
+    /// Paths (under) and dots of the vehicles not selected.
+    pub others: Vec<Shape>,
+    /// The selected vehicle's dot and the ring marking it.
+    pub selected: Vec<Shape>,
 }
 
 struct Track {
@@ -180,117 +189,95 @@ impl Tracks {
         extend(&mut track.points, point, limit);
     }
 
-    /// Draws each vehicle as a dot at its last position, trailing its path
-    /// faded by age, and describes the vehicle nearest the pointer.
-    pub fn paint(
-        &self,
-        ui: &Ui,
-        response: &Response,
-        projector: &Projector,
-        selected: Option<&VehicleId>,
-    ) -> Painted {
+    /// The vehicles in view, each at its last position, with (when `paths`)
+    /// the path trailing it faded by age.
+    pub fn project(&self, projector: &Projector, pen: Pen, paths: bool) -> Projected<'_> {
         let settings = &self.settings;
-        let tap = response
-            .clicked()
-            .then(|| response.interact_pointer_pos())
-            .flatten();
-        let mut tapped: Option<(f32, &VehicleId)> = None;
-        let mut selected_dot = Vec::new();
-        let mut stats = PaintStats::default();
         let now = unix_seconds(Timestamp::now());
         let visible = projector.map_rect().expand(50.0);
-        let pointer = response.hover_pos();
-        // One physical pixel of anti-aliasing, as egui does for its strokes.
-        let feather = 1.0 / ui.ctx().pixels_per_point();
-        let spacing = MIN_SPACING_PIXELS / ui.ctx().pixels_per_point();
-        let mut paths = Mesh::default();
+        let mut mesh = Mesh::default();
         let mut dots = Vec::new();
-        let mut nearest: Option<(f32, egui::Pos2, &Track)> = None;
+        // Reused for every track: its points on screen newest first, and
+        // the path drawn of them.
+        let mut screen = Vec::with_capacity(settings.points + 1);
         let mut path = Vec::with_capacity(settings.points + 1);
         for track in self.tracks.values() {
-            let colour = look::colour(&track.latest);
-            let screen: Vec<_> = track
-                .points
-                .iter()
-                .rev()
-                .map(|point| {
-                    let position = lat_lon(point.latitude, point.longitude);
-                    (projector.project(position).to_pos2(), point.at)
-                })
-                .collect();
+            screen.clear();
+            screen.extend(track.points.iter().rev().map(|point| {
+                let position = lat_lon(point.latitude, point.longitude);
+                (projector.project(position).to_pos2(), point.at)
+            }));
             if !screen.iter().any(|(point, _)| visible.contains(*point)) {
                 continue;
             }
-            let is_selected = selected == Some(&track.latest.id);
-            // With a vehicle selected, its route shows instead of any paths.
-            if selected.is_none() {
+            let colour = look::colour(&track.latest);
+            if paths {
                 fade(&screen, now, colour, settings, &mut path);
-                add_path(&mut paths, &path, feather, spacing);
+                pen.add_path(&mut mesh, &path);
             }
-            stats.vehicles += 1;
-
-            let Some(&(last, _)) = screen.first() else {
-                continue;
-            };
-            let dot = egui::Shape::circle_filled(last, settings.dot_radius, colour);
-            if is_selected {
-                selected_dot.push(dot);
-                selected_dot.push(egui::Shape::circle_stroke(
-                    last,
-                    settings.dot_radius + 4.0,
-                    Stroke::new(3.0, Color32::WHITE),
-                ));
-            } else {
-                dots.push(dot);
-            }
-            if let Some(tap) = tap {
-                let distance = last.distance_sq(tap);
-                if distance <= TAP_RADIUS * TAP_RADIUS
-                    && tapped.is_none_or(|(closest, _)| distance < closest)
-                {
-                    tapped = Some((distance, &track.latest.id));
-                }
-            }
-            if let Some(pointer) = pointer {
-                let distance = last.distance_sq(pointer);
-                if nearest.is_none_or(|(closest, _, _)| distance < closest) {
-                    nearest = Some((distance, last, track));
-                }
+            if let Some(&(at, _)) = screen.first() {
+                dots.push(Dot {
+                    vehicle: &track.latest,
+                    at,
+                    colour,
+                });
             }
         }
-        stats.vertices = paths.vertices.len();
-        stats.triangles = paths.indices.len() / 3;
-        // Paths below dots.
-        let mut others = vec![egui::Shape::mesh(paths)];
-        others.extend(dots);
-        let mut painted = Painted {
-            others,
-            selected_dot,
-            overlay: Vec::new(),
+        let stats = PaintStats {
+            vehicles: dots.len(),
+            vertices: mesh.vertices.len(),
+            triangles: mesh.indices.len() / 3,
+        };
+        Projected {
+            dots,
+            paths: mesh,
+            dot_radius: settings.dot_radius,
             stats,
-            tapped: tap.map(|_| tapped.map(|(_, id)| id.clone())),
-        };
-
-        let Some((distance, dot, track)) = nearest else {
-            return painted;
-        };
-        if distance > TAP_RADIUS * TAP_RADIUS || Some(&track.latest.id) == selected {
-            return painted;
         }
-        painted.overlay.push(egui::Shape::circle_stroke(
-            dot,
-            settings.dot_radius + 3.0,
-            Stroke::new(2.0, ui.visuals().strong_text_color()),
-        ));
-        egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, dot)
-            .gap(settings.dot_radius + 6.0)
-            .show(|ui| look::describe(ui, &track.latest));
-        painted
+    }
+
+    /// The ring around the vehicle the pointer is on, at `at`.
+    pub fn hover_ring(&self, at: Pos2, colour: Color32) -> Shape {
+        Shape::circle_stroke(at, self.settings.dot_radius + 3.0, Stroke::new(2.0, colour))
     }
 }
 
-/// A point of a path as drawn: where, in which colour, and how wide.
-pub type PathPoint = (Pos2, Color32, f32);
+impl<'a> Projected<'a> {
+    /// The vehicle nearest `point`, if within a finger's reach of it.
+    pub fn nearest(&self, point: Pos2) -> Option<&Dot<'a>> {
+        self.dots
+            .iter()
+            .map(|dot| (dot.at.distance_sq(point), dot))
+            .filter(|(distance, _)| *distance <= TAP_RADIUS * TAP_RADIUS)
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, dot)| dot)
+    }
+
+    /// The paths and dots, the `selected` vehicle's dot ringed and apart.
+    pub fn layers(self, selected: Option<&VehicleId>) -> Layers {
+        let radius = self.dot_radius;
+        // Paths below dots.
+        let mut others = vec![Shape::mesh(self.paths)];
+        let mut chosen = Vec::new();
+        for dot in self.dots {
+            let shape = Shape::circle_filled(dot.at, radius, dot.colour);
+            if Some(&dot.vehicle.id) == selected {
+                chosen.push(shape);
+                chosen.push(Shape::circle_stroke(
+                    dot.at,
+                    radius + 4.0,
+                    Stroke::new(3.0, Color32::WHITE),
+                ));
+            } else {
+                others.push(shape);
+            }
+        }
+        Layers {
+            others,
+            selected: chosen,
+        }
+    }
+}
 
 /// The visible part of a path, `screen` being its points newest first with
 /// when the vehicle was there: each point as opaque (and, tapering, as
@@ -326,58 +313,6 @@ fn fade(
             path.push((newer.lerp(position, cut), Color32::TRANSPARENT, width(0.0)));
         }
         break;
-    }
-}
-
-/// Adds a path to `mesh` as a strip, each point in its own colour and
-/// width (blended along the way), with edges fading out over `feather` for
-/// anti-aliasing. Points within `spacing` of the previous one are skipped.
-pub fn add_path(mesh: &mut Mesh, path: &[PathPoint], feather: f32, spacing: f32) {
-    let spacing = spacing.max(0.1);
-    let mut points: Vec<PathPoint> = Vec::with_capacity(path.len());
-    for &point in path {
-        if points
-            .last()
-            .is_none_or(|(last, _, _)| last.distance_sq(point.0) >= spacing * spacing)
-        {
-            points.push(point);
-        }
-    }
-    if points.len() < 2 {
-        return;
-    }
-    let normal = |from: Pos2, to: Pos2| (to - from).normalized().rot90();
-    let first = mesh.vertices.len() as u32;
-    mesh.reserve_vertices(points.len() * 4);
-    mesh.reserve_triangles((points.len() - 1) * 6);
-    for (index, &(position, colour, width)) in points.iter().enumerate() {
-        let inner = (width - feather).max(0.0) / 2.0;
-        let outer = (width + feather) / 2.0;
-        let before = index.checked_sub(1).map(|i| normal(points[i].0, position));
-        let after = points
-            .get(index + 1)
-            .map(|&(next, _, _)| normal(position, next));
-        // Mitred joins, limited so sharp turns do not spike out.
-        let offset = match (before, after) {
-            (Some(before), Some(after)) => {
-                let mitre = (before + after).normalized();
-                mitre / mitre.dot(before).max(0.5)
-            }
-            (Some(normal), None) | (None, Some(normal)) => normal,
-            (None, None) => unreachable!("paths have two points or more"),
-        };
-        mesh.colored_vertex(position - offset * outer, Color32::TRANSPARENT);
-        mesh.colored_vertex(position - offset * inner, colour);
-        mesh.colored_vertex(position + offset * inner, colour);
-        mesh.colored_vertex(position + offset * outer, Color32::TRANSPARENT);
-    }
-    for segment in 0..points.len() as u32 - 1 {
-        let a = first + segment * 4;
-        let b = a + 4;
-        for side in 0..3 {
-            mesh.add_triangle(a + side, a + side + 1, b + side);
-            mesh.add_triangle(a + side + 1, b + side + 1, b + side);
-        }
     }
 }
 
@@ -487,6 +422,30 @@ mod tests {
     }
 
     #[test]
+    fn the_nearest_vehicle_within_reach_is_found() {
+        let (near, far) = (at("A:1", 52.0, 5.0), at("A:2", 52.0, 5.0));
+        let dot = |vehicle, x| Dot {
+            vehicle,
+            at: Pos2::new(x, 0.0),
+            colour: Color32::WHITE,
+        };
+        let projected = Projected {
+            dots: vec![dot(&far, 50.0), dot(&near, 10.0)],
+            paths: Mesh::default(),
+            dot_radius: 3.0,
+            stats: PaintStats::default(),
+        };
+        let found = |x| projected.nearest(Pos2::new(x, 0.0)).map(|dot| dot.vehicle);
+        assert_eq!(found(0.0), Some(&near));
+        assert_eq!(found(45.0), Some(&far));
+        assert_eq!(found(50.0 + TAP_RADIUS + 1.0), None);
+
+        let layers = projected.layers(Some(&near.id));
+        // The paths, and the other vehicle's dot; the selected one's dot and ring.
+        assert_eq!((layers.others.len(), layers.selected.len()), (2, 2));
+    }
+
+    #[test]
     fn paths_end_where_they_fade_out() {
         let now = 10_000.0;
         let mut settings = Settings {
@@ -508,14 +467,6 @@ mod tests {
         assert_eq!(path[0].1, Color32::WHITE);
         assert_eq!(path[2].1, Color32::TRANSPARENT);
 
-        let mut mesh = Mesh::default();
-        add_path(&mut mesh, &path, 1.0, 0.1);
-        assert_eq!(mesh.vertices.len(), 3 * 4);
-        assert_eq!(mesh.indices.len(), 2 * 6 * 3);
-        // A single point, or points on top of each other, draw nothing.
-        add_path(&mut mesh, &[(Pos2::ZERO, Color32::WHITE, 4.0); 2], 1.0, 0.1);
-        assert_eq!(mesh.vertices.len(), 3 * 4);
-
         // Tapering, widths follow the fade down to nothing.
         let widths: Vec<_> = path.iter().map(|(_, _, width)| *width).collect();
         assert_eq!(widths, [settings.line_width; 3]);
@@ -526,17 +477,5 @@ mod tests {
             widths,
             [settings.line_width, settings.line_width / 2.0, 0.0]
         );
-    }
-
-    #[test]
-    fn points_too_close_together_are_skipped() {
-        // A roundabout seen from afar: many points within a pixel or two.
-        let path: Vec<PathPoint> = (0..10)
-            .map(|step| (Pos2::new(step as f32 * 0.5, 0.0), Color32::WHITE, 3.0))
-            .collect();
-        let mut mesh = Mesh::default();
-        add_path(&mut mesh, &path, 1.0, 2.0);
-        // Kept: x = 0, 2, 4.
-        assert_eq!(mesh.vertices.len(), 3 * 4);
     }
 }

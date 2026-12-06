@@ -41,6 +41,24 @@ enum Details {
     Failed(String),
 }
 
+/// A tap on the map: near a vehicle, or away from all of them.
+pub enum Tap {
+    Vehicle(VehicleId),
+    Empty,
+}
+
+/// Selects a tapped vehicle, or follows it again when it was selected
+/// already; a tap away from vehicles clears the selection.
+pub fn apply_tap(selection: &mut Option<Selection>, tap: Tap) {
+    match tap {
+        Tap::Vehicle(id) => match selection {
+            Some(selected) if selected.id == id => selected.following = true,
+            _ => *selection = Some(Selection::new(id)),
+        },
+        Tap::Empty => *selection = None,
+    }
+}
+
 impl Selection {
     pub fn new(id: VehicleId) -> Self {
         Self {

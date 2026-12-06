@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, Mesh, Painter, Stroke};
 use rovapi_models::{CallStatus, TripDetails, TripShape};
 use walkers::{Projector, lat_lon};
 
-use crate::tracks::{self, Settings};
+use crate::{stroke::Pen, tracks::Settings};
 
 /// The route is drawn this much narrower than vehicle paths.
 const SHAPE_WIDTH_SHARE: f32 = 0.6;
@@ -19,7 +19,6 @@ pub fn paint(
     colour: Color32,
     settings: &Settings,
 ) {
-    let pixel = 1.0 / painter.ctx().pixels_per_point();
     if let Some(shape) = shape {
         let width = settings.line_width * SHAPE_WIDTH_SHARE;
         let points: Vec<_> = shape
@@ -31,12 +30,7 @@ pub fn paint(
             })
             .collect();
         let mut mesh = Mesh::default();
-        tracks::add_path(
-            &mut mesh,
-            &points,
-            pixel,
-            tracks::MIN_SPACING_PIXELS * pixel,
-        );
+        Pen::for_screen(painter.ctx()).add_path(&mut mesh, &points);
         painter.add(egui::Shape::mesh(mesh));
     }
     let Some(trip) = trip else {

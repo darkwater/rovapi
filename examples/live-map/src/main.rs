@@ -21,6 +21,7 @@ mod debug;
 mod look;
 mod route;
 mod selection;
+mod stroke;
 mod times;
 mod tracks;
 
@@ -30,7 +31,8 @@ use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_LIVE_TRAIL, TripShape}
 use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
 use debug::{Debug, StreamStats};
-use selection::Selection;
+use selection::{Selection, Tap};
+use stroke::Pen;
 use tracks::Tracks;
 
 const DEFAULT_URL: &str = "wss://rovapi.dark.red/vehicles/live";
@@ -393,12 +395,30 @@ impl eframe::App for LiveMap {
         // The wheel zooms, as on most web maps; dragging pans.
         .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
-            let mut painted = tracks.paint(ui, response, projector, selected);
+            // With a vehicle selected, its route shows instead of any paths.
+            let projected =
+                tracks.project(projector, Pen::for_screen(ui.ctx()), selected.is_none());
+            let tap = response
+                .clicked()
+                .then(|| response.interact_pointer_pos())
+                .flatten()
+                .map(|at| match projected.nearest(at) {
+                    Some(dot) => Tap::Vehicle(dot.vehicle.id.clone()),
+                    None => Tap::Empty,
+                });
+            let hovered = response
+                .hover_pos()
+                .and_then(|at| projected.nearest(at))
+                .filter(|dot| Some(&dot.vehicle.id) != selected)
+                .map(|dot| (dot.vehicle, dot.at));
+            let stats = projected.stats;
+            let layers = projected.layers(selected);
             // Within the map, not over panels beside it. Other vehicles go
-            // lowest; the selected one's trail, its route and stops, and its
-            // dot on top.
+            // lowest; then the selected vehicle's route and stops (no paths
+            // are drawn while one is selected), its dot, and the ring of the
+            // vehicle the pointer is on.
             let painter = ui.painter().with_clip_rect(projector.map_rect());
-            painter.extend(std::mem::take(&mut painted.others));
+            painter.extend(layers.others);
             route::paint(
                 &painter,
                 projector,
@@ -407,31 +427,25 @@ impl eframe::App for LiveMap {
                 route_colour,
                 &tracks.settings,
             );
-            painter.extend(std::mem::take(&mut painted.selected_dot));
-            painter.extend(std::mem::take(&mut painted.overlay));
-            (viewport(projector), painted, projector.map_rect())
+            painter.extend(layers.selected);
+            if let Some((vehicle, at)) = hovered {
+                painter.add(tracks.hover_ring(at, ui.visuals().strong_text_color()));
+                egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, at)
+                    .gap(tracks.settings.dot_radius + 6.0)
+                    .show(|ui| look::describe(ui, vehicle));
+            }
+            (viewport(projector), tap, stats, projector.map_rect())
         });
-        let (viewport, painted, map_rect) = map.inner;
+        let (viewport, tap, paint, map_rect) = map.inner;
         // Panning by hand stops following; pinching to zoom does not.
         let panned = map.response.dragged() && context.multi_touch().is_none();
         if panned && let Some(selection) = &mut self.selection {
             selection.following = false;
         }
         self.follow(&context, viewport, now);
-        match painted.tapped {
-            Some(Some(id)) if self.selection.as_ref().is_none_or(|old| old.id != id) => {
-                self.selection = Some(Selection::new(id));
-            }
-            // Tapping the selected vehicle again follows it again.
-            Some(Some(_)) => {
-                if let Some(selection) = &mut self.selection {
-                    selection.following = true;
-                }
-            }
-            Some(None) => self.selection = None,
-            None => {}
+        if let Some(tap) = tap {
+            selection::apply_tap(&mut self.selection, tap);
         }
-        let paint = painted.stats;
 
         let before = self.tracks.settings.clone();
         let zoom = self.memory.zoom();
