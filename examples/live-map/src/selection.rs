@@ -1,17 +1,18 @@
 //! The selected vehicle: its details, fetched from the API, and the panel
 //! that shows them.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{self, Color32, RichText};
 use rovapi_models::{
     CallStatus, Date, LivePosition, StopCall, TripDetails, TripId, TripShape, Vehicle,
-    VehicleActivity, VehicleDay, VehicleId,
+    VehicleActivity, VehicleDay, VehicleDayTrip, VehicleId,
 };
 
 use crate::{
     api::{self, Remote},
     look::{self, VehicleLook},
+    table::{Columns, Emphasis, place_name},
     times,
 };
 
@@ -222,6 +223,16 @@ impl Selection {
     }
 }
 
+/// How a stop stands out, by where the vehicle is relative to it.
+fn call_emphasis(status: Option<CallStatus>) -> Emphasis {
+    match status {
+        Some(CallStatus::Departed) => Emphasis::Passed,
+        Some(CallStatus::Skipped) => Emphasis::Skipped,
+        Some(CallStatus::AtStop) => Emphasis::Current,
+        _ => Emphasis::Plain,
+    }
+}
+
 /// The trip's stops with their times, the passed ones dimmed and the
 /// list scrolled once to where the vehicle is. Each row is the planned
 /// time, a slot as wide as the widest delay, and the stop's name, cut short
@@ -240,38 +251,29 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, times: times::Form
             (call, status, shown)
         })
         .collect();
-    let delay_width = rows
+    let delays = rows
         .iter()
         .filter_map(|(_, _, shown)| shown.delay.as_ref())
-        .map(|(text, _)| text_width(ui, RichText::new(text)))
-        .fold(0.0, f32::max);
+        .map(|(text, _)| RichText::new(text));
+    let columns = Columns::new(6.0, [Columns::<1>::widest(ui, delays)]);
     for (call, status, shown) in rows {
-        let style = |text: RichText| match status {
-            Some(CallStatus::Departed) => text.weak(),
-            Some(CallStatus::Skipped) => text.weak().strikethrough(),
-            Some(CallStatus::AtStop) => text.strong(),
-            _ => text,
-        };
-        let row = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (time, colour) = &shown.time;
-                let mut time = style(RichText::new(time));
-                if let Some(colour) = colour {
-                    time = time.color(*colour);
-                }
-                ui.label(time);
-                if delay_width > 0.0 {
-                    column(ui, delay_width, |ui| {
-                        if let Some((text, colour)) = &shown.delay {
-                            ui.label(style(RichText::new(text).color(*colour)));
-                        }
-                    });
-                }
-                let name = place_name(ui, &call.stop.name, call.stop.town.as_deref(), style);
-                ui.add(egui::Label::new(name).truncate());
-            })
-            .response;
+        let emphasis = call_emphasis(status);
+        let row = columns.row(ui, |row| {
+            let (time, colour) = &shown.time;
+            let mut time = emphasis.apply(RichText::new(time));
+            if let Some(colour) = colour {
+                time = time.color(*colour);
+            }
+            row.label(time);
+            let delay = shown
+                .delay
+                .as_ref()
+                .map(|(text, colour)| emphasis.apply(RichText::new(text).color(*colour)));
+            row.cell(0, delay);
+            row.place(&call.stop.name, call.stop.town.as_deref(), |text| {
+                emphasis.apply(text)
+            });
+        });
         if !scrolled && status != Some(CallStatus::Departed) {
             row.scroll_to_me(Some(egui::Align::Center));
             scrolled = true;
@@ -279,52 +281,21 @@ fn stops(ui: &mut egui::Ui, trip: &TripDetails, scroll: bool, times: times::Form
     }
 }
 
-/// A stop's name with its town after it, dimmed, as one text, so the
-/// whole is cut short together when it does not fit.
-fn place_name(
-    ui: &egui::Ui,
-    name: &str,
-    town: Option<&str>,
-    style: impl Fn(RichText) -> RichText,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let mut add = |text: RichText| {
-        text.append_to(
-            &mut job,
-            ui.style(),
-            egui::FontSelection::Default,
-            egui::Align::Center,
-        );
-    };
-    add(style(RichText::new(name)));
-    if let Some(town) = town {
-        add(style(RichText::new(format!(" {town}"))).weak());
-    }
-    job
-}
+/// How many of the vehicle's trips to list before and after its current one.
+const TRIPS_BEFORE: usize = 2;
+const TRIPS_AFTER: usize = 6;
 
-/// A column `width` wide, its contents on the left.
-fn column(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
-    let height = ui.spacing().interact_size.y;
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_width(width);
-            contents(ui);
-        },
-    );
-}
-
-/// How wide `text` is drawn in this ui's style.
-fn text_width(ui: &egui::Ui, text: RichText) -> f32 {
-    let galley = egui::WidgetText::from(text).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Body,
-    );
-    galley.size().x
+/// Which of a day's trips to list: a day can hold dozens of short ones, so
+/// those around the current one (or the latest run), the rest counted.
+fn trip_window(trips: &[VehicleDayTrip]) -> Range<usize> {
+    let anchor = trips
+        .iter()
+        .position(|trip| trip.current)
+        .or_else(|| trips.iter().rposition(|trip| trip.driven.is_some()))
+        .unwrap_or(0);
+    let first = anchor.saturating_sub(TRIPS_BEFORE);
+    let last = (anchor + TRIPS_AFTER + 1).min(trips.len());
+    first..last
 }
 
 /// The vehicle's other trips: earlier ones dimmed, the current one bold,
@@ -337,6 +308,7 @@ fn day_trips(
     times: times::Format,
 ) {
     ui.label(RichText::new("Trips of this vehicle").weak());
+    let window = trip_window(&day.trips);
     let rows: Vec<_> = day
         .trips
         .iter()
@@ -353,68 +325,53 @@ fn day_trips(
             (trip, time, line)
         })
         .collect();
-    let time_width = rows
-        .iter()
-        .map(|(_, time, _)| text_width(ui, RichText::new(time)))
-        .fold(0.0, f32::max);
-    let line_width = rows
-        .iter()
-        .filter_map(|(_, _, line)| line.as_ref())
-        .map(|line| text_width(ui, RichText::new(line)))
-        .fold(0.0, f32::max);
-    // A day can hold dozens of short trips: show those around the current
-    // one (or the latest run), and count the rest.
-    let anchor = rows
-        .iter()
-        .position(|(trip, ..)| trip.current)
-        .or_else(|| rows.iter().rposition(|(trip, ..)| trip.driven.is_some()))
-        .unwrap_or(0);
-    let first = anchor.saturating_sub(TRIPS_BEFORE);
-    let last = (anchor + TRIPS_AFTER + 1).min(rows.len());
-    if first > 0 {
-        ui.label(RichText::new(format!("{first} earlier")).weak().italics());
+    // Measured over the whole day, so the columns keep their widths.
+    let columns = Columns::new(
+        6.0,
+        [
+            Columns::<2>::widest(ui, rows.iter().map(|(_, time, _)| RichText::new(time))),
+            Columns::<2>::widest(
+                ui,
+                rows.iter()
+                    .filter_map(|(_, _, line)| line.as_ref())
+                    .map(RichText::new),
+            ),
+        ],
+    );
+    if window.start > 0 {
+        let earlier = window.start;
+        ui.label(RichText::new(format!("{earlier} earlier")).weak().italics());
     }
-    let later = rows.len() - last;
-    for (trip, time, line) in rows.into_iter().skip(first).take(last - first) {
-        let done = trip.driven.is_some() && !trip.current;
-        let style = |text: RichText| {
-            if trip.current {
-                text.strong()
-            } else if done {
-                text.weak()
-            } else {
-                text
-            }
+    let later = rows.len() - window.end;
+    for (trip, time, line) in &rows[window] {
+        let emphasis = if trip.current {
+            Emphasis::Current
+        } else if trip.driven.is_some() {
+            Emphasis::Passed
+        } else {
+            Emphasis::Plain
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            column(ui, time_width, |ui| {
-                ui.label(style(RichText::new(time)));
-            });
-            if line_width > 0.0 {
-                column(ui, line_width, |ui| {
-                    if let Some(line) = &line {
-                        ui.label(style(RichText::new(line)));
-                    }
-                });
-            }
-            let name = match &trip.destination {
-                Some(stop) => place_name(ui, &stop.name, stop.town.as_deref(), style),
-                None => place_name(ui, "Not in the timetable", None, |text| {
-                    style(text).italics()
+        columns.row(ui, |row| {
+            row.cell(0, Some(emphasis.apply(RichText::new(time))));
+            row.cell(
+                1,
+                line.as_ref()
+                    .map(|line| emphasis.apply(RichText::new(line))),
+            );
+            match &trip.destination {
+                Some(stop) => row.place(&stop.name, stop.town.as_deref(), |text| {
+                    emphasis.apply(text)
                 }),
-            };
-            ui.add(egui::Label::new(name).truncate());
+                None => row.place("Not in the timetable", None, |text| {
+                    emphasis.apply(text).italics()
+                }),
+            }
         });
     }
     if later > 0 {
         ui.label(RichText::new(format!("{later} later")).weak().italics());
     }
 }
-
-/// How many of the vehicle's trips to list before and after its current one.
-const TRIPS_BEFORE: usize = 2;
-const TRIPS_AFTER: usize = 6;
 
 /// A call's planned time in seconds into the service day, and how far the
 /// expected (or, once passed, actual) time is from it in seconds.
@@ -455,17 +412,12 @@ fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
     if let Some(number) = look::vehicle_number(mode, vehicle.number) {
         row("Vehicle", number.to_string());
     }
-    let width = rows
-        .iter()
-        .map(|(label, _)| text_width(ui, RichText::new(*label).weak()))
-        .fold(0.0, f32::max);
+    let labels = rows.iter().map(|(label, _)| RichText::new(*label).weak());
+    let columns = Columns::new(12.0, [Columns::<1>::widest(ui, labels)]);
     for (label, value) in rows {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            column(ui, width, |ui| {
-                ui.label(RichText::new(label).weak());
-            });
-            ui.add(egui::Label::new(value).truncate());
+        columns.row(ui, |row| {
+            row.cell(0, Some(RichText::new(label).weak()));
+            row.rest(value);
         });
     }
 }
@@ -483,6 +435,41 @@ fn activity(activity: VehicleActivity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn day(trips: usize, driven: usize, current: Option<usize>) -> Vec<VehicleDayTrip> {
+        let at: rovapi_models::Timestamp = "2026-12-05T12:00:00Z".parse().unwrap();
+        (0..trips)
+            .map(|index| VehicleDayTrip {
+                service_date: Date::constant(2026, 12, 5),
+                realtime_id: None,
+                trip: None,
+                route: None,
+                origin: None,
+                destination: None,
+                departure: None,
+                arrival: None,
+                departure_seconds: None,
+                arrival_seconds: None,
+                driven: (index < driven).then_some(rovapi_models::DrivenSpan {
+                    first_report: at,
+                    last_report: at,
+                }),
+                planned: true,
+                current: current == Some(index),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_trips_listed_are_those_around_the_current_one() {
+        assert_eq!(trip_window(&day(20, 11, Some(10))), 8..17);
+        // Without a current one, around the last one run.
+        assert_eq!(trip_window(&day(20, 5, None)), 2..11);
+        // Near the ends, fewer.
+        assert_eq!(trip_window(&day(4, 1, Some(0))), 0..4);
+        assert_eq!(trip_window(&day(3, 0, None)), 0..3);
+        assert_eq!(trip_window(&[]), 0..0);
+    }
 
     #[test]
     fn taps_select_follow_again_and_clear() {

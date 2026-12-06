@@ -23,6 +23,7 @@ mod look;
 mod route;
 mod selection;
 mod stroke;
+mod table;
 mod times;
 mod tracks;
 
