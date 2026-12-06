@@ -8,7 +8,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use jiff::{Timestamp, civil::Date};
-use rovapi_models::{CallRealtime, CallStatus, TrainUnit, TripProgress};
+use rovapi_models::{CallRealtime, CallStatus, TrainUnit, TripProgress, TripRealtime};
 
 use crate::{
     realtime::{
@@ -116,6 +116,34 @@ impl RealtimeLookup {
                 train_realtime(realtime, number, call)
             }
         }
+    }
+
+    /// Realtime data for a whole trip run, if it has been reported, with
+    /// its scheduled first departure and last arrival.
+    pub fn trip(
+        &self,
+        trip_id: &str,
+        service_date: Date,
+        first_departure: Option<Timestamp>,
+        last_arrival: Option<Timestamp>,
+    ) -> Option<TripRealtime> {
+        let whole = self.call(&CallRef {
+            trip_id,
+            service_date,
+            stop_sequence: None,
+            stop_id: None,
+            scheduled: CallTimes::new(last_arrival, first_departure),
+        })?;
+        Some(TripRealtime {
+            delay_seconds: whole.delay_seconds,
+            expected_first_departure: whole.expected_departure,
+            expected_last_arrival: whole.expected_arrival,
+            cancelled: whole.cancelled,
+            progress: whole.progress,
+            vehicle_id: whole.vehicle_id,
+            observed_at: whole.observed_at,
+            messages: whole.messages,
+        })
     }
 
     /// A train's number at one of its calls, accounting for trains that

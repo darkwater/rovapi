@@ -7,13 +7,12 @@ use rovapi_models::{
 
 use super::{
     PathParam, QueryParams, limit, list_limit, path, query,
-    realtime::{CallRef, RealtimeLookup, TripRun},
+    realtime::{RealtimeLookup, TripRun},
     run,
 };
 use crate::{
     error::ApiError,
     gtfs::service_day::OperatingDay,
-    realtime::progress::CallTimes,
     storage::{RouteTripsFilter, decode_route_trips_cursor},
 };
 
@@ -82,13 +81,12 @@ pub(crate) async fn trips(
     .await?
     .ok_or_else(|| ApiError::not_found("route does not exist"))?;
     for trip in &mut page.trips {
-        trip.realtime = lookup.call(&CallRef {
-            trip_id: trip.trip.id.as_str(),
-            service_date: trip.service_date,
-            stop_sequence: None,
-            stop_id: None,
-            scheduled: CallTimes::new(trip.last_arrival, trip.first_departure),
-        });
+        trip.realtime = lookup.trip(
+            trip.trip.id.as_str(),
+            trip.service_date,
+            trip.first_departure,
+            trip.last_arrival,
+        );
     }
     Ok(Json(page))
 }

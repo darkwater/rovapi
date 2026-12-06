@@ -601,6 +601,18 @@ async fn realtime_reports_merge_into_departures_trips_and_vehicles() {
     .await;
     assert!(other_day.departures[0].realtime.is_none());
 
+    // A route's trips carry the run's state, not a call's.
+    let page: RouteTripsPage = json(&app, "/routes/route-8/trips?date=2026-10-03").await;
+    let runs: Vec<_> = page
+        .trips
+        .iter()
+        .filter_map(|trip| {
+            let live = trip.realtime.as_ref()?;
+            Some((trip.trip.id.as_str(), live.delay_seconds, live.cancelled))
+        })
+        .collect();
+    assert!(runs.contains(&("trip-day", Some(120), false)), "{runs:?}");
+
     let trip: TripDetails = json(&app, "/trips/trip-day?date=2026-10-03").await;
     let last = trip.calls.last().unwrap().realtime.as_ref().unwrap();
     assert_eq!(last.expected_arrival, Some(at("2026-10-03T06:22:00Z")));

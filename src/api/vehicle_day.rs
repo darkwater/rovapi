@@ -15,6 +15,7 @@ use crate::{
         VehicleRef,
         state::{LiveRun, RunSpan},
     },
+    storage::DayTrip,
 };
 
 /// `/vehicles/{id}/trips`: the trips the vehicle ran (from its reports,
@@ -125,46 +126,61 @@ fn vehicle_day(
                 .filter(|ran| ran.trip.as_ref() == Some(&key.0) && ran.key.1 == key.1)
                 .map(|ran| ran.span)
                 .collect::<Vec<_>>();
-            VehicleDayTrip {
-                service_date: found.service_date,
-                realtime_id: found.trip.realtime_id.clone(),
-                driven: span_of(&driven),
-                current: driven.iter().any(|span| is_current(span)),
-                planned: planned.contains(&key),
-                trip: Some(found.trip),
-                route: Some(found.route),
-                origin: found.origin,
-                destination: found.destination,
-                departure: found.departure,
-                arrival: found.arrival,
-                departure_seconds: found.departure_seconds,
-                arrival_seconds: found.arrival_seconds,
-            }
+            let realtime_id = found.trip.realtime_id.clone();
+            let mut trip = day_trip(found.service_date, realtime_id, Some(found));
+            trip.driven = span_of(&driven);
+            trip.current = driven.iter().any(|span| is_current(span));
+            trip.planned = planned.contains(&key);
+            trip
         })
         .collect();
     // Runs not in the schedule (extra vehicles, for instance).
     for ran in ran.iter().filter(|ran| ran.trip.is_none()) {
-        day.push(VehicleDayTrip {
-            service_date: ran.key.1,
-            realtime_id: Some(ran.key.0.clone()),
-            trip: None,
-            route: None,
-            origin: None,
-            destination: None,
-            departure: None,
-            arrival: None,
-            departure_seconds: None,
-            arrival_seconds: None,
-            driven: span_of(&[ran.span]),
-            planned: false,
-            current: is_current(ran.span),
-        });
+        let mut trip = day_trip(ran.key.1, Some(ran.key.0.clone()), None);
+        trip.driven = span_of(&[ran.span]);
+        trip.current = is_current(ran.span);
+        day.push(trip);
     }
     day.sort_by_key(|trip| {
         trip.departure
             .or(trip.driven.map(|driven| driven.first_report))
     });
     Ok(day)
+}
+
+/// A trip of the vehicle's day, with its schedule where it has one; not
+/// driven, current or planned until the caller says so.
+fn day_trip(
+    service_date: Date,
+    realtime_id: Option<String>,
+    scheduled: Option<DayTrip>,
+) -> VehicleDayTrip {
+    let mut trip = VehicleDayTrip {
+        service_date,
+        realtime_id,
+        trip: None,
+        route: None,
+        origin: None,
+        destination: None,
+        departure: None,
+        arrival: None,
+        departure_seconds: None,
+        arrival_seconds: None,
+        driven: None,
+        planned: false,
+        current: false,
+    };
+    if let Some(found) = scheduled {
+        trip.trip = Some(found.trip);
+        trip.route = Some(found.route);
+        trip.origin = found.origin;
+        trip.destination = found.destination;
+        trip.departure = found.departure;
+        trip.arrival = found.arrival;
+        trip.departure_seconds = found.departure_seconds;
+        trip.arrival_seconds = found.arrival_seconds;
+    }
+    trip
 }
 
 /// The first and last report over a trip's runs.

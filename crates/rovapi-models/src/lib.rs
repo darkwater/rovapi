@@ -652,8 +652,25 @@ pub struct ScheduledTrip {
     pub destination: Option<StopRef>,
     pub first_departure: Option<Timestamp>,
     pub last_arrival: Option<Timestamp>,
-    /// Expected first departure and last arrival, when reported.
-    pub realtime: Option<CallRealtime>,
+    /// Realtime information for the run, when reported.
+    pub realtime: Option<TripRealtime>,
+}
+
+/// Realtime information for a whole trip run, when it has been reported.
+/// Absent means no realtime data, not "on time".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TripRealtime {
+    /// The run's current delay; negative when early.
+    pub delay_seconds: Option<i32>,
+    pub expected_first_departure: Option<Timestamp>,
+    pub expected_last_arrival: Option<Timestamp>,
+    pub cancelled: bool,
+    pub progress: TripProgress,
+    pub vehicle_id: Option<VehicleId>,
+    /// Time of the last report about this trip run.
+    pub observed_at: Timestamp,
+    /// Explanations from the operator for changes to this trip.
+    pub messages: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
