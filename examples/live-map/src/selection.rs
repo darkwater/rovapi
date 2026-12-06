@@ -96,7 +96,10 @@ impl Selection {
 
     /// Notes the vehicle's latest position, when it is in view.
     pub fn remember(&mut self, live: Option<&LivePosition>) {
-        if let Some(live) = live {
+        // Called every frame; positions change every few seconds.
+        if let Some(live) = live
+            && self.live.as_ref() != Some(live)
+        {
             self.live = Some(live.clone());
         }
     }
