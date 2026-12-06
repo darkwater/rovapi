@@ -54,12 +54,33 @@ const BOTTOM_PANEL_SHARE: f32 = 0.55;
 /// Trip shapes kept; a shape never changes for a trip.
 const CACHED_SHAPES: usize = 64;
 
+/// What can be adjusted (in the debug window, for now): how trails are
+/// drawn and how times are shown.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub trails: tracks::Settings,
+    pub times: times::Format,
+}
+
 /// What is remembered between visits (localStorage on the web).
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Saved {
     map: Option<MapView>,
+    preferences: Option<Preferences>,
+    /// The time format, from before all preferences were remembered.
+    #[serde(skip_serializing)]
     times: Option<times::Format>,
+}
+
+impl Saved {
+    fn preferences(&self) -> Preferences {
+        self.preferences.clone().unwrap_or_else(|| Preferences {
+            times: self.times.unwrap_or_default(),
+            ..Preferences::default()
+        })
+    }
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -75,6 +96,7 @@ struct LiveMap {
     api: api::Client,
     tiles: HttpTiles,
     memory: MapMemory,
+    preferences: Preferences,
     tracks: Tracks,
     debug: Debug,
     selection: Option<Selection>,
@@ -100,7 +122,8 @@ impl LiveMap {
             live: LiveStream::new(url),
             tiles: HttpTiles::new(basemap::DarkMatter, context.clone()),
             memory,
-            tracks: Tracks::with_times(saved.times.unwrap_or_default()),
+            preferences: saved.preferences(),
+            tracks: Tracks::default(),
             debug: Debug::default(),
             selection: None,
             shapes: api::Cache::new(CACHED_SHAPES),
@@ -115,7 +138,7 @@ impl LiveMap {
             self.tracks.clear();
         }
         for message in received.messages {
-            self.tracks.apply(message);
+            self.tracks.apply(message, self.preferences.trails.points);
         }
     }
 }
@@ -145,7 +168,8 @@ impl eframe::App for LiveMap {
                 longitude: centre.x(),
                 zoom: self.memory.zoom(),
             }),
-            times: Some(self.tracks.settings.times),
+            preferences: Some(self.preferences.clone()),
+            times: None,
         };
         eframe::set_value(storage, eframe::APP_KEY, &saved);
     }
@@ -187,7 +211,7 @@ impl LiveMap {
         } else {
             egui::Panel::right("vehicle").exact_size(SIDE_PANEL_WIDTH)
         };
-        let times = self.tracks.settings.times;
+        let times = self.preferences.times;
         let open = panel
             .resizable(false)
             .show(ui, |ui| {
@@ -213,6 +237,7 @@ impl LiveMap {
     fn map(&mut self, ui: &mut egui::Ui, now: f64) -> (PaintStats, egui::Rect) {
         let overlay = self.selection.as_ref().map(Selection::overlay);
         let tracks = &self.tracks;
+        let settings = &self.preferences.trails;
         let selected = self.selection.as_ref().map(|selection| &selection.id);
         let map = Map::new(
             Some(&mut self.tiles),
@@ -223,8 +248,12 @@ impl LiveMap {
         .zoom_with_ctrl(false)
         .show(ui, |ui, response, projector, _memory| {
             // With a vehicle selected, its route shows instead of any paths.
-            let projected =
-                tracks.project(projector, Pen::for_screen(ui.ctx()), selected.is_none());
+            let projected = tracks.project(
+                projector,
+                settings,
+                Pen::for_screen(ui.ctx()),
+                selected.is_none(),
+            );
             let tap = response
                 .clicked()
                 .then(|| response.interact_pointer_pos())
@@ -247,13 +276,13 @@ impl LiveMap {
             let painter = ui.painter().with_clip_rect(projector.map_rect());
             painter.extend(layers.others);
             if let Some(overlay) = &overlay {
-                route::paint(&painter, projector, overlay, &tracks.settings);
+                route::paint(&painter, projector, overlay, settings);
             }
             painter.extend(layers.selected);
             if let Some((vehicle, at)) = hovered {
-                painter.add(tracks.hover_ring(at, ui.visuals().strong_text_color()));
+                painter.add(settings.hover_ring(at, ui.visuals().strong_text_color()));
                 egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, at)
-                    .gap(tracks.settings.dot_radius + 6.0)
+                    .gap(settings.dot_radius + 6.0)
                     .show(|ui| look::describe(ui, vehicle));
             }
             (viewport(projector), tap, stats, projector.map_rect())
@@ -265,7 +294,7 @@ impl LiveMap {
             selection.following = false;
         }
         self.live
-            .follow(ui.ctx(), viewport, self.tracks.settings.points, now);
+            .follow(ui.ctx(), viewport, self.preferences.trails.points, now);
         if let Some(tap) = tap {
             selection::apply_tap(&mut self.selection, tap, &self.api);
         }
@@ -285,7 +314,7 @@ impl LiveMap {
         let (vehicles, points) = (self.tracks.len(), self.tracks.points());
         self.debug.show(
             context,
-            &mut self.tracks.settings,
+            &mut self.preferences,
             &debug::Stats {
                 cpu_seconds: frame.info().cpu_usage,
                 paint,
@@ -355,4 +384,29 @@ fn main() {
             log::error!("failed to start: {error:?}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_format_saved_alone_is_kept() {
+        let saved: Saved =
+            serde_json::from_str(r#"{"times": {"style": "Estimated", "seconds": true}}"#).unwrap();
+        let preferences = saved.preferences();
+        assert_eq!(preferences.times.style, times::Style::Estimated);
+        assert!(preferences.times.seconds);
+        assert_eq!(preferences.trails, tracks::Settings::default());
+
+        let saved = Saved {
+            map: None,
+            preferences: Some(preferences.clone()),
+            times: None,
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains(r#""times":null"#), "{json}");
+        let saved: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.preferences(), preferences);
+    }
 }

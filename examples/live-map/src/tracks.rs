@@ -19,7 +19,8 @@ const MAX_STEP_DEGREES: f64 = 0.02;
 const TAP_RADIUS: f32 = 64.0;
 
 /// How paths and vehicles are drawn; adjustable in the debug window.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Positions kept per vehicle, and asked of the server on subscribing.
     pub points: usize,
@@ -30,8 +31,6 @@ pub struct Settings {
     pub taper: bool,
     pub line_width: f32,
     pub dot_radius: f32,
-    /// How times are shown.
-    pub times: crate::times::Format,
 }
 
 impl Default for Settings {
@@ -45,8 +44,14 @@ impl Default for Settings {
             taper: true,
             line_width: 3.5,
             dot_radius: 3.5,
-            times: crate::times::Format::default(),
         }
+    }
+}
+
+impl Settings {
+    /// The ring around the vehicle the pointer is on, at `at`.
+    pub fn hover_ring(&self, at: Pos2, colour: Color32) -> Shape {
+        Shape::circle_stroke(at, self.dot_radius + 3.0, Stroke::new(2.0, colour))
     }
 }
 
@@ -104,17 +109,9 @@ fn unix_seconds(at: Timestamp) -> f64 {
 #[derive(Default)]
 pub struct Tracks {
     tracks: HashMap<VehicleId, Track>,
-    pub settings: Settings,
 }
 
 impl Tracks {
-    /// Tracks drawn with default settings, times shown as `times`.
-    pub fn with_times(times: crate::times::Format) -> Self {
-        let mut tracks = Self::default();
-        tracks.settings.times = times;
-        tracks
-    }
-
     pub fn len(&self) -> usize {
         self.tracks.len()
     }
@@ -133,7 +130,9 @@ impl Tracks {
         self.tracks.clear();
     }
 
-    pub fn apply(&mut self, message: LiveMessage) {
+    /// Takes in a message from the live stream, keeping up to `limit`
+    /// positions per vehicle.
+    pub fn apply(&mut self, message: LiveMessage, limit: usize) {
         match message {
             LiveMessage::Snapshot { vehicles } => {
                 // Keep the paths of vehicles that are still in view.
@@ -141,12 +140,12 @@ impl Tracks {
                     vehicles.iter().map(|vehicle| &vehicle.id).collect();
                 self.tracks.retain(|id, _| present.contains(id));
                 for vehicle in vehicles {
-                    self.push(vehicle);
+                    self.push(vehicle, limit);
                 }
             }
             LiveMessage::Update { vehicles } => {
                 for vehicle in vehicles {
-                    self.push(vehicle);
+                    self.push(vehicle, limit);
                 }
             }
             LiveMessage::Remove { ids } => {
@@ -158,7 +157,7 @@ impl Tracks {
         }
     }
 
-    fn push(&mut self, mut vehicle: LivePosition) {
+    fn push(&mut self, mut vehicle: LivePosition, limit: usize) {
         let point = Point {
             latitude: vehicle.latitude,
             longitude: vehicle.longitude,
@@ -173,7 +172,6 @@ impl Tracks {
                 latest: vehicle.clone(),
             });
         track.latest = vehicle;
-        let limit = self.settings.points;
         if !trail.is_empty() {
             // The server's memory of the path replaces ours; it ends here.
             track.points.clear();
@@ -191,8 +189,13 @@ impl Tracks {
 
     /// The vehicles in view, each at its last position, with (when `paths`)
     /// the path trailing it faded by age.
-    pub fn project(&self, projector: &Projector, pen: Pen, paths: bool) -> Projected<'_> {
-        let settings = &self.settings;
+    pub fn project(
+        &self,
+        projector: &Projector,
+        settings: &Settings,
+        pen: Pen,
+        paths: bool,
+    ) -> Projected<'_> {
         let now = unix_seconds(Timestamp::now());
         let visible = projector.map_rect().expand(50.0);
         let mut mesh = Mesh::default();
@@ -234,11 +237,6 @@ impl Tracks {
             dot_radius: settings.dot_radius,
             stats,
         }
-    }
-
-    /// The ring around the vehicle the pointer is on, at `at`.
-    pub fn hover_ring(&self, at: Pos2, colour: Color32) -> Shape {
-        Shape::circle_stroke(at, self.settings.dot_radius + 3.0, Stroke::new(2.0, colour))
     }
 }
 
@@ -343,6 +341,8 @@ mod tests {
 
     use super::*;
 
+    const LIMIT: usize = 32;
+
     fn at(id: &str, latitude: f64, longitude: f64) -> LivePosition {
         LivePosition {
             id: VehicleId::from(id.to_owned()),
@@ -368,53 +368,71 @@ mod tests {
     #[test]
     fn paths_grow_with_distinct_positions_up_to_a_limit() {
         let mut tracks = Tracks::default();
-        let limit = Settings::default().points;
+        let limit = LIMIT;
         for step in 0..limit + 4 {
             let latitude = 52.0 + step as f64 * 0.001;
             let update = vec![at("A:1", latitude, 5.0), at("A:1", latitude, 5.0)];
-            tracks.apply(LiveMessage::Update { vehicles: update });
+            tracks.apply(LiveMessage::Update { vehicles: update }, LIMIT);
         }
         let path = track(&tracks, "A:1");
         assert_eq!(path.len(), limit);
         assert_eq!(path.last(), Some(&(52.0 + (limit + 3) as f64 * 0.001, 5.0)));
 
         // A vehicle that reappears far away starts a new path.
-        tracks.apply(LiveMessage::Update {
-            vehicles: vec![at("A:1", 52.5, 5.0)],
-        });
+        tracks.apply(
+            LiveMessage::Update {
+                vehicles: vec![at("A:1", 52.5, 5.0)],
+            },
+            LIMIT,
+        );
         assert_eq!(track(&tracks, "A:1"), [(52.5, 5.0)]);
     }
 
     #[test]
     fn snapshots_keep_paths_of_vehicles_still_in_view() {
         let mut tracks = Tracks::default();
-        tracks.apply(LiveMessage::Update {
-            vehicles: vec![at("A:1", 52.0, 5.0), at("A:2", 52.0, 5.0)],
-        });
-        tracks.apply(LiveMessage::Snapshot {
-            vehicles: vec![at("A:1", 52.001, 5.0)],
-        });
+        tracks.apply(
+            LiveMessage::Update {
+                vehicles: vec![at("A:1", 52.0, 5.0), at("A:2", 52.0, 5.0)],
+            },
+            LIMIT,
+        );
+        tracks.apply(
+            LiveMessage::Snapshot {
+                vehicles: vec![at("A:1", 52.001, 5.0)],
+            },
+            LIMIT,
+        );
         assert_eq!(tracks.len(), 1);
         assert_eq!(track(&tracks, "A:1"), [(52.0, 5.0), (52.001, 5.0)]);
-        tracks.apply(LiveMessage::Remove {
-            ids: vec![VehicleId::from("A:1".to_owned())],
-        });
+        tracks.apply(
+            LiveMessage::Remove {
+                ids: vec![VehicleId::from("A:1".to_owned())],
+            },
+            LIMIT,
+        );
         assert_eq!(tracks.len(), 0);
     }
 
     #[test]
     fn server_trails_replace_the_path() {
         let mut tracks = Tracks::default();
-        tracks.apply(LiveMessage::Update {
-            vehicles: vec![at("A:1", 52.1, 5.0)],
-        });
+        tracks.apply(
+            LiveMessage::Update {
+                vehicles: vec![at("A:1", 52.1, 5.0)],
+            },
+            LIMIT,
+        );
         let mut vehicle = at("A:1", 52.003, 5.0);
         vehicle.trail = [52.001, 52.002, 52.003]
             .map(|latitude| Waypoint(latitude, 5.0, vehicle.observed_at))
             .to_vec();
-        tracks.apply(LiveMessage::Snapshot {
-            vehicles: vec![vehicle],
-        });
+        tracks.apply(
+            LiveMessage::Snapshot {
+                vehicles: vec![vehicle],
+            },
+            LIMIT,
+        );
         assert_eq!(
             track(&tracks, "A:1"),
             [(52.001, 5.0), (52.002, 5.0), (52.003, 5.0)]

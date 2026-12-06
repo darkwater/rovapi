@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use eframe::egui;
 use rovapi_models::{Bounds, LiveMessage, MAX_LIVE_TRAIL};
 
-use crate::tracks::{PaintStats, Settings};
+use crate::{Preferences, tracks::PaintStats};
 
 /// Fingers touching at once that toggle the window.
 const TOGGLE_TOUCHES: usize = 5;
@@ -96,7 +96,7 @@ impl Debug {
         });
     }
 
-    pub fn show(&mut self, context: &egui::Context, settings: &mut Settings, stats: &Stats) {
+    pub fn show(&mut self, context: &egui::Context, preferences: &mut Preferences, stats: &Stats) {
         egui::Window::new("Debug")
             .open(&mut self.open)
             .default_pos([10.0, 50.0])
@@ -184,6 +184,7 @@ impl Debug {
 
                 ui.separator();
                 ui.heading("Trails");
+                let settings = &mut preferences.trails;
                 ui.add(
                     egui::Slider::new(&mut settings.points, 2..=MAX_LIVE_TRAIL)
                         .text("positions per vehicle"),
@@ -204,12 +205,12 @@ impl Debug {
                 ui.label("Times");
                 ui.horizontal_wrapped(|ui| {
                     for style in crate::times::Style::ALL {
-                        ui.radio_value(&mut settings.times.style, style, style.example());
+                        ui.radio_value(&mut preferences.times.style, style, style.example());
                     }
                 });
-                ui.checkbox(&mut settings.times.seconds, "Show seconds");
+                ui.checkbox(&mut preferences.times.seconds, "Show seconds");
                 if ui.button("Defaults").clicked() {
-                    *settings = Settings::default();
+                    *preferences = Preferences::default();
                 }
             });
     }
