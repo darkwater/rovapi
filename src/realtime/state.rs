@@ -7,6 +7,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
+    hash::Hash,
     sync::{Arc, PoisonError, RwLock},
 };
 
@@ -509,10 +510,11 @@ impl RealtimeState {
         })
     }
 
-    /// Records that a message from `data_owner` was received at `now`.
-    pub fn note_message(&self, data_owner: &str, now: Timestamp) {
+    /// Records that a message from `source` (a data owner, or a feed name
+    /// such as `NS`) was received at `now`.
+    pub fn note_message(&self, source: &str, now: Timestamp) {
         let mut inner = self.write();
-        let source = inner.sources.entry(data_owner.to_owned()).or_default();
+        let source = inner.sources.entry(source.to_owned()).or_default();
         source.last_received_at = Some(now);
         source.messages += 1;
     }
@@ -535,13 +537,12 @@ impl RealtimeState {
             numbers.dedup();
             for number in numbers {
                 let key = (number, departure.date, departure.station.clone());
-                if inner
-                    .train_departures
-                    .get(&key)
-                    .is_none_or(|known| known.timestamp <= departure.timestamp)
-                {
-                    inner.train_departures.insert(key, departure.clone());
-                }
+                insert_if_newer(
+                    &mut inner.train_departures,
+                    key,
+                    departure.clone(),
+                    |known| known.timestamp,
+                );
             }
         }
     }
@@ -550,13 +551,7 @@ impl RealtimeState {
         let mut inner = self.write();
         for run in runs {
             let key = (run.train_number, run.date);
-            if inner
-                .train_runs
-                .get(&key)
-                .is_none_or(|known| known.timestamp <= run.timestamp)
-            {
-                inner.train_runs.insert(key, run);
-            }
+            insert_if_newer(&mut inner.train_runs, key, run, |known| known.timestamp);
         }
     }
 
@@ -565,29 +560,29 @@ impl RealtimeState {
         {
             let mut inner = self.write();
             for position in positions {
-                let known = inner.train_positions.get(&position.train_number);
-                if known.is_some_and(|known| known.timestamp > position.timestamp) {
+                let number = position.train_number;
+                let before = inner.train_positions.get(&number).map(Fix::of_train);
+                let after = Fix::of_train(&position);
+                let live = train_position(&position);
+                if !insert_if_newer(&mut inner.train_positions, number, position, |known| {
+                    known.timestamp
+                }) {
                     continue;
                 }
-                let previous = known.map(|known| (known.position, known.heading));
-                let history = inner
-                    .history
-                    .entry(VehicleRef::Train(position.train_number).id())
-                    .or_default();
-                history.note_run(LiveRun::Train(position.train_number), position.timestamp);
-                if previous.is_none_or(|(known, _)| known != position.position) {
-                    history.remember(position.position, position.timestamp);
-                }
-                if previous != Some((position.position, position.heading)) {
+                let run = LiveRun::Train(number);
+                if inner.track(
+                    live.id.clone(),
+                    run.clone(),
+                    live.observed_at,
+                    before,
+                    Some(after),
+                ) {
                     changes.push(LiveChange::Moved {
-                        previous: previous.map(|(position, _)| position),
-                        position: train_position(&position),
-                        run: Some(LiveRun::Train(position.train_number)),
+                        previous: before.map(|fix| fix.position),
+                        position: live,
+                        run: Some(run),
                     });
                 }
-                inner
-                    .train_positions
-                    .insert(position.train_number, position);
             }
         }
         self.publish(changes);
@@ -940,8 +935,7 @@ impl Inner {
         if event.timestamp < vehicle.observed_at {
             return None;
         }
-        let before = (vehicle.position, vehicle.bearing);
-        let mut moved = false;
+        let before = Fix::of_vehicle(vehicle);
         vehicle.observed_at = event.timestamp;
         vehicle.last_kind = event.kind;
         vehicle.punctuality = punctuality;
@@ -957,21 +951,44 @@ impl Inner {
                 .is_none_or(|previous| previous.distance(position) >= MIN_HEADING_DISTANCE_METRES)
             {
                 vehicle.position = Some(position);
-                moved = true;
             }
         }
-        let history = self.history.entry(vehicle_key.id()).or_default();
+        let after = Fix::of_vehicle(vehicle);
+        let live = after.map(|fix| vehicle_position(&vehicle_key, vehicle, fix.position));
+        let run = vehicle_run(vehicle);
         // Every report names its run, the last one (END) included.
-        history.note_run(LiveRun::Journey(event.journey.clone()), event.timestamp);
-        if moved && let Some(position) = vehicle.position {
-            history.remember(position, event.timestamp);
+        let ran = LiveRun::Journey(event.journey.clone());
+        let changed = self.track(vehicle_key.id(), ran, event.timestamp, before, after);
+        if !changed {
+            return None;
         }
-        let position = vehicle.position?;
-        ((vehicle.position, vehicle.bearing) != before).then(|| LiveChange::Moved {
-            previous: before.0,
-            position: vehicle_position(&vehicle_key, vehicle, position),
-            run: vehicle_run(vehicle),
+        Some(LiveChange::Moved {
+            previous: before.map(|fix| fix.position),
+            position: live?,
+            run,
         })
+    }
+
+    /// Notes a vehicle's report in its history: the run it names, and where
+    /// it went if it moved. Returns whether subscribers should hear of it,
+    /// as it moved or turned.
+    fn track(
+        &mut self,
+        id: VehicleId,
+        run: LiveRun,
+        at: Timestamp,
+        before: Option<Fix>,
+        after: Option<Fix>,
+    ) -> bool {
+        let history = self.history.entry(id).or_default();
+        history.note_run(run, at);
+        let Some(after) = after else {
+            return false;
+        };
+        if before.is_none_or(|before| before.position != after.position) {
+            history.remember(after.position, at);
+        }
+        before != Some(after)
     }
 
     fn apply_kv17(&mut self, mutation: Kv17Mutation) {
@@ -1029,6 +1046,44 @@ impl Inner {
 fn active(message: &StopMessage, now: Timestamp) -> bool {
     message.starts_at.is_none_or(|start| start <= now)
         && message.ends_at.is_none_or(|end| end > now)
+}
+
+/// Where a vehicle is and which way it faces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fix {
+    position: LatLon,
+    bearing: Option<f64>,
+}
+
+impl Fix {
+    fn of_vehicle(vehicle: &VehicleStatus) -> Option<Self> {
+        Some(Self {
+            position: vehicle.position?,
+            bearing: vehicle.bearing,
+        })
+    }
+
+    fn of_train(train: &TrainPosition) -> Self {
+        Self {
+            position: train.position,
+            bearing: train.heading,
+        }
+    }
+}
+
+/// Stores `value` unless what is stored under `key` is newer; returns
+/// whether it was stored. Reports can arrive out of order.
+fn insert_if_newer<K: Eq + Hash, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+    at: impl Fn(&V) -> Timestamp,
+) -> bool {
+    if map.get(&key).is_some_and(|known| at(known) > at(&value)) {
+        return false;
+    }
+    map.insert(key, value);
+    true
 }
 
 fn contains(bounds: &Bounds, position: LatLon) -> bool {
