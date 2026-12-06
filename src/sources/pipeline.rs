@@ -213,7 +213,9 @@ pub fn build_feed(
         elapsed_ms = started.elapsed().as_millis(),
         "parsed the stop register"
     );
-    let mut builder = FeedBuilder::new(work_directory, register, assignments)?;
+    // Keep yesterday, for trips running past midnight.
+    let window = DateRange::starting(today.yesterday().unwrap_or(today));
+    let mut builder = FeedBuilder::new(work_directory, window, register, assignments)?;
 
     let mut headers = Vec::new();
     for path in &inputs.netex {
@@ -222,8 +224,6 @@ pub fn build_feed(
             Err(error) => tracing::warn!(%error, path = %path.display(), "skipping NeTEx file"),
         }
     }
-    // Keep yesterday, for trips running past midnight.
-    let window = DateRange::starting(today.yesterday().unwrap_or(today));
     for (index, selected) in select_netex(headers, window).into_iter().enumerate() {
         let timetable =
             match netex::parse(BufReader::new(GzDecoder::new(File::open(&selected.path)?))) {

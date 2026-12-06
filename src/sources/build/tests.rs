@@ -105,8 +105,13 @@ impl Drop for Scratch {
 }
 
 /// Builds a feed from every fixture: the stop register, the NeTEx timetable
-/// from 8 December 2026 and the rail timetable.
+/// and the rail timetable, from 8 December 2026 on.
 fn build_fixture_feed(name: &str) -> BuiltFeed {
+    build_fixture_feed_from(name, date(2026, 12, 8))
+}
+
+fn build_fixture_feed_from(name: &str, first: Date) -> BuiltFeed {
+    let window = DateRange::starting(first);
     let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
     let mut register = chb::parse_export_at(CHB_EXPORT.as_bytes(), now).unwrap();
     // Utrecht Centraal in the register, so that trains use it.
@@ -125,7 +130,8 @@ fn build_fixture_feed(name: &str) -> BuiltFeed {
         quay_code: "NL:Q:64511020".to_owned(),
     });
     let scratch = Scratch::new(name);
-    let mut builder = FeedBuilder::new(scratch.0.join("work"), register, assignments).unwrap();
+    let mut builder =
+        FeedBuilder::new(scratch.0.join("work"), window, register, assignments).unwrap();
 
     let mut timetable = netex::parse(NETEX.as_bytes()).unwrap();
     // Azartplein assigned to a quay in the file itself.
@@ -139,9 +145,11 @@ fn build_fixture_feed(name: &str) -> BuiltFeed {
             PathBuf::from("NeTEx_GVB_GVB_x.xml"),
             timetable.header.clone(),
         )],
-        DateRange::starting(date(2026, 12, 8)),
+        window,
     );
-    builder.add_netex(0, &timetable, &selected[0].days).unwrap();
+    for (index, file) in selected.iter().enumerate() {
+        builder.add_netex(index, &timetable, &file.days).unwrap();
+    }
 
     let network = RailNetwork::from_overpass_json(RAIL_NETWORK.as_bytes()).unwrap();
     builder.add_iff(&iff_timetable(), Some(&network)).unwrap();
@@ -253,6 +261,37 @@ fn trains_keep_their_numbers_stops_and_route_lines() {
     assert_eq!(platform["parent_station"], "NL:S:ut");
     assert_eq!(platform["platform_code"], "7");
     assert_eq!(platform["location_type"], "0");
+}
+
+/// The days of a trip's service.
+fn trip_days(feed: &BuiltFeed, trip_id: &str) -> Vec<String> {
+    let trip = feed.rows("trips.txt", "trip_id", trip_id)[0];
+    feed.rows("calendar_dates.txt", "service_id", &trip["service_id"])
+        .iter()
+        .map(|row| row["date"].clone())
+        .collect()
+}
+
+#[test]
+fn trains_keep_only_the_days_of_the_window() {
+    // The rail timetable starts on 1 January; those days were once kept
+    // while NeTEx days before the window were not.
+    let feed = build_fixture_feed_from("rail-window", date(2027, 1, 3));
+    assert_eq!(trip_days(&feed, "IFF:1").len(), 8);
+    assert_eq!(trip_days(&feed, "IFF:1")[0], "20270103");
+    assert_eq!(
+        trip_days(&feed, "IFF:2"),
+        ["20270104", "20270106", "20270108", "20270110"]
+    );
+    assert!(
+        feed.table("calendar_dates.txt")
+            .iter()
+            .all(|row| row["date"].as_str() >= "20270103")
+    );
+
+    let after = build_fixture_feed_from("rail-after", date(2027, 1, 11));
+    assert!(after.table("trips.txt").is_empty());
+    assert!(after.table("calendar_dates.txt").is_empty());
 }
 
 #[test]

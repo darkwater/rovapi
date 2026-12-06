@@ -162,6 +162,8 @@ impl Stop {
 /// Writes a GTFS feed from NDOV sources.
 pub struct FeedBuilder {
     directory: PathBuf,
+    /// The days the feed covers, from every source alike.
+    window: DateRange,
     agencies: Table<AgencyRow>,
     routes: Table<RouteRow>,
     trips: Table<TripRow>,
@@ -185,9 +187,10 @@ pub struct FeedBuilder {
 
 impl FeedBuilder {
     /// Starts a feed in `directory` (created, and expected to be empty) with
-    /// the stop register.
+    /// the stop register, covering the days of `window`.
     pub fn new(
         directory: impl Into<PathBuf>,
+        window: DateRange,
         register: ChbExport,
         assignments: Vec<StopAssignment>,
     ) -> Result<Self, BuildError> {
@@ -261,6 +264,7 @@ impl FeedBuilder {
             stop_codes: Table::create(&directory)?,
             train_numbers: Table::create(&directory)?,
             directory,
+            window,
             quays,
             stop_places,
             assignments,
@@ -275,7 +279,8 @@ impl FeedBuilder {
         })
     }
 
-    /// Adds one NeTEx timetable, keeping only `days`.
+    /// Adds one NeTEx timetable, keeping only `days` (and those within the
+    /// window).
     pub fn add_netex(
         &mut self,
         file_index: usize,
@@ -306,6 +311,7 @@ impl FeedBuilder {
         let mut written_shapes = HashMap::new();
         let mut used_lines = HashSet::new();
         let mut services = HashMap::new();
+        let window = self.window;
         for journey in &timetable.journeys {
             if journey.calls.len() < 2 {
                 continue;
@@ -319,7 +325,9 @@ impl FeedBuilder {
                 continue;
             }
             let Some(service) = self.service(&mut services, journey.days, || {
-                timetable.day_sets[journey.days].intersection(days)
+                timetable.day_sets[journey.days]
+                    .intersection(days)
+                    .within(window)
             })?
             else {
                 continue;
@@ -481,7 +489,8 @@ impl FeedBuilder {
             .insert((stop_id.to_owned(), data_owner.to_owned(), code.to_owned()));
     }
 
-    /// Adds the rail timetable, routing train lines over `network` if given.
+    /// Adds the rail timetable, keeping the days within the window and
+    /// routing train lines over `network` if given.
     pub fn add_iff(
         &mut self,
         timetable: &IffTimetable,
@@ -507,6 +516,7 @@ impl FeedBuilder {
         // `None` when the pattern could not be drawn.
         let mut shapes: HashMap<Vec<String>, Option<(String, Vec<f64>)>> = HashMap::new();
         let mut services = HashMap::new();
+        let window = self.window;
         for service in &timetable.services {
             let stops: Vec<usize> = (0..service.calls.len())
                 .filter(|&index| !service.calls[index].passing)
@@ -518,7 +528,7 @@ impl FeedBuilder {
                 continue;
             };
             let Some(service_id) = self.service(&mut services, service.days, || {
-                timetable.day_sets[service.days].clone()
+                timetable.day_sets[service.days].within(window)
             })?
             else {
                 continue;
@@ -918,7 +928,7 @@ fn pack(directory: &Path, names: &[&str], output: &Path) -> Result<(), BuildErro
 
 /// Bumped whenever the converter's output changes, so installed schedules
 /// are rebuilt even when the sources have not changed.
-pub const CONVERTER_VERSION: u32 = 2;
+pub const CONVERTER_VERSION: u32 = 3;
 
 /// The town to show with a stop's name: for street stops whose name does
 /// not already say where they are. Stations are known by name alone.
