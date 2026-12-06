@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use rovapi::{
     AppState,
+    geo::LatLon,
     gtfs::ImportLimits,
     realtime::{
         JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation,
@@ -557,7 +558,7 @@ async fn realtime_reports_merge_into_departures_trips_and_vehicles() {
         passage_sequence: Some(0),
         vehicle_number: Some(4321),
         punctuality: Some(120),
-        position: Some((52.0890, 5.1101)),
+        position: Some(LatLon::new(52.0890, 5.1101)),
         distance_since_last_stop: None,
     }]);
     realtime.apply_kv17([Kv17Mutation {
@@ -897,8 +898,18 @@ async fn live_positions_carry_their_route() {
     };
     // Journey 100 is trip-day on route 8; journey 555 is not in the schedule.
     realtime.apply_kv6([
-        report(100, 4321, "2026-10-03T06:02:10Z", (52.0890, 5.1101)),
-        report(555, 4322, "2026-10-03T06:02:10Z", (52.0891, 5.1102)),
+        report(
+            100,
+            4321,
+            "2026-10-03T06:02:10Z",
+            LatLon::new(52.0890, 5.1101),
+        ),
+        report(
+            555,
+            4322,
+            "2026-10-03T06:02:10Z",
+            LatLon::new(52.0891, 5.1102),
+        ),
     ]);
     let app = fixture_app_with(&temporary, Some(Arc::clone(&realtime))).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -950,7 +961,12 @@ async fn live_positions_carry_their_route() {
         ]
     );
 
-    realtime.apply_kv6([report(100, 4321, "2026-10-03T06:02:30Z", (52.0900, 5.1101))]);
+    realtime.apply_kv6([report(
+        100,
+        4321,
+        "2026-10-03T06:02:30Z",
+        LatLon::new(52.0900, 5.1101),
+    )]);
     let LiveMessage::Update { vehicles } = next().await else {
         panic!("expected an update");
     };

@@ -12,7 +12,9 @@ use std::{
 
 use jiff::{SignedDuration, Timestamp, civil::Date};
 
-use rovapi_models::{LivePosition, VehicleId, Waypoint};
+use rovapi_models::{Bounds, LivePosition, VehicleId, Waypoint};
+
+use crate::geo::LatLon;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -68,12 +70,12 @@ pub enum LiveChange {
     /// The vehicle moved or turned; `previous` is where it was before.
     /// The position's route fields are left empty.
     Moved {
-        previous: Option<(f64, f64)>,
+        previous: Option<LatLon>,
         position: LivePosition,
         run: Option<LiveRun>,
     },
     /// The vehicle is no longer tracked; `last` is its last position.
-    Forgotten { id: VehicleId, last: (f64, f64) },
+    Forgotten { id: VehicleId, last: LatLon },
 }
 
 /// The changes from one received message, in order.
@@ -297,7 +299,7 @@ impl JourneyStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleStatus {
     pub journey: Option<(JourneyKey, u32)>,
-    pub position: Option<(f64, f64)>,
+    pub position: Option<LatLon>,
     /// Heading in degrees clockwise from north, from the vehicle's movement.
     pub bearing: Option<f64>,
     pub punctuality: Option<i32>,
@@ -366,7 +368,7 @@ pub struct VehicleHistory {
 }
 
 impl History {
-    fn remember(&mut self, position: (f64, f64), at: Timestamp) {
+    fn remember(&mut self, position: LatLon, at: Timestamp) {
         self.points.push_back(Point::new(position, at));
         if self.points.len() > HISTORY_POINTS {
             self.points.pop_front();
@@ -424,11 +426,11 @@ struct Point {
 }
 
 impl Point {
-    fn new((latitude, longitude): (f64, f64), at: Timestamp) -> Self {
+    fn new(position: LatLon, at: Timestamp) -> Self {
         let micro = |degrees: f64| (degrees * 1e6).round() as i32;
         Self {
-            latitude: micro(latitude),
-            longitude: micro(longitude),
+            latitude: micro(position.lat),
+            longitude: micro(position.lon),
             at: at.as_second(),
         }
     }
@@ -636,20 +638,12 @@ impl RealtimeState {
         self.read().train_positions.get(&number).cloned()
     }
 
-    /// Trains with a position inside the rectangle.
-    pub fn train_positions_in_rect(
-        &self,
-        (min_latitude, min_longitude): (f64, f64),
-        (max_latitude, max_longitude): (f64, f64),
-    ) -> Vec<TrainPosition> {
+    /// Trains with a position inside the bounds.
+    pub fn train_positions_in(&self, bounds: &Bounds) -> Vec<TrainPosition> {
         self.read()
             .train_positions
             .values()
-            .filter(|train| {
-                let (latitude, longitude) = train.position;
-                (min_latitude..=max_latitude).contains(&latitude)
-                    && (min_longitude..=max_longitude).contains(&longitude)
-            })
+            .filter(|train| contains(bounds, train.position))
             .cloned()
             .collect()
     }
@@ -773,20 +767,15 @@ impl RealtimeState {
         self.read().vehicles.get(key).cloned()
     }
 
-    /// Vehicles with a known position inside the rectangle.
-    pub fn vehicles_in_rect(
-        &self,
-        (min_latitude, min_longitude): (f64, f64),
-        (max_latitude, max_longitude): (f64, f64),
-    ) -> Vec<(VehicleKey, VehicleStatus)> {
+    /// Vehicles with a known position inside the bounds.
+    pub fn vehicles_in(&self, bounds: &Bounds) -> Vec<(VehicleKey, VehicleStatus)> {
         self.read()
             .vehicles
             .iter()
             .filter(|(_, vehicle)| {
-                vehicle.position.is_some_and(|(latitude, longitude)| {
-                    (min_latitude..=max_latitude).contains(&latitude)
-                        && (min_longitude..=max_longitude).contains(&longitude)
-                })
+                vehicle
+                    .position
+                    .is_some_and(|position| contains(bounds, position))
             })
             .map(|(key, vehicle)| (key.clone(), vehicle.clone()))
             .collect()
@@ -876,15 +865,11 @@ pub fn train_vehicle_id(number: u32) -> VehicleId {
     VehicleId::from(format!("NS:{number}"))
 }
 
-fn vehicle_position(
-    key: &VehicleKey,
-    vehicle: &VehicleStatus,
-    (latitude, longitude): (f64, f64),
-) -> LivePosition {
+fn vehicle_position(key: &VehicleKey, vehicle: &VehicleStatus, position: LatLon) -> LivePosition {
     LivePosition {
         id: VehicleId::from(key.to_string()),
-        latitude,
-        longitude,
+        latitude: position.lat,
+        longitude: position.lon,
         bearing: vehicle.bearing,
         observed_at: vehicle.observed_at,
         mode: None,
@@ -908,8 +893,8 @@ fn vehicle_run(vehicle: &VehicleStatus) -> Option<LiveRun> {
 fn train_position(train: &TrainPosition) -> LivePosition {
     LivePosition {
         id: train_vehicle_id(train.train_number),
-        latitude: train.position.0,
-        longitude: train.position.1,
+        latitude: train.position.lat,
+        longitude: train.position.lon,
         bearing: train.heading,
         observed_at: train.timestamp,
         mode: None,
@@ -996,13 +981,14 @@ impl Inner {
         vehicle.journey = (event.kind != Kv6Kind::End).then_some(key);
         if let Some(position) = event.position {
             if let Some(previous) = vehicle.position
-                && let Some(bearing) = heading(previous, position)
+                && previous.distance(position) >= MIN_HEADING_DISTANCE_METRES
             {
-                vehicle.bearing = Some(bearing);
+                vehicle.bearing = Some(previous.heading(position));
             }
-            if vehicle.position.is_none_or(|previous| {
-                distance_metres(previous, position) >= MIN_HEADING_DISTANCE_METRES
-            }) {
+            if vehicle
+                .position
+                .is_none_or(|previous| previous.distance(position) >= MIN_HEADING_DISTANCE_METRES)
+            {
                 vehicle.position = Some(position);
                 moved = true;
             }
@@ -1124,22 +1110,8 @@ pub fn expected_times(
     )
 }
 
-fn distance_metres(from: (f64, f64), to: (f64, f64)) -> f64 {
-    let scale = from.0.to_radians().cos();
-    let north = (to.0 - from.0).to_radians() * 6_371_000.0;
-    let east = (to.1 - from.1).to_radians() * 6_371_000.0 * scale;
-    east.hypot(north)
-}
-
-fn heading(from: (f64, f64), to: (f64, f64)) -> Option<f64> {
-    if distance_metres(from, to) < MIN_HEADING_DISTANCE_METRES {
-        return None;
-    }
-    let scale = from.0.to_radians().cos();
-    let north = to.0 - from.0;
-    let east = (to.1 - from.1) * scale;
-    let degrees = east.atan2(north).to_degrees().rem_euclid(360.0);
-    Some((degrees * 10.0).round() / 10.0 % 360.0)
+fn contains(bounds: &Bounds, position: LatLon) -> bool {
+    bounds.contains(position.lat, position.lon)
 }
 
 #[cfg(test)]
@@ -1147,6 +1119,15 @@ mod tests {
     use jiff::civil::date;
 
     use super::*;
+
+    fn rect(min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64) -> Bounds {
+        Bounds {
+            min_lat,
+            min_lon,
+            max_lat,
+            max_lon,
+        }
+    }
 
     fn journey(number: u32) -> JourneyKey {
         JourneyKey {
@@ -1161,7 +1142,7 @@ mod tests {
         kind: Kv6Kind,
         at: &str,
         punctuality: Option<i32>,
-        position: Option<(f64, f64)>,
+        position: Option<LatLon>,
     ) -> Kv6Event {
         Kv6Event {
             kind,
@@ -1296,7 +1277,7 @@ mod tests {
                 Kv6Kind::OnRoute,
                 &at.to_string(),
                 None,
-                Some((latitude, 5.0)),
+                Some(LatLon::new(latitude, 5.0)),
             )]);
         }
         let history = state.vehicle_history(&id).unwrap();
@@ -1324,19 +1305,19 @@ mod tests {
             Kv6Kind::OnRoute,
             "2026-12-04T10:00:00Z",
             None,
-            Some((52.0, 5.0)),
+            Some(LatLon::new(52.0, 5.0)),
         );
         let mut end = event(
             Kv6Kind::End,
             "2026-12-04T10:30:00Z",
             None,
-            Some((52.1, 5.0)),
+            Some(LatLon::new(52.1, 5.0)),
         );
         let mut next = event(
             Kv6Kind::Departure,
             "2026-12-04T10:40:00Z",
             None,
-            Some((52.1, 5.001)),
+            Some(LatLon::new(52.1, 5.001)),
         );
         next.journey.journey_number = 31486;
         for report in [&mut first, &mut end, &mut next] {
@@ -1384,7 +1365,7 @@ mod tests {
             Kv6Kind::Departure,
             "2026-12-04T10:00:00Z",
             None,
-            Some((52.0, 5.0)),
+            Some(LatLon::new(52.0, 5.0)),
         )]);
         let batch = live.try_recv().unwrap();
         let [
@@ -1413,14 +1394,14 @@ mod tests {
             Kv6Kind::OnRoute,
             "2026-12-04T10:00:10Z",
             None,
-            Some((52.0, 5.0)),
+            Some(LatLon::new(52.0, 5.0)),
         )]);
         assert!(live.try_recv().is_err());
         state.apply_kv6([event(
             Kv6Kind::OnRoute,
             "2026-12-04T10:00:20Z",
             None,
-            Some((52.001, 5.0)),
+            Some(LatLon::new(52.001, 5.0)),
         )]);
         let batch = live.try_recv().unwrap();
         let [
@@ -1433,7 +1414,7 @@ mod tests {
         else {
             panic!("expected one move, got {batch:?}");
         };
-        assert_eq!(*previous, (52.0, 5.0));
+        assert_eq!(*previous, LatLon::new(52.0, 5.0));
         assert_eq!(position.bearing, Some(0.0));
 
         let bounds = rovapi_models::Bounds {
@@ -1450,7 +1431,7 @@ mod tests {
             &batch[..],
             [LiveChange::Forgotten {
                 id: VehicleId::from("GVB:2090".to_owned()),
-                last: (52.001, 5.0)
+                last: LatLon::new(52.001, 5.0)
             }]
         );
         assert!(state.live_positions(&bounds, 0).is_empty());
@@ -1465,20 +1446,20 @@ mod tests {
                 Kv6Kind::Departure,
                 "2026-12-04T10:05:00Z",
                 Some(60),
-                Some((52.37, 4.89)),
+                Some(LatLon::new(52.37, 4.89)),
             ),
             event(
                 Kv6Kind::OnRoute,
                 "2026-12-04T10:06:00Z",
                 Some(90),
-                Some((52.371, 4.89)),
+                Some(LatLon::new(52.371, 4.89)),
             ),
             // Delivered late: must not roll the state back.
             event(
                 Kv6Kind::Arrival,
                 "2026-12-04T10:04:00Z",
                 Some(10),
-                Some((52.0, 4.0)),
+                Some(LatLon::new(52.0, 4.0)),
             ),
         ]);
         let status = state
@@ -1489,10 +1470,10 @@ mod tests {
         let vehicle = state
             .vehicle(&VehicleKey::parse("GVB:2090").unwrap())
             .unwrap();
-        assert_eq!(vehicle.position, Some((52.371, 4.89)));
+        assert_eq!(vehicle.position, Some(LatLon::new(52.371, 4.89)));
         assert_eq!(vehicle.bearing, Some(0.0));
-        assert_eq!(state.vehicles_in_rect((52.0, 4.0), (53.0, 5.0)).len(), 1);
-        assert!(state.vehicles_in_rect((51.0, 4.0), (52.0, 5.0)).is_empty());
+        assert_eq!(state.vehicles_in(&rect(52.0, 4.0, 53.0, 5.0)).len(), 1);
+        assert!(state.vehicles_in(&rect(51.0, 4.0, 52.0, 5.0)).is_empty());
         assert!(
             state
                 .journey_by_realtime_id("GVB:19:31484", date(2026, 12, 5))

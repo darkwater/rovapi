@@ -14,11 +14,12 @@ use axum::extract::{
     Query, RawPathParams,
     rejection::{QueryRejection, RawPathParamsRejection},
 };
-use rovapi_models::MAX_LIMIT;
+use rovapi_models::{Bounds, MAX_LIMIT};
 
 use crate::{
     AppState,
     error::ApiError,
+    geo::LatLon,
     storage::{SqliteReader, SqliteStore, StorageError},
 };
 
@@ -71,16 +72,24 @@ pub(crate) fn list_limit(value: usize) -> Result<usize, ApiError> {
     limit(Some(value), value, MAX_LIMIT)
 }
 
-pub(crate) fn coordinate(latitude: f64, longitude: f64) -> Result<(f64, f64), ApiError> {
-    if latitude.is_finite()
-        && longitude.is_finite()
-        && (-90.0..=90.0).contains(&latitude)
-        && (-180.0..=180.0).contains(&longitude)
-    {
-        Ok((latitude, longitude))
+pub(crate) fn coordinate(latitude: f64, longitude: f64) -> Result<LatLon, ApiError> {
+    let position = LatLon::new(latitude, longitude);
+    if position.is_valid() {
+        Ok(position)
     } else {
         Err(ApiError::bad_request(
             "coordinates must be finite WGS84 latitude and longitude",
         ))
+    }
+}
+
+pub(crate) const INVALID_BOUNDS: &str =
+    "bounds must be WGS84 coordinates with minimums not above maximums";
+
+pub(crate) fn bounds(bounds: Bounds) -> Result<Bounds, ApiError> {
+    if bounds.is_valid() {
+        Ok(bounds)
+    } else {
+        Err(ApiError::bad_request(INVALID_BOUNDS))
     }
 }

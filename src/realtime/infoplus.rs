@@ -28,6 +28,7 @@ use jiff::{SignedDuration, Timestamp, civil::Date};
 use quick_xml::{Reader, events::Event};
 
 use super::{ParseError, kv6::parse_timestamp};
+use crate::geo::LatLon;
 
 /// A departure is cancelled by `WijzigingType` 32 (vervallen vertrek).
 const CANCELLED_DEPARTURE: u32 = 32;
@@ -127,7 +128,7 @@ pub struct TrainStop {
 pub struct TrainPosition {
     pub train_number: u32,
     /// WGS84 `(latitude, longitude)` of the unit reported most recently.
-    pub position: (f64, f64),
+    pub position: LatLon,
     pub speed_kmh: Option<f64>,
     /// Degrees clockwise from north; `None` below 10 km/h, where the GPS
     /// heading is unreliable.
@@ -560,8 +561,8 @@ pub fn parse_runs(xml: &[u8]) -> Result<Vec<TrainRun>, ParseError> {
     Ok(runs)
 }
 
-/// GPS time, `(latitude, longitude)`, speed and heading of one unit.
-type UnitFix = (Timestamp, (f64, f64), Option<f64>, Option<f64>);
+/// GPS time, position, speed and heading of one unit.
+type UnitFix = (Timestamp, LatLon, Option<f64>, Option<f64>);
 
 fn parse_unit_position(unit: &Elem) -> Option<UnitFix> {
     let number = |name: &str| unit.field(name)?.parse::<f64>().ok();
@@ -571,7 +572,7 @@ fn parse_unit_position(unit: &Elem) -> Option<UnitFix> {
     }
     Some((
         parse_timestamp(unit.field("GpsDatumTijd")?)?,
-        (latitude, longitude),
+        LatLon::new(latitude, longitude),
         number("Snelheid"),
         number("Richting"),
     ))
@@ -855,7 +856,10 @@ mod tests {
         let single = &positions[0];
         assert_eq!(single.train_number, 8747);
         assert_eq!(single.units, ["2013"]);
-        assert_eq!(single.position, (52.00912056690925, 4.657828224143073));
+        assert_eq!(
+            single.position,
+            LatLon::new(52.00912056690925, 4.657828224143073)
+        );
         assert_eq!(single.speed_kmh, Some(69.19));
         assert_eq!(single.heading, Some(75.978));
         assert_eq!(single.timestamp, at("2026-12-04T14:42:49Z").unwrap());
@@ -866,8 +870,8 @@ mod tests {
         assert_eq!(double.units.len(), 2);
         assert_eq!(double.timestamp, at("2026-12-04T14:42:47Z").unwrap());
         for position in &positions {
-            assert!((50.5..53.7).contains(&position.position.0));
-            assert!((3.0..7.5).contains(&position.position.1));
+            assert!((50.5..53.7).contains(&position.position.lat));
+            assert!((3.0..7.5).contains(&position.position.lon));
         }
     }
 

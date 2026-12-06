@@ -10,7 +10,7 @@ use rovapi_models::{
     VehicleTrip,
 };
 
-use super::{PathParam, QueryParams, coordinate, path, query, run};
+use super::{PathParam, QueryParams, bounds, path, query, run};
 use crate::{
     AppState,
     error::ApiError,
@@ -613,18 +613,12 @@ pub(crate) async fn in_rect(
     params: QueryParams<RectQuery>,
 ) -> Result<Json<Vec<Vehicle>>, ApiError> {
     let params = query(params)?;
-    let min = coordinate(params.min_lat, params.min_lon)?;
-    let max = coordinate(params.max_lat, params.max_lon)?;
-    if min.0 > max.0 || min.1 > max.1 {
-        return Err(ApiError::bad_request(
-            "minimum bounds must not exceed maximum bounds",
-        ));
-    }
+    let bounds = bounds(params.bounds())?;
     let realtime = realtime(&state)?;
-    let mut vehicles = realtime.vehicles_in_rect(min, max);
+    let mut vehicles = realtime.vehicles_in(&bounds);
     vehicles.sort_by(|left, right| left.0.cmp(&right.0));
     vehicles.truncate(params.limit);
-    let mut trains = realtime.train_positions_in_rect(min, max);
+    let mut trains = realtime.train_positions_in(&bounds);
     trains.sort_by_key(|train| train.train_number);
     trains.truncate(params.limit.saturating_sub(vehicles.len()));
     let mut described = describe(&state, vehicles).await?;
@@ -916,8 +910,8 @@ async fn describe_trains(
                 id: format!("{TRAIN_OPERATOR}:{}", train.train_number).into(),
                 operator: TRAIN_OPERATOR.to_owned(),
                 number: train.train_number,
-                latitude: Some(train.position.0),
-                longitude: Some(train.position.1),
+                latitude: Some(train.position.lat),
+                longitude: Some(train.position.lon),
                 bearing: train.heading,
                 delay_seconds,
                 activity: if moving {
@@ -998,8 +992,8 @@ async fn describe(
                 id: key.to_string().into(),
                 operator: key.data_owner,
                 number: key.number,
-                latitude: vehicle.position.map(|position| position.0),
-                longitude: vehicle.position.map(|position| position.1),
+                latitude: vehicle.position.map(|position| position.lat),
+                longitude: vehicle.position.map(|position| position.lon),
                 bearing: vehicle.bearing,
                 delay_seconds: vehicle.punctuality,
                 activity,

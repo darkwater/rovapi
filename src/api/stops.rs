@@ -8,7 +8,7 @@ use rovapi_models::{
 };
 
 use super::{
-    PathParam, QueryParams, coordinate, limit, list_limit, path, query, run,
+    PathParam, QueryParams, bounds, coordinate, limit, list_limit, path, query, run,
     vehicles::{ScheduledCall, call_codes, call_realtime, stop_alerts, train_numbers},
 };
 use crate::{
@@ -68,7 +68,7 @@ pub(crate) async fn nearby(
 ) -> Result<Json<Vec<NearbyStop>>, ApiError> {
     let params = query(params)?;
     let limit = list_limit(params.limit)?;
-    let (latitude, longitude) = coordinate(params.lat, params.lon)?;
+    let centre = coordinate(params.lat, params.lon)?;
     let window = lines_window(params.from, params.hours)?;
     if !(0.0..=MAX_NEARBY_RADIUS_METRES).contains(&params.radius) {
         return Err(ApiError::bad_request(format!(
@@ -77,7 +77,7 @@ pub(crate) async fn nearby(
     }
     Ok(Json(
         run(&state, move |store, _| {
-            store.nearby_stops(latitude, longitude, params.radius, limit, window)
+            store.nearby_stops(centre, params.radius, limit, window)
         })
         .await?,
     ))
@@ -98,16 +98,10 @@ pub(crate) async fn in_rect(
         .lines
         .then(|| lines_window(params.from, params.hours))
         .transpose()?;
-    let min = coordinate(params.min_lat, params.min_lon)?;
-    let max = coordinate(params.max_lat, params.max_lon)?;
-    if min.0 > max.0 || min.1 > max.1 {
-        return Err(ApiError::bad_request(
-            "minimum bounds must not exceed maximum bounds",
-        ));
-    }
+    let bounds = bounds(params.bounds())?;
     Ok(Json(
         run(&state, move |store, _| {
-            store.stops_in_rect(min, max, limit, window)
+            store.stops_in_rect(&bounds, limit, window)
         })
         .await?,
     ))

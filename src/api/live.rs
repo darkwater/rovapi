@@ -30,7 +30,8 @@ use rovapi_models::{
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
 use tracing::{debug, warn};
 
-use super::{coordinate, run};
+use super::{INVALID_BOUNDS, run};
+use crate::geo::LatLon;
 use crate::{
     AppState,
     error::ApiError,
@@ -146,12 +147,8 @@ fn parse(text: &str) -> Result<LiveRequest, String> {
     let request: LiveRequest =
         serde_json::from_str(text).map_err(|error| format!("invalid request: {error}"))?;
     let LiveRequest::Subscribe { bounds, trail } = &request;
-    let valid = coordinate(bounds.min_lat, bounds.min_lon).is_ok()
-        && coordinate(bounds.max_lat, bounds.max_lon).is_ok()
-        && bounds.min_lat <= bounds.max_lat
-        && bounds.min_lon <= bounds.max_lon;
-    if !valid {
-        return Err("bounds must be WGS84 coordinates with minimums not above maximums".to_owned());
+    if !bounds.is_valid() {
+        return Err(INVALID_BOUNDS.to_owned());
     }
     if *trail > MAX_LIVE_TRAIL {
         return Err(format!("trail must be at most {MAX_LIVE_TRAIL}"));
@@ -162,7 +159,7 @@ fn parse(text: &str) -> Result<LiveRequest, String> {
 /// What a subscriber with `bounds` should hear about a batch: the vehicles
 /// now inside, and those that left.
 fn filter(batch: &LiveBatch, bounds: &Bounds) -> (Vec<Located>, Vec<VehicleId>) {
-    let inside = |(latitude, longitude): (f64, f64)| bounds.contains(latitude, longitude);
+    let inside = |position: LatLon| bounds.contains(position.lat, position.lon);
     let mut updates = Vec::new();
     let mut removals = Vec::new();
     for change in batch.iter() {
@@ -172,7 +169,7 @@ fn filter(batch: &LiveBatch, bounds: &Bounds) -> (Vec<Located>, Vec<VehicleId>) 
                 position,
                 run,
             } => {
-                if inside((position.latitude, position.longitude)) {
+                if bounds.contains(position.latitude, position.longitude) {
                     updates.push((position.clone(), run.clone()));
                 } else if previous.is_some_and(inside) {
                     removals.push(position.id.clone());
@@ -332,7 +329,7 @@ mod tests {
 
     fn moved(id: &str, previous: Option<(f64, f64)>, now: (f64, f64)) -> LiveChange {
         LiveChange::Moved {
-            previous,
+            previous: previous.map(|(lat, lon)| LatLon::new(lat, lon)),
             position: LivePosition {
                 id: VehicleId::from(id.to_owned()),
                 latitude: now.0,
@@ -363,11 +360,11 @@ mod tests {
             moved("A:4", Some((52.3, 5.1)), (52.19, 5.1)),
             LiveChange::Forgotten {
                 id: VehicleId::from("A:5".to_owned()),
-                last: (52.1, 5.1),
+                last: LatLon::new(52.1, 5.1),
             },
             LiveChange::Forgotten {
                 id: VehicleId::from("A:6".to_owned()),
-                last: (50.0, 5.1),
+                last: LatLon::new(50.0, 5.1),
             },
         ]
         .into();

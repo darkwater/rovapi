@@ -3,7 +3,8 @@
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use quick_xml::{Reader, events::Event};
 
-use super::{JourneyKey, Kv6Event, Kv6Kind, ParseError, rd};
+use super::{JourneyKey, Kv6Event, Kv6Kind, ParseError};
+use crate::geo::Rd;
 
 /// A minimal element tree with namespace prefixes stripped.
 #[derive(Debug, Default)]
@@ -142,7 +143,7 @@ fn parse_event(kind: Kv6Kind, node: &Node) -> Option<Kv6Event> {
     let (journey, reinforcement) = parse_journey(node)?;
     let timestamp = parse_timestamp(node.field("timestamp")?)?;
     let position = match (optional::<f64>(node, "rd-x"), optional::<f64>(node, "rd-y")) {
-        (Some(x), Some(y)) if x > 0.0 && y > 0.0 => Some(rd::to_wgs84(x, y)),
+        (Some(x), Some(y)) if x > 0.0 && y > 0.0 => Some(Rd::new(x, y).to_wgs84()),
         _ => None,
     };
     Some(Kv6Event {
@@ -183,6 +184,7 @@ pub fn parse(xml: &[u8]) -> Result<Vec<Kv6Event>, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geo::LatLon;
 
     const GVB: &[u8] = include_bytes!("../../tests/fixtures/ndov/kv6-gvb-default-namespace.xml");
     const ARR: &[u8] = include_bytes!("../../tests/fixtures/ndov/kv6-arr-naive-timestamps.xml");
@@ -193,8 +195,8 @@ mod tests {
         events.iter().filter(|event| event.kind == kind).count()
     }
 
-    fn plausible(position: (f64, f64)) -> bool {
-        (50.5..53.7).contains(&position.0) && (3.0..7.5).contains(&position.1)
+    fn plausible(position: LatLon) -> bool {
+        (50.5..53.7).contains(&position.lat) && (3.0..7.5).contains(&position.lon)
     }
 
     #[test]

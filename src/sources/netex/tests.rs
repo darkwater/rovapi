@@ -100,7 +100,7 @@ fn operators_lines_and_stops() {
     assert_eq!(azartplein.user_stop_code.as_deref(), Some("08013"));
     assert_eq!(azartplein.name, "Azartplein");
     assert_eq!(azartplein.quay_code.as_deref(), Some("NL:Q:30007007"));
-    let (lat, lon) = azartplein.position.unwrap();
+    let LatLon { lat, lon } = azartplein.position.unwrap();
     assert!((lat - 52.3766).abs() < 0.001 && (lon - 4.9373).abs() < 0.001);
     assert_eq!(table.stop_points[1].quay_code, None);
 }
@@ -218,8 +218,13 @@ fn shapes_follow_the_route_with_distances() {
     );
     // Link lengths use the declared distances: 700, 100 and 500 metres.
     let last = shape.points.last().unwrap();
-    assert!((last.2 - 1300.0).abs() < 1e-6, "{last:?}");
-    assert!(shape.points.windows(2).all(|w| w[0].2 <= w[1].2));
+    assert!((last.distance - 1300.0).abs() < 1e-6, "{last:?}");
+    assert!(
+        shape
+            .points
+            .windows(2)
+            .all(|w| w[0].distance <= w[1].distance)
+    );
     // The joints between links are not repeated: 3 + 2 + 2 points, 2 shared.
     assert_eq!(shape.points.len(), 5);
     let distances: Vec<_> = journey(&table, 31484)
@@ -363,7 +368,7 @@ fn netex_real_files() {
                 .stop_points
                 .iter()
                 .map(|s| {
-                    let (lat, lon) = s.position.unwrap_or_default();
+                    let LatLon { lat, lon } = s.position.unwrap_or_default();
                     (s.id.as_str(), format!("{lat:.6},{lon:.6}"))
                 })
                 .collect();

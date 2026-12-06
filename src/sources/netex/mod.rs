@@ -24,6 +24,8 @@ use std::{fmt, io::BufRead};
 
 use jiff::{Timestamp, civil::Date};
 
+use crate::geo::{LatLon, PathPoint};
+
 use xml::{Flow, scan as scan_xml};
 
 /// An error while reading a NeTEx file.
@@ -105,8 +107,8 @@ pub struct StopPoint {
     /// The `UserStopCode` private code.
     pub user_stop_code: Option<String>,
     pub name: String,
-    /// WGS84 `(latitude, longitude)`, converted from RD New.
-    pub position: Option<(f64, f64)>,
+    /// Converted from RD New.
+    pub position: Option<LatLon>,
     /// The CHB quay code (`NL:Q:30007007`) from the stop assignment.
     pub quay_code: Option<String>,
 }
@@ -116,8 +118,7 @@ pub struct StopPoint {
 pub struct Shape {
     /// The NeTEx route id.
     pub id: String,
-    /// `(latitude, longitude, metres from the start)`.
-    pub points: Vec<(f64, f64, f64)>,
+    pub points: Vec<PathPoint>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

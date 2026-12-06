@@ -29,6 +29,7 @@ use super::{
     netex::{NetexHeader, NetexTimetable},
     rail_shapes::{LegCache, RailNetwork},
 };
+use crate::geo::{LatLon, PathPoint};
 use crate::gtfs::GtfsTime;
 
 const TIMEZONE: &str = "Europe/Amsterdam";
@@ -154,7 +155,7 @@ struct StopRow {
     name: String,
     /// The town, where the name alone does not say where the stop is.
     town: Option<String>,
-    position: Option<(f64, f64)>,
+    position: Option<LatLon>,
     location_type: u8,
     parent: Option<String>,
     platform_code: Option<String>,
@@ -209,9 +210,9 @@ impl FeedBuilder {
                 .collect();
             let centre = (!positions.is_empty()).then(|| {
                 let count = positions.len() as f64;
-                (
-                    positions.iter().map(|position| position.0).sum::<f64>() / count,
-                    positions.iter().map(|position| position.1).sum::<f64>() / count,
+                LatLon::new(
+                    positions.iter().map(|position| position.lat).sum::<f64>() / count,
+                    positions.iter().map(|position| position.lon).sum::<f64>() / count,
                 )
             });
             for quay in place.quays {
@@ -648,7 +649,7 @@ impl FeedBuilder {
                         .map(|call| call.station.clone())
                         .collect();
                     if !shapes.contains_key(&codes) {
-                        let positioned: Vec<(usize, (f64, f64))> = service
+                        let positioned: Vec<(usize, LatLon)> = service
                             .calls
                             .iter()
                             .enumerate()
@@ -674,15 +675,13 @@ impl FeedBuilder {
                         } else {
                             let id = format!("rail:{}", shapes.len() + 1);
                             self.shape_ids.insert(id.clone());
-                            for (sequence, (latitude, longitude, distance)) in
-                                line.points.iter().enumerate()
-                            {
+                            for (sequence, point) in line.points.iter().enumerate() {
                                 self.shapes.row([
                                     id.as_str(),
-                                    &format!("{latitude:.6}"),
-                                    &format!("{longitude:.6}"),
+                                    &format!("{:.6}", point.position.lat),
+                                    &format!("{:.6}", point.position.lon),
                                     &(sequence + 1).to_string(),
-                                    &format!("{distance:.1}"),
+                                    &format!("{:.1}", point.distance),
                                 ])?;
                             }
                             shapes.insert(codes.clone(), Some((id, distances)));
@@ -874,7 +873,7 @@ impl FeedBuilder {
         &mut self,
         id: &str,
         file_index: usize,
-        points: &[(f64, f64, f64)],
+        points: &[PathPoint],
     ) -> Result<String, BuildError> {
         let id = if self.shape_ids.contains(id) {
             format!("{id}@{file_index}")
@@ -882,13 +881,13 @@ impl FeedBuilder {
             id.to_owned()
         };
         self.shape_ids.insert(id.clone());
-        for (sequence, (latitude, longitude, distance)) in points.iter().enumerate() {
+        for (sequence, point) in points.iter().enumerate() {
             self.shapes.row([
                 id.as_str(),
-                &format!("{latitude:.6}"),
-                &format!("{longitude:.6}"),
+                &format!("{:.6}", point.position.lat),
+                &format!("{:.6}", point.position.lon),
                 &(sequence + 1).to_string(),
-                &format!("{distance:.1}"),
+                &format!("{:.1}", point.distance),
             ])?;
         }
         Ok(id)
@@ -946,10 +945,10 @@ impl FeedBuilder {
                 id.as_str(),
                 row.name.as_str(),
                 &row.position
-                    .map(|p| format!("{:.6}", p.0))
+                    .map(|p| format!("{:.6}", p.lat))
                     .unwrap_or_default(),
                 &row.position
-                    .map(|p| format!("{:.6}", p.1))
+                    .map(|p| format!("{:.6}", p.lon))
                     .unwrap_or_default(),
                 &row.location_type.to_string(),
                 row.parent.as_deref().unwrap_or(""),

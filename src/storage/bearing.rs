@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 
-const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
+use crate::geo::{LatLon, Plane, Xy};
+
 /// Half the length of the shape stretch whose direction is the heading.
 const HEADING_HALF_SPAN_METRES: f64 = 15.0;
 /// How far a stop may be from its shape and still be placed on it.
@@ -22,8 +23,8 @@ pub(super) const MIN_AGREEMENT: f64 = 0.8;
 
 /// A shape in a local flat projection, with arc length along it.
 pub(super) struct Shape {
-    origin: (f64, f64),
-    points: Vec<(f64, f64)>,
+    plane: Plane,
+    points: Vec<Xy>,
     /// Arc length at each point, in metres.
     arc: Vec<f64>,
     /// The feed's `shape_dist_traveled` at each point, when every point has one.
@@ -31,29 +32,28 @@ pub(super) struct Shape {
 }
 
 impl Shape {
-    /// Builds a shape from `(latitude, longitude, shape_dist_traveled)` points.
-    pub(super) fn new(points: &[(f64, f64, Option<f64>)]) -> Option<Self> {
-        let &(latitude, longitude, _) = points.first()?;
-        let origin = (latitude, longitude);
-        let projected: Vec<_> = points
+    /// Builds a shape from its points and their `shape_dist_traveled`.
+    pub(super) fn new(points: &[(LatLon, Option<f64>)]) -> Option<Self> {
+        let plane = Plane::at(points.first()?.0);
+        let projected: Vec<Xy> = points
             .iter()
-            .map(|&(latitude, longitude, _)| project(origin, (latitude, longitude)))
+            .map(|&(position, _)| plane.project(position))
             .collect();
         let mut arc = Vec::with_capacity(projected.len());
         let mut length = 0.0;
         for (index, point) in projected.iter().enumerate() {
             if index > 0 {
-                length += distance(projected[index - 1], *point);
+                length += projected[index - 1].distance(*point);
             }
             arc.push(length);
         }
         let feed_distance = points
             .iter()
-            .map(|point| point.2)
+            .map(|point| point.1)
             .collect::<Option<Vec<_>>>()
             .filter(|distances| distances.windows(2).all(|pair| pair[0] <= pair[1]));
         (length > 0.0).then_some(Self {
-            origin,
+            plane,
             points: projected,
             arc,
             feed_distance,
@@ -65,30 +65,27 @@ impl Shape {
     }
 
     /// The position at arc length `at`, clamped to the shape.
-    fn point_at(&self, at: f64) -> (f64, f64) {
+    fn point_at(&self, at: f64) -> Xy {
         let at = at.clamp(0.0, self.length());
         let index = self
             .arc
             .partition_point(|&arc| arc <= at)
             .clamp(1, self.arc.len() - 1);
-        let (start, end) = (self.points[index - 1], self.points[index]);
         let span = self.arc[index] - self.arc[index - 1];
         let fraction = if span > 0.0 {
             (at - self.arc[index - 1]) / span
         } else {
             0.0
         };
-        (
-            start.0 + (end.0 - start.0) * fraction,
-            start.1 + (end.1 - start.1) * fraction,
-        )
+        self.points[index - 1].lerp(self.points[index], fraction)
     }
 
     /// Heading in radians clockwise from north at arc length `at`.
     fn heading_at(&self, at: f64) -> Option<f64> {
         let from = self.point_at(at - HEADING_HALF_SPAN_METRES);
         let to = self.point_at(at + HEADING_HALF_SPAN_METRES);
-        (distance(from, to) >= 1.0).then(|| (to.0 - from.0).atan2(to.1 - from.1))
+        let direction = to - from;
+        (direction.length() >= 1.0).then(|| direction.east.atan2(direction.north))
     }
 
     /// Arc length of the feed distance `value`, if the feed gives distances.
@@ -111,15 +108,14 @@ impl Shape {
 
     /// Projects `point` onto the shape at or after arc length `after`,
     /// preferring the first pass when the shape comes near it more than once.
-    fn project_after(&self, point: (f64, f64), after: f64) -> Option<f64> {
+    fn project_after(&self, point: Xy, after: f64) -> Option<f64> {
         let first = self
             .arc
             .partition_point(|&arc| arc <= after)
             .saturating_sub(1);
         let candidates: Vec<(f64, f64)> = (first..self.points.len() - 1)
             .map(|index| {
-                let (start, end) = (self.points[index], self.points[index + 1]);
-                let (offset, gap) = project_onto_segment(point, start, end);
+                let (offset, gap) = point.onto_segment(self.points[index], self.points[index + 1]);
                 (gap, self.arc[index] + offset)
             })
             .filter(|&(_, at)| at >= after)
@@ -137,12 +133,12 @@ impl Shape {
             .map(|(_, at)| at)
     }
 
-    /// Headings at each stop of a pattern along this shape. `stops` are
-    /// `(latitude, longitude)` positions and `feed_distances` their
-    /// `shape_dist_traveled`, both in calling order.
+    /// Headings at each stop of a pattern along this shape. `stops` are the
+    /// stops' positions and `feed_distances` their `shape_dist_traveled`,
+    /// both in calling order.
     pub(super) fn stop_headings(
         &self,
-        stops: &[Option<(f64, f64)>],
+        stops: &[Option<LatLon>],
         feed_distances: &[Option<f64>],
     ) -> Vec<Option<f64>> {
         let mut progress = 0.0;
@@ -150,12 +146,12 @@ impl Shape {
             .iter()
             .zip(feed_distances)
             .map(|(&stop, &feed_distance)| {
-                let stop = project(self.origin, stop?);
+                let stop = self.plane.project(stop?);
                 let by_distance = feed_distance
                     .and_then(|value| self.arc_at_feed_distance(value))
                     .filter(|&at| {
                         at >= progress - MAX_SNAP_METRES
-                            && distance(self.point_at(at), stop) <= MAX_SNAP_METRES
+                            && self.point_at(at).distance(stop) <= MAX_SNAP_METRES
                     });
                 let at = by_distance.or_else(|| self.project_after(stop, progress))?;
                 progress = progress.max(at);
@@ -167,52 +163,30 @@ impl Shape {
 
 /// Trip-weighted circular mean of headings per stop.
 #[derive(Default)]
-pub(super) struct Bearings(HashMap<i64, (f64, f64, f64)>);
+pub(super) struct Bearings(HashMap<i64, Resultant>);
+
+/// The sum of weighted unit vectors.
+#[derive(Default)]
+struct Resultant {
+    direction: Xy,
+    weight: f64,
+}
 
 impl Bearings {
     pub(super) fn add(&mut self, stop: i64, heading: f64, weight: f64) {
-        let entry = self.0.entry(stop).or_default();
-        entry.0 += weight * heading.sin();
-        entry.1 += weight * heading.cos();
-        entry.2 += weight;
+        let sum = self.0.entry(stop).or_default();
+        sum.direction.east += weight * heading.sin();
+        sum.direction.north += weight * heading.cos();
+        sum.weight += weight;
     }
 
     /// Stops with agreeing headings and their bearing in degrees `[0, 360)`.
     pub(super) fn finish(self) -> impl Iterator<Item = (i64, f64)> {
         self.0
             .into_iter()
-            .filter(|&(_, (east, north, weight))| east.hypot(north) / weight >= MIN_AGREEMENT)
-            .map(|(stop, (east, north, _))| {
-                let degrees = east.atan2(north).to_degrees().rem_euclid(360.0);
-                (stop, ((degrees * 10.0).round() / 10.0) % 360.0)
-            })
+            .filter(|(_, sum)| sum.direction.length() / sum.weight >= MIN_AGREEMENT)
+            .map(|(stop, sum)| (stop, sum.direction.heading()))
     }
-}
-
-/// Equirectangular projection around `origin`: metres east and north.
-fn project(origin: (f64, f64), point: (f64, f64)) -> (f64, f64) {
-    let scale = origin.0.to_radians().cos();
-    (
-        (point.1 - origin.1).to_radians() * EARTH_RADIUS_METRES * scale,
-        (point.0 - origin.0).to_radians() * EARTH_RADIUS_METRES,
-    )
-}
-
-fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
-    (b.0 - a.0).hypot(b.1 - a.1)
-}
-
-/// Offset along the segment of the closest point, and the distance to it.
-fn project_onto_segment(point: (f64, f64), start: (f64, f64), end: (f64, f64)) -> (f64, f64) {
-    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
-    let length_squared = dx * dx + dy * dy;
-    let t = if length_squared > 0.0 {
-        (((point.0 - start.0) * dx + (point.1 - start.1) * dy) / length_squared).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let closest = (start.0 + t * dx, start.1 + t * dy);
-    (t * length_squared.sqrt(), distance(point, closest))
 }
 
 #[cfg(test)]
@@ -227,8 +201,15 @@ mod tests {
         heading.unwrap().to_degrees().rem_euclid(360.0)
     }
 
+    fn at(lat: f64, lon: f64) -> Option<LatLon> {
+        Some(LatLon::new(lat, lon))
+    }
+
     fn shape(points: &[(f64, f64)]) -> Shape {
-        let points: Vec<_> = points.iter().map(|&(lat, lon)| (lat, lon, None)).collect();
+        let points: Vec<_> = points
+            .iter()
+            .map(|&(lat, lon)| (LatLon::new(lat, lon), None))
+            .collect();
         Shape::new(&points).unwrap()
     }
 
@@ -237,8 +218,8 @@ mod tests {
         // East along a street, then a sharp turn north 40 m after the stop.
         let street = shape(&[(LAT, LON), (LAT, LON + 0.002), (LAT + 0.003, LON + 0.002)]);
         let stops = [
-            Some((LAT + 0.0001, LON + 0.0014)),
-            Some((LAT + 0.002, LON + 0.0021)),
+            at(LAT + 0.0001, LON + 0.0014),
+            at(LAT + 0.002, LON + 0.0021),
         ];
         let headings = street.stop_headings(&stops, &[None, None]);
         assert!((degrees(headings[0]) - 90.0).abs() < 1.0);
@@ -256,8 +237,8 @@ mod tests {
         ]);
         // The same kerb position is visited outbound first, then inbound.
         let stops = [
-            Some((LAT + 0.00005, LON + 0.002)),
-            Some((LAT + 0.00015, LON + 0.001)),
+            at(LAT + 0.00005, LON + 0.002),
+            at(LAT + 0.00015, LON + 0.001),
         ];
         let headings = line.stop_headings(&stops, &[None, None]);
         assert!((degrees(headings[0]) - 90.0).abs() < 1.0);
@@ -267,28 +248,25 @@ mod tests {
     #[test]
     fn feed_distances_place_stops_when_consistent() {
         let points = [
-            (LAT, LON, Some(0.0)),
-            (LAT, LON + 0.002, Some(137.0)),
-            (LAT + 0.002, LON + 0.002, Some(359.0)),
+            (LatLon::new(LAT, LON), Some(0.0)),
+            (LatLon::new(LAT, LON + 0.002), Some(137.0)),
+            (LatLon::new(LAT + 0.002, LON + 0.002), Some(359.0)),
         ];
         let line = Shape::new(&points).unwrap();
         // The stop sits near the corner; its feed distance says it is on the
         // northbound leg, which geometry alone could not decide.
-        let stops = [Some((LAT + 0.0001, LON + 0.002))];
+        let stops = [at(LAT + 0.0001, LON + 0.002)];
         let heading = line.stop_headings(&stops, &[Some(160.0)])[0];
         assert!(degrees(heading).min(360.0 - degrees(heading)) < 1.0);
         // A distance that would place it far away is ignored.
-        let heading = line.stop_headings(&[Some((LAT, LON + 0.0005))], &[Some(300.0)])[0];
+        let heading = line.stop_headings(&[at(LAT, LON + 0.0005)], &[Some(300.0)])[0];
         assert!((degrees(heading) - 90.0).abs() < 1.0);
     }
 
     #[test]
     fn stops_far_from_the_shape_are_skipped() {
         let line = shape(&[(LAT, LON), (LAT, LON + 0.002)]);
-        assert_eq!(
-            line.stop_headings(&[Some((LAT + 0.01, LON))], &[None]),
-            [None]
-        );
+        assert_eq!(line.stop_headings(&[at(LAT + 0.01, LON)], &[None]), [None]);
     }
 
     #[test]

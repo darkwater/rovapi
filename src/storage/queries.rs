@@ -9,17 +9,17 @@ use std::{
 
 use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 use rovapi_models::{
-    Agency, BoardingRule, Departure, DeparturesPage, DestinationCall, FeedInfo, LocationType, Mode,
-    NearbyStop, Pattern, Route, RouteDetails, RouteSummary, RouteTripsPage, ScheduleMetadata,
-    ScheduledTrip, Stop, StopCall, StopDetails, StopLine, StopRef, StopWithLines, StopsInRect,
-    TripDetails, TripShape, TripSummary, gtfs_tristate,
+    Agency, BoardingRule, Bounds, Departure, DeparturesPage, DestinationCall, FeedInfo,
+    LocationType, Mode, NearbyStop, Pattern, Route, RouteDetails, RouteSummary, RouteTripsPage,
+    ScheduleMetadata, ScheduledTrip, Stop, StopCall, StopDetails, StopLine, StopRef, StopWithLines,
+    StopsInRect, TripDetails, TripShape, TripSummary, gtfs_tristate,
 };
 use rusqlite::{OptionalExtension, Row, named_params, params, types::Value};
 
 use super::{SqliteStore, StorageError};
+use crate::geo::{EARTH_RADIUS_METRES, LatLon};
 use crate::gtfs::service_day;
 
-const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
 /// Departures are looked up this far ahead of the requested start.
 const DEPARTURE_HORIZON: SignedDuration = SignedDuration::from_hours(24);
 
@@ -224,14 +224,14 @@ impl SqliteStore {
     /// Stops (not stations) with departing lines within `radius_metres`, nearest first.
     pub fn nearby_stops(
         &self,
-        latitude: f64,
-        longitude: f64,
+        centre: LatLon,
         radius_metres: f64,
         limit: usize,
         window: LinesWindow,
     ) -> Result<Vec<NearbyStop>, StorageError> {
         let latitude_delta = (radius_metres / EARTH_RADIUS_METRES).to_degrees();
-        let longitude_delta = latitude_delta / latitude.to_radians().cos().abs().max(f64::EPSILON);
+        let longitude_delta =
+            latitude_delta / centre.lat.to_radians().cos().abs().max(f64::EPSILON);
         let mut statement = self.connection.prepare_cached(&format!(
             "SELECT s.id, {STOP_COLUMNS}
              FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {STOP_JOIN}
@@ -241,10 +241,10 @@ impl SqliteStore {
         ))?;
         let rows = statement.query_map(
             params![
-                latitude - latitude_delta,
-                latitude + latitude_delta,
-                longitude - longitude_delta,
-                longitude + longitude_delta,
+                centre.lat - latitude_delta,
+                centre.lat + latitude_delta,
+                centre.lon - longitude_delta,
+                centre.lon + longitude_delta,
             ],
             map_stop_with_id,
         )?;
@@ -255,7 +255,7 @@ impl SqliteStore {
             else {
                 continue;
             };
-            let distance = haversine_metres(latitude, longitude, stop_latitude, stop_longitude);
+            let distance = centre.distance(LatLon::new(stop_latitude, stop_longitude));
             if distance <= radius_metres {
                 candidates.push((distance, id, stop));
             }
@@ -288,8 +288,7 @@ impl SqliteStore {
 
     pub fn stops_in_rect(
         &self,
-        (min_latitude, min_longitude): (f64, f64),
-        (max_latitude, max_longitude): (f64, f64),
+        bounds: &Bounds,
         limit: usize,
         lines: Option<LinesWindow>,
     ) -> Result<StopsInRect, StorageError> {
@@ -302,10 +301,10 @@ impl SqliteStore {
         ))?;
         let rows = statement.query_map(
             params![
-                min_latitude,
-                min_longitude,
-                max_latitude,
-                max_longitude,
+                bounds.min_lat,
+                bounds.min_lon,
+                bounds.max_lat,
+                bounds.max_lon,
                 limit as i64 + 1
             ],
             map_stop_with_id,
@@ -1462,16 +1461,6 @@ fn fts_prefix_query(query: &str) -> Option<String> {
         .map(|term| format!("\"{term}\"*"))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" "))
-}
-
-fn haversine_metres(from_lat: f64, from_lon: f64, to_lat: f64, to_lon: f64) -> f64 {
-    let latitude_delta = (to_lat - from_lat).to_radians();
-    let longitude_delta = (to_lon - from_lon).to_radians();
-    let a = (latitude_delta / 2.0).sin().powi(2)
-        + from_lat.to_radians().cos()
-            * to_lat.to_radians().cos()
-            * (longitude_delta / 2.0).sin().powi(2);
-    2.0 * EARTH_RADIUS_METRES * a.sqrt().asin()
 }
 
 #[cfg(test)]

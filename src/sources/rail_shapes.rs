@@ -16,7 +16,8 @@ use std::{
 
 use serde::Deserialize;
 
-const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
+use crate::geo::{LatLon, PathPoint};
+
 /// Grid cell size of the snapping index, in degrees.
 const CELL_DEGREES: f64 = 0.005;
 /// Farthest a station may be from a running line to be snapped to it.
@@ -81,7 +82,7 @@ struct Tags {
 
 /// The track graph.
 pub struct RailNetwork {
-    positions: Vec<(f64, f64)>,
+    positions: Vec<LatLon>,
     /// Outgoing edges per node: (target, cost, length in metres).
     edges: Vec<Vec<(u32, f32, f32)>>,
     /// Whether a node lies on a running line (not only yards or sidings).
@@ -92,8 +93,7 @@ pub struct RailNetwork {
 /// A route line through a sequence of waypoints.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoutedLine {
-    /// `(latitude, longitude, metres along the line)`.
-    pub points: Vec<(f64, f64, f64)>,
+    pub points: Vec<PathPoint>,
     /// Distance along the line at which each waypoint lies.
     pub waypoint_distances: Vec<f64>,
     /// Waypoint legs that had to be drawn as straight lines.
@@ -116,7 +116,7 @@ impl RailNetwork {
         for element in &response.elements {
             if element.kind == ElementKind::Node {
                 index.insert(element.id, positions.len() as u32);
-                positions.push((element.lat, element.lon));
+                positions.push(LatLon::new(element.lat, element.lon));
             }
         }
         let mut edges = vec![Vec::new(); positions.len()];
@@ -159,7 +159,7 @@ impl RailNetwork {
     }
 
     /// The nearest running-line node within [`MAX_SNAP_METRES`].
-    fn snap(&self, point: (f64, f64)) -> Option<u32> {
+    fn snap(&self, point: LatLon) -> Option<u32> {
         let (row, column) = cell(point);
         let reach = (MAX_SNAP_METRES / 111_000.0 / CELL_DEGREES).ceil() as i32 + 1;
         let mut best: Option<(f64, u32)> = None;
@@ -227,11 +227,11 @@ impl RailNetwork {
         None
     }
 
-    /// Routes a line through `waypoints` (latitude, longitude), reusing legs
-    /// from `cache` across calls.
-    pub fn route(&self, waypoints: &[(f64, f64)], cache: &mut LegCache) -> RoutedLine {
+    /// Routes a line through `waypoints`, reusing legs from `cache` across
+    /// calls.
+    pub fn route(&self, waypoints: &[LatLon], cache: &mut LegCache) -> RoutedLine {
         let snapped: Vec<Option<u32>> = waypoints.iter().map(|&point| self.snap(point)).collect();
-        let mut points: Vec<(f64, f64)> = Vec::new();
+        let mut points: Vec<LatLon> = Vec::new();
         let mut waypoint_indices = Vec::with_capacity(waypoints.len());
         let mut straight_legs = 0;
         for (index, &waypoint) in waypoints.iter().enumerate() {
@@ -288,14 +288,17 @@ impl RailNetwork {
         let mut measured = Vec::with_capacity(points.len());
         for (index, &point) in points.iter().enumerate() {
             if index > 0 {
-                along += distance(points[index - 1], point);
+                along += points[index - 1].distance(point);
             }
-            measured.push((point.0, point.1, (along * 10.0).round() / 10.0));
+            measured.push(PathPoint {
+                position: point,
+                distance: (along * 10.0).round() / 10.0,
+            });
         }
         RoutedLine {
             waypoint_distances: waypoint_indices
                 .iter()
-                .map(|&index| measured[index].2)
+                .map(|&index| measured[index].distance)
                 .collect(),
             points: measured,
             straight_legs,
@@ -344,18 +347,15 @@ fn cost_factor(tags: &Tags) -> f64 {
     }
 }
 
-fn cell((latitude, longitude): (f64, f64)) -> (i32, i32) {
+fn cell(position: LatLon) -> (i32, i32) {
     (
-        (latitude / CELL_DEGREES).floor() as i32,
-        (longitude / CELL_DEGREES).floor() as i32,
+        (position.lat / CELL_DEGREES).floor() as i32,
+        (position.lon / CELL_DEGREES).floor() as i32,
     )
 }
 
-fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
-    let scale = ((a.0 + b.0) / 2.0).to_radians().cos();
-    let north = (b.0 - a.0).to_radians() * EARTH_RADIUS_METRES;
-    let east = (b.1 - a.1).to_radians() * EARTH_RADIUS_METRES * scale;
-    east.hypot(north)
+fn distance(a: LatLon, b: LatLon) -> f64 {
+    a.distance(b)
 }
 
 #[cfg(test)]
@@ -380,12 +380,15 @@ mod tests {
     fn routes_along_running_lines_and_measures_waypoints() {
         let network = RailNetwork::from_overpass_json(NETWORK.as_bytes()).unwrap();
         let mut cache = LegCache::default();
-        let line = network.route(&[(52.0001, 5.0001), (52.0199, 5.0201)], &mut cache);
+        let line = network.route(
+            &[LatLon::new(52.0001, 5.0001), LatLon::new(52.0199, 5.0201)],
+            &mut cache,
+        );
         assert_eq!(line.straight_legs, 0);
         let path: Vec<_> = line
             .points
             .iter()
-            .map(|&(lat, lon, _)| (lat, lon))
+            .map(|point| (point.position.lat, point.position.lon))
             .collect();
         // Stays on the main line rather than the yard, then turns north.
         assert_eq!(
@@ -399,7 +402,7 @@ mod tests {
             ]
         );
         assert_eq!(line.waypoint_distances[0], 0.0);
-        let total = line.points.last().unwrap().2;
+        let total = line.points.last().unwrap().distance;
         assert_eq!(line.waypoint_distances[1], total);
         assert!((total - (1369.0 + 2224.0)).abs() < 20.0, "{total}");
     }
@@ -409,7 +412,10 @@ mod tests {
         let network = RailNetwork::from_overpass_json(NETWORK.as_bytes()).unwrap();
         let mut cache = LegCache::default();
         // The second waypoint is far from any track.
-        let line = network.route(&[(52.0, 5.0), (52.5, 5.5)], &mut cache);
+        let line = network.route(
+            &[LatLon::new(52.0, 5.0), LatLon::new(52.5, 5.5)],
+            &mut cache,
+        );
         assert_eq!(line.straight_legs, 1);
         assert_eq!(line.points.len(), 2);
     }
@@ -455,7 +461,7 @@ mod live {
         let mut cache = LegCache::default();
         let (mut legs, mut straight, mut unpositioned) = (0, 0, 0);
         for codes in patterns.keys() {
-            let waypoints: Vec<(f64, f64)> = codes
+            let waypoints: Vec<LatLon> = codes
                 .iter()
                 .filter_map(|code| stations.get(code).and_then(|station| station.position))
                 .collect();

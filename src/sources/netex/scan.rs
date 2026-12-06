@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use jiff::{Timestamp, civil::Date, civil::DateTime};
 
 use super::{Mode, NetexHeader, Operator, ParseError, StopPoint, xml::Node};
-use crate::realtime::rd;
+use crate::geo::Rd;
 
 /// The first stop of a pattern, or a timing point passed on the way.
 #[derive(Debug)]
@@ -37,8 +37,7 @@ pub(super) struct Route {
 
 #[derive(Debug)]
 pub(super) struct RouteLink {
-    /// RD New `(x, y)` metres.
-    pub geometry: Vec<(f64, f64)>,
+    pub geometry: Vec<Rd>,
     pub distance: Option<f64>,
     pub from: Option<String>,
     pub to: Option<String>,
@@ -102,7 +101,7 @@ pub(super) struct Collected {
     pub destinations: HashMap<String, String>,
     pub routes: HashMap<String, Route>,
     pub route_links: HashMap<String, RouteLink>,
-    pub route_points: HashMap<String, (f64, f64)>,
+    pub route_points: HashMap<String, Rd>,
     pub patterns: HashMap<String, Pattern>,
     pub time_demands: HashMap<String, TimeDemand>,
     pub conditions: HashMap<String, Condition>,
@@ -276,16 +275,16 @@ fn days_of_week(text: &str) -> u8 {
     mask
 }
 
-fn rd_pos(text: &str) -> Option<(f64, f64)> {
+fn rd_pos(text: &str) -> Option<Rd> {
     let mut it = text.split_whitespace();
-    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+    Some(Rd::new(it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
-fn pos_list(text: &str) -> Vec<(f64, f64)> {
+fn pos_list(text: &str) -> Vec<Rd> {
     let mut it = text.split_whitespace().map(|v| v.parse::<f64>());
     let mut out = Vec::new();
     while let (Some(Ok(x)), Some(Ok(y))) = (it.next(), it.next()) {
-        out.push((x, y));
+        out.push(Rd::new(x, y));
     }
     out
 }
@@ -452,7 +451,7 @@ impl Collected {
         let position = node
             .path(&["Location", "pos"])
             .and_then(|p| rd_pos(&p.text))
-            .map(|(x, y)| rd::to_wgs84(x, y));
+            .map(Rd::to_wgs84);
         self.stop_access.insert(
             node.id.clone(),
             (

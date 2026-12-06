@@ -3,6 +3,7 @@ pub mod app;
 pub mod config;
 pub mod download;
 pub mod error;
+pub mod geo;
 pub mod gtfs;
 pub mod health;
 pub mod refresh;

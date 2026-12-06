@@ -10,6 +10,7 @@ use super::{
     SqliteStore, StorageError,
     bearing::{Bearings, Shape},
 };
+use crate::geo::LatLon;
 use crate::gtfs::{GtfsArchive, GtfsDate, service_day, validate};
 
 /// Rows imported per GTFS file, plus derived counts.
@@ -653,7 +654,7 @@ impl Importer<'_> {
             .prepare("SELECT id, latitude, longitude FROM stops WHERE latitude IS NOT NULL")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            positions.insert(row.get::<_, i64>(0)?, (row.get(1)?, row.get(2)?));
+            positions.insert(row.get::<_, i64>(0)?, LatLon::new(row.get(1)?, row.get(2)?));
         }
         drop(rows);
 
@@ -670,7 +671,7 @@ impl Importer<'_> {
         }
 
         let mut bearings = Bearings::default();
-        let mut apply = |shape_id: i64, points: &[(f64, f64, Option<f64>)]| {
+        let mut apply = |shape_id: i64, points: &[(LatLon, Option<f64>)]| {
             let (Some(users), Some(shape)) = (by_shape.get(&shape_id), Shape::new(points)) else {
                 return;
             };
@@ -703,7 +704,7 @@ impl Importer<'_> {
                 current = Some(shape_id);
                 points.clear();
             }
-            points.push((row.get(1)?, row.get(2)?, row.get(3)?));
+            points.push((LatLon::new(row.get(1)?, row.get(2)?), row.get(3)?));
         }
         if let Some(previous) = current {
             apply(previous, &points);

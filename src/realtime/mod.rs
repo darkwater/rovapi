@@ -12,7 +12,6 @@ pub mod kv15;
 pub mod kv17;
 pub mod kv6;
 pub mod kv8;
-pub mod rd;
 pub mod state;
 
 use std::fmt;
@@ -71,8 +70,8 @@ pub struct Kv6Event {
     pub vehicle_number: Option<u32>,
     /// Seconds behind schedule; negative when early.
     pub punctuality: Option<i32>,
-    /// WGS84 `(latitude, longitude)`, converted from the RD coordinates.
-    pub position: Option<(f64, f64)>,
+    /// Converted from the RD coordinates.
+    pub position: Option<crate::geo::LatLon>,
     pub distance_since_last_stop: Option<u32>,
 }
 

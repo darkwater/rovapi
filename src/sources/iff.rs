@@ -26,6 +26,8 @@ use std::ops::Range;
 use jiff::ToSpan;
 use jiff::civil::Date;
 
+use crate::geo::{LatLon, Rd};
+
 #[derive(Debug)]
 pub struct ParseError(pub String);
 
@@ -52,7 +54,7 @@ pub struct Station {
     /// Country code such as `NL` or `D`.
     pub country: String,
     /// WGS84 `(latitude, longitude)`, when the station has coordinates.
-    pub position: Option<(f64, f64)>,
+    pub position: Option<LatLon>,
     pub dutch: bool,
 }
 
@@ -252,10 +254,9 @@ fn parse_stations(data: &[u8]) -> Vec<Station> {
             continue;
         }
         let position = match (num(f[7]), num(f[8])) {
-            (Some(x), Some(y)) if x != 0 || y != 0 => Some(crate::realtime::rd::to_wgs84(
-                f64::from(x) * 10.0,
-                f64::from(y) * 10.0,
-            )),
+            (Some(x), Some(y)) if x != 0 || y != 0 => {
+                Some(Rd::new(f64::from(x) * 10.0, f64::from(y) * 10.0).to_wgs84())
+            }
             _ => None,
         };
         out.push(Station {
@@ -556,7 +557,7 @@ mod tests {
         assert_eq!(t.transport_modes[0].code, "IC");
         let ut = t.stations.iter().find(|s| s.code == "ut").unwrap();
         assert!(ut.dutch);
-        let (lat, lon) = ut.position.unwrap();
+        let LatLon { lat, lon } = ut.position.unwrap();
         assert!((lat - 52.09).abs() < 0.01 && (lon - 5.11).abs() < 0.01);
         let lg = t.stations.iter().find(|s| s.code == "lg").unwrap();
         assert_eq!(lg.name, "Liège-Guillemins");

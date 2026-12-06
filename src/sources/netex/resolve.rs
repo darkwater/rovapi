@@ -8,7 +8,7 @@ use super::{
     Call, Journey, NetexTimetable, ParseError, Shape,
     scan::{Collected, Pattern, RawJourney, Route, TimeDemand},
 };
-use crate::realtime::rd;
+use crate::geo::{PathPoint, Rd};
 
 /// A call relative to the departure of the first pattern point.
 struct RelativeCall {
@@ -23,7 +23,7 @@ struct RelativeCall {
 
 /// A route's geometry and the distance at each of its route points.
 struct ShapeInfo {
-    points: Vec<(f64, f64, f64)>,
+    points: Vec<PathPoint>,
     cumulative: Vec<f64>,
 }
 
@@ -380,17 +380,14 @@ fn point_distances(pattern: &Pattern, shape: Option<&ShapeInfo>) -> Option<Vec<f
     (shape.cumulative.len() == pattern.points.len()).then(|| shape.cumulative.clone())
 }
 
-fn segment_length(points: &[(f64, f64)]) -> f64 {
-    points
-        .windows(2)
-        .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
-        .sum()
+fn segment_length(points: &[Rd]) -> f64 {
+    points.windows(2).map(|w| w[0].distance(w[1])).sum()
 }
 
 /// Concatenates a route's links into one polyline in WGS84. Distances use
 /// each link's declared length when it agrees with its geometry.
 fn build_shape(raw: &Collected, route: &Route) -> Option<ShapeInfo> {
-    let mut rd_points: Vec<(f64, f64, f64)> = Vec::new();
+    let mut rd_points: Vec<(Rd, f64)> = Vec::new();
     let mut cumulative = Vec::with_capacity(route.points.len());
     let mut offset = 0.0;
     for (i, (point, link)) in route.points.iter().enumerate() {
@@ -422,19 +419,18 @@ fn build_shape(raw: &Collected, route: &Route) -> Option<ShapeInfo> {
             _ => (1.0, geometric),
         };
         let mut run = 0.0;
-        for (n, &(x, y)) in geometry.iter().enumerate() {
+        for (n, &point) in geometry.iter().enumerate() {
             if n > 0 {
-                let (px, py) = geometry[n - 1];
-                run += (x - px).hypot(y - py) * scale;
+                run += geometry[n - 1].distance(point) * scale;
             }
             if n == 0
                 && rd_points
                     .last()
-                    .is_some_and(|&(lx, ly, _)| (lx - x).hypot(ly - y) < 1.0)
+                    .is_some_and(|&(last, _)| last.distance(point) < 1.0)
             {
                 continue;
             }
-            rd_points.push((x, y, offset + run));
+            rd_points.push((point, offset + run));
         }
         offset += length;
     }
@@ -443,9 +439,9 @@ fn build_shape(raw: &Collected, route: &Route) -> Option<ShapeInfo> {
     }
     let points = rd_points
         .into_iter()
-        .map(|(x, y, d)| {
-            let (lat, lon) = rd::to_wgs84(x, y);
-            (lat, lon, d)
+        .map(|(point, distance)| PathPoint {
+            position: point.to_wgs84(),
+            distance,
         })
         .collect();
     Some(ShapeInfo { points, cumulative })

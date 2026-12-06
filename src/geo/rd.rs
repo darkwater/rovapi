@@ -1,5 +1,7 @@
 //! Rijksdriehoek (EPSG:28992) to WGS84 conversion.
 
+use super::LatLon;
+
 /// Reference point (Amersfoort) in RD metres and WGS84 degrees.
 const X0: f64 = 155_000.0;
 const Y0: f64 = 463_000.0;
@@ -46,22 +48,45 @@ fn series(terms: &[(i32, i32, f64)], dx: f64, dy: f64) -> f64 {
         / 3600.0
 }
 
-/// Converts RD `x`, `y` metres to WGS84 `(latitude, longitude)`.
-///
-/// Uses the standard polynomial approximation, accurate to about a metre
-/// within the Netherlands.
-pub fn to_wgs84(x: f64, y: f64) -> (f64, f64) {
-    let dx = (x - X0) / 100_000.0;
-    let dy = (y - Y0) / 100_000.0;
-    (
-        LAT0 + series(&LAT_TERMS, dx, dy),
-        LON0 + series(&LON_TERMS, dx, dy),
-    )
+/// A position in Rijksdriehoek metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rd {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Rd {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+
+    /// Straight-line distance in metres.
+    pub fn distance(self, other: Self) -> f64 {
+        (other.x - self.x).hypot(other.y - self.y)
+    }
+
+    /// Converts to WGS84.
+    ///
+    /// Uses the standard polynomial approximation, accurate to about a metre
+    /// within the Netherlands.
+    pub fn to_wgs84(self) -> LatLon {
+        let dx = (self.x - X0) / 100_000.0;
+        let dy = (self.y - Y0) / 100_000.0;
+        LatLon::new(
+            LAT0 + series(&LAT_TERMS, dx, dy),
+            LON0 + series(&LON_TERMS, dx, dy),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn to_wgs84(x: f64, y: f64) -> (f64, f64) {
+        let position = Rd::new(x, y).to_wgs84();
+        (position.lat, position.lon)
+    }
 
     fn close(actual: (f64, f64), expected: (f64, f64)) {
         // The RD inputs below are only known to about a hundred metres, so

@@ -20,7 +20,7 @@ use std::{fmt, io::BufRead};
 use jiff::{Timestamp, civil};
 use quick_xml::{Reader, events::Event};
 
-use crate::realtime::rd::to_wgs84;
+use crate::geo::{LatLon, Rd};
 
 /// An error that makes a whole file unusable (not a single bad record).
 #[derive(Debug)]
@@ -64,7 +64,7 @@ pub struct Quay {
     pub code: String,
     pub name: Option<String>,
     /// WGS84 `(latitude, longitude)`, converted from the RD coordinates.
-    pub position: Option<(f64, f64)>,
+    pub position: Option<LatLon>,
     /// Compass direction in degrees.
     pub bearing: Option<f64>,
     /// Transport modes (`bus`, `tram`, `metro`, `rail`, `ferry`).
@@ -200,7 +200,7 @@ fn quay(node: &Node, now: Timestamp) -> Option<Quay> {
         let y: f64 = l.text_of("rd-y")?.parse().ok()?;
         // Inside the RD grid; also rejects the 0,0 placeholder.
         ((0.0..=300_000.0).contains(&x) && (289_000.0..=629_000.0).contains(&y))
-            .then(|| to_wgs84(x, y))
+            .then(|| Rd::new(x, y).to_wgs84())
     });
     let level = location.and_then(|l| l.text_of("level")).map(str::to_owned);
 
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(quay.modes, ["ferry"]);
         assert_eq!(quay.level.as_deref(), Some("0"));
         assert_eq!(quay.wheelchair_accessible, None);
-        let (lat, lon) = quay.position.unwrap();
+        let LatLon { lat, lon } = quay.position.unwrap();
         assert!((lat - 53.40).abs() < 0.05 && (lon - 6.20).abs() < 0.05);
     }
 
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(quay.code, "NL:Q:v1a");
         assert_eq!(quay.name.as_deref(), Some("Perron A"));
         // Newer location (Amsterdam), level 1.
-        let (lat, lon) = quay.position.unwrap();
+        let LatLon { lat, lon } = quay.position.unwrap();
         assert!((lat - 52.37).abs() < 0.05 && (lon - 4.9).abs() < 0.1);
         assert_eq!(quay.level.as_deref(), Some("1"));
         // The 180 degree record expired in 2023.
@@ -566,7 +566,7 @@ mod tests {
         let a = place.quays.iter().find(|q| q.code == "NL:Q:v1a").unwrap();
         assert_eq!(a.bearing, Some(90.0));
         assert_eq!(a.wheelchair_accessible, Some(false));
-        let (lat, _) = a.position.unwrap();
+        let LatLon { lat, .. } = a.position.unwrap();
         assert!((lat - 51.8).abs() < 0.3, "old location, {lat}");
     }
 

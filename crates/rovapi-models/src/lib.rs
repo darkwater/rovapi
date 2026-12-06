@@ -786,6 +786,15 @@ pub struct RectQuery {
 }
 
 impl RectQuery {
+    pub fn bounds(&self) -> Bounds {
+        Bounds {
+            min_lat: self.min_lat,
+            min_lon: self.min_lon,
+            max_lat: self.max_lat,
+            max_lon: self.max_lon,
+        }
+    }
+
     pub fn from_rect(rect: Rect<f64>, limit: usize) -> Self {
         Self {
             min_lat: rect.min().y,
@@ -973,6 +982,19 @@ impl Bounds {
     pub fn contains(&self, latitude: f64, longitude: f64) -> bool {
         (self.min_lat..=self.max_lat).contains(&latitude)
             && (self.min_lon..=self.max_lon).contains(&longitude)
+    }
+
+    /// Whether both corners are WGS84 coordinates and the minimums do not
+    /// exceed the maximums.
+    pub fn is_valid(&self) -> bool {
+        let latitude = |value: f64| (-90.0..=90.0).contains(&value);
+        let longitude = |value: f64| (-180.0..=180.0).contains(&value);
+        latitude(self.min_lat)
+            && latitude(self.max_lat)
+            && longitude(self.min_lon)
+            && longitude(self.max_lon)
+            && self.min_lat <= self.max_lat
+            && self.min_lon <= self.max_lon
     }
 }
 

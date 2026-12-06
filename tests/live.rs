@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use jiff::civil::date;
 use rovapi::{
     AppState,
+    geo::LatLon,
     realtime::{JourneyKey, Kv6Event, Kv6Kind, state::RealtimeState},
     router,
 };
@@ -30,7 +31,7 @@ fn report(vehicle: u32, at: &str, position: (f64, f64)) -> Kv6Event {
         passage_sequence: None,
         vehicle_number: Some(vehicle),
         punctuality: Some(30),
-        position: Some(position),
+        position: Some(LatLon::new(position.0, position.1)),
         distance_since_last_stop: None,
     }
 }
