@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText};
 use rovapi_models::{
     CallStatus, Date, LivePosition, StopCall, TripDetails, TripId, TripShape, Vehicle,
     VehicleActivity, VehicleDay, VehicleId,
@@ -53,6 +53,14 @@ impl SelectedTrip {
             scrolled: false,
         }
     }
+}
+
+/// The selected vehicle's trip on the map: its route and stops, in the
+/// vehicle's colour.
+pub struct Overlay {
+    pub shape: Option<Arc<TripShape>>,
+    pub trip: Option<Arc<TripDetails>>,
+    pub colour: Color32,
 }
 
 /// A tap on the map: near a vehicle, or away from all of them.
@@ -125,14 +133,16 @@ impl Selection {
         }
     }
 
-    /// The current trip's stops and live times, once fetched.
-    pub fn trip(&self) -> Option<Arc<TripDetails>> {
-        self.trip.as_ref()?.details.value()
-    }
-
-    /// The current trip's route, once fetched.
-    pub fn shape(&self) -> Option<Arc<TripShape>> {
-        self.trip.as_ref()?.shape.clone()
+    /// What goes on the map for the vehicle's trip, as far as known.
+    pub fn overlay(&self) -> Overlay {
+        let trip = self.trip.as_ref();
+        Overlay {
+            shape: trip.and_then(|trip| trip.shape.clone()),
+            trip: trip.and_then(|trip| trip.details.value()),
+            // Remembered, so the route keeps its colour with the vehicle
+            // out of view.
+            colour: self.live.as_ref().map_or(Color32::GRAY, look::colour),
+        }
     }
 
     /// The panel's contents, times with seconds or not. Returns false when
@@ -473,6 +483,23 @@ fn activity(activity: VehicleActivity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taps_select_follow_again_and_clear() {
+        let api = api::Client::beside_stream("ws://127.0.0.1/vehicles/live");
+        let (a, b) = (VehicleId::new("A:1"), VehicleId::new("A:2"));
+        let mut selection = None;
+        apply_tap(&mut selection, Tap::Vehicle(a.clone()), &api);
+        let selected = selection.as_mut().unwrap();
+        assert!(selected.id == a && selected.following);
+        selected.following = false;
+        apply_tap(&mut selection, Tap::Vehicle(a.clone()), &api);
+        assert!(selection.as_ref().is_some_and(|s| s.id == a && s.following));
+        apply_tap(&mut selection, Tap::Vehicle(b.clone()), &api);
+        assert!(selection.as_ref().is_some_and(|s| s.id == b));
+        apply_tap(&mut selection, Tap::Empty, &api);
+        assert!(selection.is_none());
+    }
 
     #[test]
     fn the_header_is_one_line_high_in_a_scrolling_panel() {

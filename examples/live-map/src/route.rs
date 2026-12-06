@@ -1,25 +1,19 @@
 //! The selected vehicle's route on the map: its trip's shape and stops.
 
 use eframe::egui::{self, Color32, Mesh, Painter, Stroke};
-use rovapi_models::{CallStatus, TripDetails, TripShape};
+use rovapi_models::CallStatus;
 use walkers::{Projector, lat_lon};
 
-use crate::{stroke::Pen, tracks::Settings};
+use crate::{selection::Overlay, stroke::Pen, tracks::Settings};
 
 /// The route is drawn this much narrower than vehicle paths.
 const SHAPE_WIDTH_SHARE: f32 = 0.6;
 const STOP_RADIUS: f32 = 3.75;
 const STOP_FILL: Color32 = Color32::from_gray(24);
 
-pub fn paint(
-    painter: &Painter,
-    projector: &Projector,
-    shape: Option<&TripShape>,
-    trip: Option<&TripDetails>,
-    colour: Color32,
-    settings: &Settings,
-) {
-    if let Some(shape) = shape {
+pub fn paint(painter: &Painter, projector: &Projector, overlay: &Overlay, settings: &Settings) {
+    let colour = overlay.colour;
+    if let Some(shape) = &overlay.shape {
         let width = settings.line_width * SHAPE_WIDTH_SHARE;
         let points: Vec<_> = shape
             .coordinates
@@ -33,7 +27,7 @@ pub fn paint(
         Pen::for_screen(painter.ctx()).add_path(&mut mesh, &points);
         painter.add(egui::Shape::mesh(mesh));
     }
-    let Some(trip) = trip else {
+    let Some(trip) = &overlay.trip else {
         return;
     };
     for call in &trip.calls {

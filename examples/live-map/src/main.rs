@@ -34,7 +34,7 @@ use debug::Debug;
 use live::LiveStream;
 use selection::{Selection, Tap};
 use stroke::Pen;
-use tracks::Tracks;
+use tracks::{PaintStats, Tracks};
 
 const DEFAULT_URL: &str = "wss://rovapi.dark.red/vehicles/live";
 
@@ -164,50 +164,53 @@ impl eframe::App for LiveMap {
         if context.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.selection = None;
         }
+        self.panel(ui, now);
+        let (paint, map_rect) = self.map(ui, now);
+        self.hud(&context, frame, paint, map_rect);
+    }
+}
 
-        // The selected vehicle's details: beside the map when there is room,
-        // below it on tall screens, where the map then follows the vehicle.
+impl LiveMap {
+    /// The selected vehicle's details: beside the map when there is room,
+    /// below it on tall screens, where the map then follows the vehicle.
+    fn panel(&mut self, ui: &mut egui::Ui, now: f64) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let context = ui.ctx().clone();
+        selection.refresh(&context, &self.api, &self.shapes, now);
+        selection.remember(self.tracks.latest(&selection.id));
         let portrait = ui.available_height() > ui.available_width();
+        let panel = if portrait {
+            egui::Panel::bottom("vehicle").exact_size(ui.available_height() * BOTTOM_PANEL_SHARE)
+        } else {
+            egui::Panel::right("vehicle").exact_size(SIDE_PANEL_WIDTH)
+        };
         let times = self.tracks.settings.times;
-        if let Some(selection) = &mut self.selection {
-            selection.refresh(&context, &self.api, &self.shapes, now);
-            selection.remember(self.tracks.latest(&selection.id));
-            let panel = if portrait {
-                egui::Panel::bottom("vehicle")
-                    .exact_size(ui.available_height() * BOTTOM_PANEL_SHARE)
-            } else {
-                egui::Panel::right("vehicle").exact_size(SIDE_PANEL_WIDTH)
-            };
-            let open = panel
-                .resizable(false)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .show(ui, |ui| selection.show(ui, times))
-                        .inner
-                })
-                .inner;
-            if let Some(live) = selection.live()
-                && selection.following
-            {
-                self.memory
-                    .center_at(lat_lon(live.latitude, live.longitude));
-            }
-            if !open {
-                self.selection = None;
-            }
+        let open = panel
+            .resizable(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .show(ui, |ui| selection.show(ui, times))
+                    .inner
+            })
+            .inner;
+        if let Some(live) = selection.live()
+            && selection.following
+        {
+            self.memory
+                .center_at(lat_lon(live.latitude, live.longitude));
         }
+        if !open {
+            self.selection = None;
+        }
+    }
 
-        // The route of the selected vehicle's trip, once known.
-        let shape = self.selection.as_ref().and_then(Selection::shape);
-        let trip = self.selection.as_ref().and_then(Selection::trip);
-        // Remembered, so the route keeps its colour with the vehicle out of
-        // view.
-        let route_colour = self
-            .selection
-            .as_ref()
-            .and_then(Selection::live)
-            .map_or(egui::Color32::GRAY, look::colour);
-
+    /// The map with the vehicles and the selected one's route; handles taps
+    /// and panning, and keeps the subscription around the viewport. Returns
+    /// what was drawn and where.
+    fn map(&mut self, ui: &mut egui::Ui, now: f64) -> (PaintStats, egui::Rect) {
+        let overlay = self.selection.as_ref().map(Selection::overlay);
         let tracks = &self.tracks;
         let selected = self.selection.as_ref().map(|selection| &selection.id);
         let map = Map::new(
@@ -242,14 +245,9 @@ impl eframe::App for LiveMap {
             // vehicle the pointer is on.
             let painter = ui.painter().with_clip_rect(projector.map_rect());
             painter.extend(layers.others);
-            route::paint(
-                &painter,
-                projector,
-                shape.as_deref(),
-                trip.as_deref(),
-                route_colour,
-                &tracks.settings,
-            );
+            if let Some(overlay) = &overlay {
+                route::paint(&painter, projector, overlay, &tracks.settings);
+            }
             painter.extend(layers.selected);
             if let Some((vehicle, at)) = hovered {
                 painter.add(tracks.hover_ring(at, ui.visuals().strong_text_color()));
@@ -261,20 +259,31 @@ impl eframe::App for LiveMap {
         });
         let (viewport, tap, paint, map_rect) = map.inner;
         // Panning by hand stops following; pinching to zoom does not.
-        let panned = map.response.dragged() && context.multi_touch().is_none();
+        let panned = map.response.dragged() && ui.ctx().multi_touch().is_none();
         if panned && let Some(selection) = &mut self.selection {
             selection.following = false;
         }
         self.live
-            .follow(&context, viewport, self.tracks.settings.points, now);
+            .follow(ui.ctx(), viewport, self.tracks.settings.points, now);
         if let Some(tap) = tap {
             selection::apply_tap(&mut self.selection, tap, &self.api);
         }
+        (paint, map_rect)
+    }
 
+    /// What floats over the map: the debug window, the connection's status
+    /// and the map's credits.
+    fn hud(
+        &mut self,
+        context: &egui::Context,
+        frame: &eframe::Frame,
+        paint: PaintStats,
+        map_rect: egui::Rect,
+    ) {
         let zoom = self.memory.zoom();
         let (vehicles, points) = (self.tracks.len(), self.tracks.points());
         self.debug.show(
-            &context,
+            context,
             &mut self.tracks.settings,
             &debug::Stats {
                 cpu_seconds: frame.info().cpu_usage,
@@ -291,14 +300,14 @@ impl eframe::App for LiveMap {
         let status = self.live.status(self.tracks.len());
         egui::Area::new(egui::Id::unique("status"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 10.0))
-            .show(&context, |ui| {
+            .show(context, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(status));
             });
         // In the map's own corner, clear of the details panel.
         egui::Area::new(egui::Id::unique("credits"))
             .pivot(egui::Align2::RIGHT_BOTTOM)
             .fixed_pos(map_rect.right_bottom() - egui::vec2(6.0, 4.0))
-            .show(&context, basemap::credits);
+            .show(context, basemap::credits);
     }
 }
 
