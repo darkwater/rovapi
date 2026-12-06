@@ -90,6 +90,7 @@ fn operators_lines_and_stops() {
             colour: Some("77216F".into()),
             text_colour: Some("FFFFFF".into()),
             brand: Some("NL:GVB:Branding:Tram".into()),
+            wheelchair_accessible: Some(true),
         }]
     );
     assert_eq!(table.brands.len(), 1);

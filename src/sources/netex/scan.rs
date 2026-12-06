@@ -18,8 +18,40 @@ pub(super) struct PatternPoint {
     pub point_ref: String,
     pub link: Option<String>,
     pub is_stop: bool,
+    pub access: Access,
+}
+
+/// Whether riders may board and alight at a stop, where the data says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Access {
     pub boarding: Option<bool>,
     pub alighting: Option<bool>,
+}
+
+impl Access {
+    /// The `ForBoarding` and `ForAlighting` of a node.
+    fn of(node: &Node) -> Self {
+        Self {
+            boarding: node.text_of("ForBoarding").and_then(parse_bool),
+            alighting: node.text_of("ForAlighting").and_then(parse_bool),
+        }
+    }
+
+    /// This access, with what it leaves open taken from `fallback`.
+    pub fn or(self, fallback: Self) -> Self {
+        Self {
+            boarding: self.boarding.or(fallback.boarding),
+            alighting: self.alighting.or(fallback.alighting),
+        }
+    }
+
+    /// Whether riders may board and alight: yes, unless the data says no.
+    pub fn resolve(self) -> (bool, bool) {
+        (
+            self.boarding.unwrap_or(true),
+            self.alighting.unwrap_or(true),
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -125,9 +157,8 @@ pub(super) struct Collected {
     pub operators: Vec<Operator>,
     pub brands: Vec<super::Brand>,
     pub lines: Vec<super::Line>,
-    pub line_access: HashMap<String, Option<bool>>,
     pub stops: Vec<StopPoint>,
-    pub stop_access: HashMap<String, (Option<bool>, Option<bool>)>,
+    pub stop_access: HashMap<String, Access>,
     pub quays: HashMap<String, String>,
     pub destinations: HashMap<String, String>,
     pub routes: HashMap<String, Route>,
@@ -443,10 +474,6 @@ impl Collected {
         if node.id.is_empty() {
             return;
         }
-        let access = node
-            .path(&["AccessibilityAssessment", "MobilityImpairedAccess"])
-            .and_then(|n| parse_bool(&n.text));
-        self.line_access.insert(node.id.clone(), access);
         let presentation = node.child("Presentation");
         let colour = |tag: &str| {
             presentation
@@ -467,6 +494,9 @@ impl Collected {
             colour: colour("Colour"),
             text_colour: colour("TextColour"),
             brand: node.ref_of("BrandingRef").map(ToString::to_string),
+            wheelchair_accessible: node
+                .path(&["AccessibilityAssessment", "MobilityImpairedAccess"])
+                .and_then(|n| parse_bool(&n.text)),
         });
     }
 
@@ -475,13 +505,7 @@ impl Collected {
             .path(&["Location", "pos"])
             .and_then(|p| rd_pos(&p.text))
             .map(Rd::to_wgs84);
-        self.stop_access.insert(
-            node.id.clone(),
-            (
-                node.text_of("ForBoarding").and_then(parse_bool),
-                node.text_of("ForAlighting").and_then(parse_bool),
-            ),
-        );
+        self.stop_access.insert(node.id.clone(), Access::of(node));
         self.stops.push(StopPoint {
             id: node.id.clone(),
             user_stop_code: private_code(node, "UserStopCode").map(Into::into),
@@ -552,8 +576,7 @@ impl Collected {
                     point_ref: reference.to_string(),
                     link: p.ref_of("OnwardTimingLinkRef").map(Into::into),
                     is_stop,
-                    boarding: p.text_of("ForBoarding").and_then(parse_bool),
-                    alighting: p.text_of("ForAlighting").and_then(parse_bool),
+                    access: Access::of(p),
                 });
             }
         }

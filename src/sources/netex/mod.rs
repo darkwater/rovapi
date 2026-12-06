@@ -99,6 +99,8 @@ pub struct Line {
     pub text_colour: Option<String>,
     /// The id of the line's brand, if it has one.
     pub brand: Option<String>,
+    /// Whether the line is accessible with a wheelchair, where it says.
+    pub wheelchair_accessible: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

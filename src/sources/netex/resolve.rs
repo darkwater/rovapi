@@ -4,7 +4,7 @@ use std::{collections::HashMap, rc::Rc};
 
 use super::{
     Call, Journey, NetexTimetable, ParseError, Shape,
-    scan::{Collected, Pattern, RawJourney, Route, TimeDemand},
+    scan::{Collected, Pattern, PatternPoint, RawJourney, Route, TimeDemand},
 };
 use crate::{
     geo::{PathPoint, Rd},
@@ -50,6 +50,11 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
     let mut days_cache: HashMap<String, DaySetId> = HashMap::new();
     let mut used_routes: Vec<&str> = Vec::new();
     let mut dropped = Dropped::default();
+    let line_access: HashMap<&str, Option<bool>> = raw
+        .lines
+        .iter()
+        .map(|line| (line.id.as_str(), line.wheelchair_accessible))
+        .collect();
     let mut journeys = Vec::with_capacity(raw.journeys.len());
 
     for j in &raw.journeys {
@@ -135,7 +140,7 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
             .vehicle_type
             .as_ref()
             .and_then(|v| raw.vehicle_access.get(v).copied().flatten())
-            .or_else(|| raw.line_access.get(&line).copied().flatten());
+            .or_else(|| line_access.get(line.as_str()).copied().flatten());
         journeys.push(Journey {
             id: j.id.clone(),
             line,
@@ -250,23 +255,30 @@ fn relative_calls(
             t = departure + demand.runs.get(p.link.as_ref()?)?;
         }
         if p.is_stop {
-            let access = raw
-                .stop_access
-                .get(&p.point_ref)
-                .copied()
-                .unwrap_or_default();
+            let (boarding, alighting) = call_access(raw, p);
             calls.push(RelativeCall {
                 stop: p.point_ref.clone(),
                 arrival: (k > 0).then_some(arrival),
                 departure: (k < last).then_some(departure),
-                boarding: p.boarding.or(access.0).unwrap_or(true),
-                alighting: p.alighting.or(access.1).unwrap_or(true),
+                boarding,
+                alighting,
                 distance: distances.as_ref().map(|d| d[k]),
             });
         }
     }
     trim(&mut calls, |c| c.boarding, |c| c.alighting);
     Some(Rc::new(calls))
+}
+
+/// Whether riders may board and alight at a pattern point: as the pattern
+/// says, or else as its stop point says, or else yes.
+fn call_access(raw: &Collected, point: &PatternPoint) -> (bool, bool) {
+    let stop = raw
+        .stop_access
+        .get(&point.point_ref)
+        .copied()
+        .unwrap_or_default();
+    point.access.or(stop).resolve()
 }
 
 /// Removes leading calls where nobody can board and trailing calls where
@@ -301,11 +313,7 @@ fn passing_calls(
         if !p.is_stop {
             continue;
         }
-        let access = raw
-            .stop_access
-            .get(&p.point_ref)
-            .copied()
-            .unwrap_or_default();
+        let (boarding, alighting) = call_access(raw, p);
         calls.push(Call {
             stop_point: p.point_ref.clone(),
             arrival: if k == 0 {
@@ -318,8 +326,8 @@ fn passing_calls(
             } else {
                 passing.departure.or(passing.arrival)
             },
-            boarding: p.boarding.or(access.0).unwrap_or(true),
-            alighting: p.alighting.or(access.1).unwrap_or(true),
+            boarding,
+            alighting,
             distance: distances.as_ref().map(|d| d[k]),
         });
     }
