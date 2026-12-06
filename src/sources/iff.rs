@@ -100,16 +100,6 @@ pub struct Service {
     pub modes: Vec<(String, StopSpan)>,
 }
 
-impl Service {
-    /// The stopping calls in order, with their stop sequence.
-    pub fn stopping_calls(&self) -> impl Iterator<Item = (u32, &Call)> {
-        self.stops
-            .iter()
-            .zip(1..)
-            .map(|(&index, sequence)| (sequence, &self.calls[index]))
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct IffTimetable {
     /// The days the timetable is valid for.
@@ -642,11 +632,6 @@ mod tests {
                 (200, StopSpan { first: 2, last: 3 })
             ]
         );
-        let stations: Vec<_> = s
-            .stopping_calls()
-            .map(|(sequence, call)| (sequence, call.station.as_str()))
-            .collect();
-        assert_eq!(stations, [(1, "ut"), (2, "asb"), (3, "asd")]);
     }
 
     #[test]
