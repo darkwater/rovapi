@@ -200,10 +200,10 @@ fn fixture_feed_passes_the_importers_validation() {
 
     // The importer's typed records read every table the builder writes.
     archive
-        .visit_stop_codes(|_| Ok::<_, gtfs::GtfsError>(()))
+        .visit(|_: gtfs::StopCode| Ok::<_, gtfs::GtfsError>(()))
         .unwrap();
     archive
-        .visit_train_numbers(|_| Ok::<_, gtfs::GtfsError>(()))
+        .visit(|_: gtfs::TrainNumber| Ok::<_, gtfs::GtfsError>(()))
         .unwrap();
 }
 
