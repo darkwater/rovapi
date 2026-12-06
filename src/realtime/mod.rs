@@ -93,7 +93,7 @@ pub struct ParseError(pub String);
 
 impl fmt::Display for ParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "invalid BISON message: {}", self.0)
+        write!(formatter, "invalid realtime message: {}", self.0)
     }
 }
 
