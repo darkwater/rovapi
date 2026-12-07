@@ -285,6 +285,24 @@ pub struct VehicleStatus {
 }
 
 /// Per data owner: when its last message was received, and counts.
+/// Sizes of the realtime state.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RealtimeStats {
+    pub journeys: usize,
+    /// Journeys with KV17 changes, kept longer and checkpointed.
+    pub changed_journeys: usize,
+    pub predictions: usize,
+    pub passages: usize,
+    pub vehicles: usize,
+    pub train_positions: usize,
+    pub train_departures: usize,
+    pub train_runs: usize,
+    pub stop_messages: usize,
+    pub history_vehicles: usize,
+    pub history_points: usize,
+    pub history_runs: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SourceStatus {
     pub last_received_at: Option<Timestamp>,
@@ -756,6 +774,25 @@ impl RealtimeState {
             .collect();
         sources.sort_by(|left, right| left.0.cmp(&right.0));
         sources
+    }
+
+    /// How much is held in memory, for metrics.
+    pub fn stats(&self) -> RealtimeStats {
+        let inner = self.read();
+        RealtimeStats {
+            journeys: inner.journeys.len(),
+            changed_journeys: inner.journeys.values().filter(|j| j.changed()).count(),
+            predictions: inner.journeys.values().map(|j| j.predictions.len()).sum(),
+            passages: inner.journeys.values().map(|j| j.passages.len()).sum(),
+            vehicles: inner.vehicles.len(),
+            train_positions: inner.train_positions.len(),
+            train_departures: inner.train_departures.len(),
+            train_runs: inner.train_runs.len(),
+            stop_messages: inner.messages.len(),
+            history_vehicles: inner.history.len(),
+            history_points: inner.history.values().map(|h| h.points.len()).sum(),
+            history_runs: inner.history.values().map(|h| h.runs.len()).sum(),
+        }
     }
 
     pub fn counts(&self) -> (usize, usize) {

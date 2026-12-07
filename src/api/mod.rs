@@ -3,6 +3,7 @@
 
 pub(crate) mod alerts;
 pub(crate) mod live;
+pub(crate) mod metrics;
 pub(crate) mod realtime;
 pub(crate) mod routes;
 pub(crate) mod schedule;

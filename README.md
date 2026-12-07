@@ -158,6 +158,7 @@ publications; to remember a trip run, use its `realtime_id` and service date.
 | `GET /vehicles/{operator}:{number}` | One live vehicle |
 | `GET /vehicles/{operator}:{number}/trips` | The vehicle's day: trips it ran (from its reports, six hours) and those its operator's block plans for it |
 | `GET /realtime` | Realtime feed status per operator |
+| `GET /metrics` | Prometheus metrics: requests, schedule query times and timeouts, realtime state sizes, live connections, process memory |
 | `GET /alerts` | Operator messages to travellers in effect, with the stops they apply to |
 
 ### Stops, stations and lines

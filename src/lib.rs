@@ -9,6 +9,7 @@ pub mod geo;
 pub mod gtfs;
 pub mod health;
 pub mod http;
+pub mod metrics;
 pub mod refresh;
 pub mod schedule;
 pub mod storage;

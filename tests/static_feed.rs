@@ -984,3 +984,33 @@ async fn live_positions_carry_their_route() {
     };
     assert_eq!(vehicles[0].line.as_deref(), Some("8"));
 }
+
+#[tokio::test]
+async fn metrics_report_requests_queries_and_realtime_state() {
+    let temporary = TemporaryDirectory::new();
+    let app = fixture_app_with(&temporary, Some(Arc::new(RealtimeState::new()))).await;
+    let _: DeparturesPage = json(
+        &app,
+        "/stops/station-ut/departures?from=2026-10-03T07:00:00%2B02:00",
+    )
+    .await;
+
+    let response = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    for expected in [
+        // Counters are process-wide; other tests in this binary add to them.
+        "rovapi_http_requests_total{route=\"/stops/{id}/departures\",status=\"200\"} ",
+        "# TYPE rovapi_schedule_query_seconds histogram\n",
+        "rovapi_schedule_info{version=",
+        "rovapi_realtime_journeys 0\n",
+        "# TYPE rovapi_live_connections gauge\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
+}

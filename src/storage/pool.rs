@@ -1,7 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use jiff::tz::TimeZone;
@@ -9,6 +9,7 @@ use rusqlite::InterruptHandle;
 use tokio::sync::Semaphore;
 
 use super::{SqliteStore, StorageError};
+use crate::metrics;
 
 const DEFAULT_CONCURRENCY: usize = 4;
 /// How long a request may wait for a free connection.
@@ -69,6 +70,11 @@ impl SqliteReader {
         })
     }
 
+    /// The schedule database file.
+    pub fn path(&self) -> &Path {
+        &self.pool.path
+    }
+
     /// The timezone of the schedule's service-day times.
     pub fn timezone(&self) -> &TimeZone {
         &self.pool.timezone
@@ -80,10 +86,15 @@ impl SqliteReader {
         T: Send + 'static,
         F: FnOnce(&SqliteStore) -> Result<T, StorageError> + Send + 'static,
     {
+        let queued = Instant::now();
         let permit = tokio::time::timeout(QUEUE_TIMEOUT, self.pool.permits.clone().acquire_owned())
             .await
-            .map_err(|_| StorageError::QueryTimedOut)?
+            .map_err(|_| {
+                metrics::SCHEDULE_QUERIES.get("queue_timeout").increment();
+                StorageError::QueryTimedOut
+            })?
             .map_err(|_| StorageError::WorkerStopped)?;
+        metrics::SCHEDULE_QUEUE.observe(queued.elapsed());
 
         let store = match self.pool.take() {
             Some(store) => store,
@@ -97,13 +108,21 @@ impl SqliteReader {
         let interrupt = InterruptOnDrop(Some(store.connection.get_interrupt_handle()));
         let pool = Arc::clone(&self.pool);
         let task = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
             let result = query(&store);
+            metrics::SCHEDULE_QUERY.observe(started.elapsed());
             // A panicking query drops its connection instead of returning it.
             pool.put(store);
             drop(permit);
             result
         });
         let result = tokio::time::timeout(QUERY_TIMEOUT, task).await;
+        let outcome = match &result {
+            Ok(Ok(Ok(_))) => "ok",
+            Ok(_) => "error",
+            Err(_) => "timeout",
+        };
+        metrics::SCHEDULE_QUERIES.get(outcome).increment();
         match result {
             Ok(Ok(result)) => {
                 interrupt.disarm();

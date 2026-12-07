@@ -36,6 +36,7 @@ use crate::{
     error::ApiError,
     geo::LatLon,
     gtfs::service_day,
+    metrics,
     realtime::state::{LiveBatch, LiveChange, LiveRun, RealtimeState},
 };
 
@@ -68,7 +69,13 @@ enum Step {
     Idle,
 }
 
-async fn serve(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeState>) {
+async fn serve(socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeState>) {
+    metrics::LIVE_CONNECTIONS.add(1);
+    follow(socket, state, realtime).await;
+    metrics::LIVE_CONNECTIONS.add(-1);
+}
+
+async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeState>) {
     let mut changes = realtime.subscribe_live();
     let mut bounds: Option<Bounds> = None;
     let mut trail = 0;
@@ -225,6 +232,9 @@ async fn snapshot(
         tokio::spawn(async move { state.live_routes.look_up(&state, runs.iter()).await })
     };
     let finished = timeout(SNAPSHOT_ROUTE_WAIT, &mut lookup).await.is_ok();
+    if !finished {
+        metrics::LIVE_EARLY_SNAPSHOTS.increment();
+    }
     let routes = state
         .live_routes
         .known(state, positions.iter().filter_map(|(_, run)| run.as_ref()));
@@ -292,6 +302,11 @@ struct RouteCache {
 }
 
 impl LiveRoutes {
+    /// How many runs' routes are remembered.
+    pub(crate) fn len(&self) -> usize {
+        self.lock().routes.len()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, RouteCache> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }

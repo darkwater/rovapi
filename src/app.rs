@@ -9,7 +9,9 @@ use std::{
 
 use axum::{
     Json, Router,
+    extract::MatchedPath,
     http::{Method, Request, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -25,7 +27,7 @@ use tower_http::{
 use tracing::Level;
 
 use crate::{
-    api::{alerts, live, routes, schedule, stops, trips, vehicle_day, vehicles},
+    api::{alerts, live, metrics, routes, schedule, stops, trips, vehicle_day, vehicles},
     error::{method_not_allowed, not_found},
     health::{live, ready},
     realtime::state::RealtimeState,
@@ -125,6 +127,8 @@ pub fn router(state: AppState) -> Router {
         .route("/vehicles/{id}/trips", get(vehicle_day::trips))
         .route("/realtime", get(vehicles::status))
         .route("/alerts", get(alerts::all_alerts))
+        .route("/metrics", get(metrics::metrics))
+        .route_layer(middleware::from_fn(record))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(Arc::new(state))
@@ -159,6 +163,25 @@ pub fn router(state: AppState) -> Router {
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+}
+
+/// Counts each request and how long it took, by its route.
+async fn record(request: axum::extract::Request, next: Next) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_owned();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    crate::metrics::HTTP_DURATION
+        .get(&route)
+        .observe(started.elapsed());
+    crate::metrics::HTTP_REQUESTS
+        .get(&route)
+        .get(response.status().as_str())
+        .increment();
+    response
 }
 
 fn panic_response(_panic: Box<dyn Any + Send + 'static>) -> Response {
