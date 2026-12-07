@@ -281,6 +281,39 @@ impl SqliteStore {
         Ok(found)
     }
 
+    /// The routes of realtime trip runs, keyed by (realtime ID, service
+    /// date); runs not in the schedule are absent. Lighter than
+    /// [`trips_by_realtime_id`](Self::trips_by_realtime_id), for the live map,
+    /// which resolves every vehicle in view.
+    pub fn routes_by_realtime_id(
+        &self,
+        runs: &[(String, Date)],
+    ) -> Result<HashMap<(String, Date), RouteSummary>, StorageError> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {} FROM trips AS t
+             JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = t.service_id
+             JOIN routes AS r ON r.id = t.route_id {}
+             WHERE t.realtime_id = ?1
+             ORDER BY t.first_departure, t.source_id
+             LIMIT 1",
+            RouteSummary::columns("r"),
+            RouteSummary::joins("r"),
+        ))?;
+        let mut found = HashMap::with_capacity(runs.len());
+        for (realtime_id, date) in runs {
+            if let Some(route) = statement
+                .query_row(
+                    params![realtime_id, service_day::compact(*date)],
+                    read::<RouteSummary>,
+                )
+                .optional()?
+            {
+                found.insert((realtime_id.clone(), *date), route);
+            }
+        }
+        Ok(found)
+    }
+
     /// The trips in the same block as `trip` (its vehicle's planned work)
     /// on the service date `date`, by first departure; empty when the
     /// operator publishes no blocks.

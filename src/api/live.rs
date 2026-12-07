@@ -27,7 +27,7 @@ use jiff::{Timestamp, civil::Date};
 use rovapi_models::{
     Bounds, LiveMessage, LivePosition, LiveRequest, MAX_LIVE_TRAIL, Mode, RouteSummary, VehicleId,
 };
-use tokio::{sync::broadcast::error::RecvError, time::timeout};
+use tokio::{sync::broadcast::error::RecvError, task::JoinHandle, time::timeout};
 use tracing::{debug, warn};
 
 use super::{INVALID_BOUNDS, run};
@@ -45,6 +45,10 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Runs whose route is remembered; older days are dropped beyond this.
 const MAX_CACHED_RUNS: usize = 100_000;
+/// Runs whose routes are looked up per schedule query.
+const ROUTE_LOOKUP_CHUNK: usize = 200;
+/// How long a snapshot waits for its vehicles' routes to be looked up.
+const SNAPSHOT_ROUTE_WAIT: Duration = Duration::from_secs(2);
 
 type Located = (LivePosition, Option<LiveRun>);
 
@@ -70,6 +74,8 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realti
     let mut trail = 0;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
+    // Route lookups a snapshot went out without; another follows when done.
+    let mut pending: Option<JoinHandle<()>> = None;
     'connection: loop {
         let step = tokio::select! {
             message = socket.recv() => match message {
@@ -99,6 +105,10 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realti
                 }
                 (Err(RecvError::Closed), _) => break,
             },
+            _ = async { pending.as_mut().expect("checked").await }, if pending.is_some() => {
+                pending = None;
+                Step::Snapshot
+            }
             _ = ping.tick() => {
                 if !send(&mut socket, Message::Ping(Default::default())).await {
                     break;
@@ -110,7 +120,8 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realti
         match step {
             Step::Snapshot => {
                 if let Some(bounds) = bounds {
-                    let vehicles = enrich(&state, realtime.live_positions(&bounds, trail)).await;
+                    let (vehicles, lookup) = snapshot(&state, &realtime, &bounds, trail).await;
+                    pending = lookup;
                     replies.push(LiveMessage::Snapshot { vehicles });
                 }
             }
@@ -184,12 +195,46 @@ fn filter(batch: &LiveBatch, bounds: &Bounds) -> (Vec<Located>, Vec<VehicleId>) 
     (updates, removals)
 }
 
-/// Fills in each position's route details.
+/// Fills in each position's route details, looking up unknown routes.
 async fn enrich(state: &AppState, positions: Vec<Located>) -> Vec<LivePosition> {
     let routes = state
         .live_routes
         .resolve(state, positions.iter().filter_map(|(_, run)| run.as_ref()))
         .await;
+    with_routes(positions, &routes)
+}
+
+/// A snapshot of the vehicles in `bounds`. Looking up the routes of a whole
+/// viewport can be slow when the schedule's pages are out of memory, so the
+/// snapshot waits for that only briefly: past [`SNAPSHOT_ROUTE_WAIT`] it goes
+/// out with the routes known, and the returned task finishes the lookup, after
+/// which the caller sends a fresh snapshot.
+async fn snapshot(
+    state: &Arc<AppState>,
+    realtime: &RealtimeState,
+    bounds: &Bounds,
+    trail: usize,
+) -> (Vec<LivePosition>, Option<JoinHandle<()>>) {
+    let positions = realtime.live_positions(bounds, trail);
+    let runs: Vec<LiveRun> = positions
+        .iter()
+        .filter_map(|(_, run)| run.clone())
+        .collect();
+    let mut lookup = {
+        let state = Arc::clone(state);
+        tokio::spawn(async move { state.live_routes.look_up(&state, runs.iter()).await })
+    };
+    let finished = timeout(SNAPSHOT_ROUTE_WAIT, &mut lookup).await.is_ok();
+    let routes = state
+        .live_routes
+        .known(state, positions.iter().filter_map(|(_, run)| run.as_ref()));
+    (
+        with_routes(positions, &routes),
+        (!finished).then_some(lookup),
+    )
+}
+
+fn with_routes(positions: Vec<Located>, routes: &HashMap<LiveRun, LiveRoute>) -> Vec<LivePosition> {
     positions
         .into_iter()
         .map(|(mut position, run)| {
@@ -224,6 +269,14 @@ impl From<RouteSummary> for LiveRoute {
     }
 }
 
+/// Runs to look up, each with the scheduled (realtime ID, service date)
+/// keys it may be, for one schedule generation.
+struct Candidates<'a> {
+    generation: u64,
+    today: Date,
+    runs: Vec<(&'a LiveRun, Vec<(String, Date)>)>,
+}
+
 /// The route of each run seen on the live stream, shared by all
 /// connections and forgotten when the schedule changes.
 #[derive(Debug, Default)]
@@ -243,23 +296,47 @@ impl LiveRoutes {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The routes of `runs` that are known, looking up those that are not.
     async fn resolve<'a>(
         &self,
         state: &AppState,
-        runs: impl Iterator<Item = &'a LiveRun>,
+        runs: impl Iterator<Item = &'a LiveRun> + Clone,
     ) -> HashMap<LiveRun, LiveRoute> {
-        let Ok(schedule) = state.schedule() else {
-            return HashMap::new();
-        };
+        self.look_up(state, runs.clone()).await;
+        self.known(state, runs)
+    }
+
+    /// What to look `runs` up by; `None` without a schedule.
+    fn candidates<'a>(
+        &self,
+        state: &AppState,
+        runs: impl Iterator<Item = &'a LiveRun>,
+    ) -> Option<Candidates<'a>> {
+        let schedule = state.schedule().ok()?;
         let generation = state.schedule_generation();
         let running = service_day::dates_running_at(Timestamp::now(), schedule.timezone());
-        let today = running[0];
         let runs: HashSet<&LiveRun> = runs.collect();
-        let candidates: Vec<(&LiveRun, Vec<(String, Date)>)> = runs
+        let candidates = runs
             .into_iter()
             .map(|run| (run, run.schedule_keys(running)))
             .collect();
+        Some(Candidates {
+            generation,
+            today: running[0],
+            runs: candidates,
+        })
+    }
 
+    /// Looks up the routes of the runs not yet known.
+    async fn look_up<'a>(&self, state: &AppState, runs: impl Iterator<Item = &'a LiveRun>) {
+        let Some(Candidates {
+            generation,
+            today,
+            runs: candidates,
+        }) = self.candidates(state, runs)
+        else {
+            return;
+        };
         let missing: Vec<(String, Date)> = {
             let mut cache = self.lock();
             if cache.generation != generation {
@@ -273,27 +350,52 @@ impl LiveRoutes {
                 .collect();
             missing.into_iter().cloned().collect()
         };
-        if !missing.is_empty() {
-            let query = missing.clone();
-            match run(state, move |store, _| store.trips_by_realtime_id(&query)).await {
+        // In chunks, each cached as it comes: when the schedule is slow (its
+        // pages pushed out of memory), what was found is kept, and a failed
+        // chunk stops the rest rather than retrying them all on every batch.
+        for chunk in missing.chunks(ROUTE_LOOKUP_CHUNK) {
+            let query = chunk.to_vec();
+            match run(state, move |store, _| store.routes_by_realtime_id(&query)).await {
                 Ok(mut found) => {
                     let mut cache = self.lock();
-                    if cache.generation == generation {
-                        if cache.routes.len() > MAX_CACHED_RUNS {
-                            let oldest = today.yesterday().unwrap_or(today);
-                            cache.routes.retain(|(_, date), _| *date >= oldest);
-                        }
-                        for key in missing {
-                            let route = found.remove(&key).map(|run| run.route.into());
-                            cache.routes.insert(key, route);
-                        }
+                    if cache.generation != generation {
+                        break;
+                    }
+                    if cache.routes.len() > MAX_CACHED_RUNS {
+                        let oldest = today.yesterday().unwrap_or(today);
+                        cache.routes.retain(|(_, date), _| *date >= oldest);
+                    }
+                    for key in chunk {
+                        let route = found.remove(key).map(Into::into);
+                        cache.routes.insert(key.clone(), route);
                     }
                 }
-                Err(error) => warn!(?error, "could not look up the routes of live vehicles"),
+                Err(error) => {
+                    warn!(?error, "could not look up the routes of live vehicles");
+                    break;
+                }
             }
         }
+    }
 
+    /// The routes of `runs` known so far, without looking any up.
+    fn known<'a>(
+        &self,
+        state: &AppState,
+        runs: impl Iterator<Item = &'a LiveRun>,
+    ) -> HashMap<LiveRun, LiveRoute> {
+        let Some(Candidates {
+            generation,
+            runs: candidates,
+            ..
+        }) = self.candidates(state, runs)
+        else {
+            return HashMap::new();
+        };
         let cache = self.lock();
+        if cache.generation != generation {
+            return HashMap::new();
+        }
         candidates
             .into_iter()
             .filter_map(|(run, keys)| {
