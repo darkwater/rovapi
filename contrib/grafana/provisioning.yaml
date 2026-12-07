@@ -1,0 +1,14 @@
+# Grafana dashboard provider for ROVAPI's dashboard. Copy to
+# /etc/grafana/provisioning/dashboards/rovapi.yaml and set `path` to the
+# directory holding rovapi.json (Grafana must be able to read it), or import
+# rovapi.json by hand under Dashboards > New > Import instead.
+apiVersion: 1
+providers:
+  - name: rovapi
+    type: file
+    folder: ROVAPI
+    allowUiUpdates: true
+    updateIntervalSeconds: 60
+    options:
+      path: /path/to/rovapi/contrib/grafana
+      foldersFromFilesStructure: false

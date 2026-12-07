@@ -122,6 +122,11 @@ Expect about 0.5 GB of memory in use (plus ~2 GB the OS caches the schedule
 database in), up to ~1.3 GB during a schedule rebuild, and 4–11 GB of disk
 including a rebuild's temporary files. Logs go to the journal.
 
+`GET /metrics` serves Prometheus metrics; `contrib/grafana/rovapi.json` is a
+dashboard for them (schedule database waits and timeouts, memory including
+swap, realtime state and feeds, HTTP). Import it in Grafana, or provision it
+with `contrib/grafana/provisioning.yaml`. Keep `/metrics` off the public proxy.
+
 ## API
 
 The API is unversioned while in development and changes freely. All bodies are
