@@ -898,122 +898,6 @@ pub struct RouteTripsQuery {
     pub limit: Option<usize>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ids_round_trip_through_readable_path_segments() {
-        for (id, segment) in [
-            (
-                "NL:ARR:ServiceJourney:714540:444:6037#LN:P11557",
-                "NL:ARR:ServiceJourney:714540:444:6037~LN:P11557",
-            ),
-            ("CXX:Hermes Bravo", "CXX:Hermes+Bravo"),
-            ("RET:12|3", "RET:12!3"),
-            ("a/b?c", "a%2Fb%3Fc"),
-            ("odd~!+", "odd%7E%21%2B"),
-            ("Café", "Caf%C3%A9"),
-            ("NL:S:ut*1@x_y-z.w", "NL:S:ut*1@x_y-z.w"),
-        ] {
-            assert_eq!(encode_path_segment(id), segment);
-            assert_eq!(decode_path_segment(segment).as_deref(), Some(id));
-        }
-        // Plain percent-encoding works too.
-        assert_eq!(decode_path_segment("a%23b%20c").as_deref(), Some("a#b c"));
-        assert_eq!(decode_path_segment("bad%2"), None);
-    }
-
-    #[test]
-    fn identifiers_are_transparent_strings_on_the_wire() {
-        let id = StopId::new("stoparea:17843");
-        let json = serde_json::to_string(&id).unwrap();
-        assert_eq!(json, r#""stoparea:17843""#);
-        assert_eq!(serde_json::from_str::<StopId>(&json).unwrap(), id);
-    }
-
-    #[test]
-    fn enums_use_snake_case_names() {
-        assert_eq!(
-            serde_json::to_string(&LocationType::BoardingArea).unwrap(),
-            r#""boarding_area""#
-        );
-        assert_eq!(
-            serde_json::to_string(&BoardingRule::PhoneAgency).unwrap(),
-            r#""phone_agency""#
-        );
-        assert_eq!(serde_json::to_string(&Mode::Rail).unwrap(), r#""rail""#);
-    }
-
-    #[test]
-    fn modes_cover_basic_and_extended_route_types() {
-        assert_eq!(Mode::from_route_type(2), Mode::Rail);
-        assert_eq!(Mode::from_route_type(109), Mode::Rail);
-        assert_eq!(Mode::from_route_type(700), Mode::Bus);
-        assert_eq!(Mode::from_route_type(900), Mode::Tram);
-        assert_eq!(Mode::from_route_type(1000), Mode::Ferry);
-        assert_eq!(Mode::from_route_type(1700), Mode::Other);
-    }
-
-    #[test]
-    fn timestamps_and_dates_use_iso_formats() {
-        let query: DeparturesQuery =
-            serde_json::from_str(r#"{"from":"2026-10-06T08:00:00+02:00","to":"stoparea:17843"}"#)
-                .unwrap();
-        assert_eq!(
-            query.from.unwrap(),
-            "2026-10-06T06:00:00Z".parse::<Timestamp>().unwrap()
-        );
-        let query: TripQuery = serde_json::from_str(r#"{"date":"2026-10-06"}"#).unwrap();
-        assert_eq!(query.date, Some(jiff::civil::date(2026, 10, 6)));
-    }
-
-    #[test]
-    fn vehicle_ids_split_at_the_last_colon() {
-        let id = VehicleId::new("GVB:2090");
-        assert_eq!((id.operator(), id.number()), (Some("GVB"), "2090"));
-        let id = VehicleId::new("A:B:7");
-        assert_eq!((id.operator(), id.number()), (Some("A:B"), "7"));
-        let id = VehicleId::new("7");
-        assert_eq!((id.operator(), id.number()), (None, "7"));
-    }
-
-    #[test]
-    fn bounds_grow_and_cover() {
-        let view = Bounds {
-            min_lat: 52.0,
-            min_lon: 5.0,
-            max_lat: 52.1,
-            max_lon: 5.2,
-        };
-        let bounds = view.expand(0.5);
-        assert!(bounds.covers(&view));
-        assert!(!view.covers(&bounds));
-        assert!((bounds.area() / view.area() - 4.0).abs() < 1e-9);
-        let world = Bounds {
-            min_lat: -80.0,
-            min_lon: -170.0,
-            max_lat: 80.0,
-            max_lon: 170.0,
-        }
-        .expand(0.5);
-        assert_eq!((world.min_lat, world.max_lon), (-90.0, 180.0));
-    }
-
-    #[test]
-    fn shapes_convert_to_a_line_string() {
-        let shape = TripShape {
-            shape_id: "s".into(),
-            coordinates: vec![[5.0, 52.0], [6.0, 53.0]],
-            distances: None,
-        };
-        assert_eq!(
-            shape.line_string(),
-            LineString::from(vec![(5.0, 52.0), (6.0, 53.0)])
-        );
-    }
-}
-
 /// A vehicle's day: the trips it has run and those planned for it, by time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VehicleDay {
@@ -1170,4 +1054,120 @@ pub struct LivePosition {
     /// first and ending with this one. Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trail: Vec<Waypoint>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_round_trip_through_readable_path_segments() {
+        for (id, segment) in [
+            (
+                "NL:ARR:ServiceJourney:714540:444:6037#LN:P11557",
+                "NL:ARR:ServiceJourney:714540:444:6037~LN:P11557",
+            ),
+            ("CXX:Hermes Bravo", "CXX:Hermes+Bravo"),
+            ("RET:12|3", "RET:12!3"),
+            ("a/b?c", "a%2Fb%3Fc"),
+            ("odd~!+", "odd%7E%21%2B"),
+            ("Café", "Caf%C3%A9"),
+            ("NL:S:ut*1@x_y-z.w", "NL:S:ut*1@x_y-z.w"),
+        ] {
+            assert_eq!(encode_path_segment(id), segment);
+            assert_eq!(decode_path_segment(segment).as_deref(), Some(id));
+        }
+        // Plain percent-encoding works too.
+        assert_eq!(decode_path_segment("a%23b%20c").as_deref(), Some("a#b c"));
+        assert_eq!(decode_path_segment("bad%2"), None);
+    }
+
+    #[test]
+    fn identifiers_are_transparent_strings_on_the_wire() {
+        let id = StopId::new("stoparea:17843");
+        let json = serde_json::to_string(&id).unwrap();
+        assert_eq!(json, r#""stoparea:17843""#);
+        assert_eq!(serde_json::from_str::<StopId>(&json).unwrap(), id);
+    }
+
+    #[test]
+    fn enums_use_snake_case_names() {
+        assert_eq!(
+            serde_json::to_string(&LocationType::BoardingArea).unwrap(),
+            r#""boarding_area""#
+        );
+        assert_eq!(
+            serde_json::to_string(&BoardingRule::PhoneAgency).unwrap(),
+            r#""phone_agency""#
+        );
+        assert_eq!(serde_json::to_string(&Mode::Rail).unwrap(), r#""rail""#);
+    }
+
+    #[test]
+    fn modes_cover_basic_and_extended_route_types() {
+        assert_eq!(Mode::from_route_type(2), Mode::Rail);
+        assert_eq!(Mode::from_route_type(109), Mode::Rail);
+        assert_eq!(Mode::from_route_type(700), Mode::Bus);
+        assert_eq!(Mode::from_route_type(900), Mode::Tram);
+        assert_eq!(Mode::from_route_type(1000), Mode::Ferry);
+        assert_eq!(Mode::from_route_type(1700), Mode::Other);
+    }
+
+    #[test]
+    fn timestamps_and_dates_use_iso_formats() {
+        let query: DeparturesQuery =
+            serde_json::from_str(r#"{"from":"2026-10-06T08:00:00+02:00","to":"stoparea:17843"}"#)
+                .unwrap();
+        assert_eq!(
+            query.from.unwrap(),
+            "2026-10-06T06:00:00Z".parse::<Timestamp>().unwrap()
+        );
+        let query: TripQuery = serde_json::from_str(r#"{"date":"2026-10-06"}"#).unwrap();
+        assert_eq!(query.date, Some(jiff::civil::date(2026, 10, 6)));
+    }
+
+    #[test]
+    fn vehicle_ids_split_at_the_last_colon() {
+        let id = VehicleId::new("GVB:2090");
+        assert_eq!((id.operator(), id.number()), (Some("GVB"), "2090"));
+        let id = VehicleId::new("A:B:7");
+        assert_eq!((id.operator(), id.number()), (Some("A:B"), "7"));
+        let id = VehicleId::new("7");
+        assert_eq!((id.operator(), id.number()), (None, "7"));
+    }
+
+    #[test]
+    fn bounds_grow_and_cover() {
+        let view = Bounds {
+            min_lat: 52.0,
+            min_lon: 5.0,
+            max_lat: 52.1,
+            max_lon: 5.2,
+        };
+        let bounds = view.expand(0.5);
+        assert!(bounds.covers(&view));
+        assert!(!view.covers(&bounds));
+        assert!((bounds.area() / view.area() - 4.0).abs() < 1e-9);
+        let world = Bounds {
+            min_lat: -80.0,
+            min_lon: -170.0,
+            max_lat: 80.0,
+            max_lon: 170.0,
+        }
+        .expand(0.5);
+        assert_eq!((world.min_lat, world.max_lon), (-90.0, 180.0));
+    }
+
+    #[test]
+    fn shapes_convert_to_a_line_string() {
+        let shape = TripShape {
+            shape_id: "s".into(),
+            coordinates: vec![[5.0, 52.0], [6.0, 53.0]],
+            distances: None,
+        };
+        assert_eq!(
+            shape.line_string(),
+            LineString::from(vec![(5.0, 52.0), (6.0, 53.0)])
+        );
+    }
 }
