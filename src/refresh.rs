@@ -51,7 +51,14 @@ pub async fn run_static_refresh(
             let state = state.clone();
             async move { refresh_once(data, &state, keep_schedules).await }
         });
-        let delay = match iteration.await {
+        let result = iteration.await;
+        // A build allocates over a gigabyte on a blocking thread; glibc keeps
+        // what it frees in that thread's arena, so without this the process
+        // grows by about that much with every rebuild.
+        if let Err(error) = tokio::task::spawn_blocking(return_freed_memory).await {
+            warn!(%error, "returning freed memory panicked");
+        }
+        let delay = match result {
             Ok(Ok(())) => {
                 failures = 0;
                 jittered(interval, SystemTime::now())
@@ -71,6 +78,46 @@ pub async fn run_static_refresh(
         };
         sleep(delay).await;
     }
+}
+
+/// Asks the allocator to give the memory it holds freed back to the system,
+/// logging how much that was.
+fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let before = held_memory_kilobytes();
+        // SAFETY: malloc_trim only releases free pages; it takes no pointers
+        // and is safe to call from any thread at any time.
+        unsafe { malloc_trim(0) };
+        if let (Some(before), Some(after)) = (before, held_memory_kilobytes())
+            && before > after
+        {
+            info!(
+                before_mb = before / 1024,
+                after_mb = after / 1024,
+                "returned freed memory to the system"
+            );
+        }
+    }
+}
+
+/// The process's heap, in memory and swapped out, from `/proc`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn held_memory_kilobytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |key: &str| -> Option<u64> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .trim()
+            .trim_end_matches(" kB")
+            .parse()
+            .ok()
+    };
+    Some(field("RssAnon:")? + field("VmSwap:")?)
 }
 
 /// `interval` +-10%, using the clock's sub-second nanoseconds as a cheap
