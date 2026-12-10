@@ -641,6 +641,15 @@
           "expr": "rovapi_process_swap_bytes{instance=~\"$instance\"}",
           "legendFormat": "swapped out",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rovapi_allocator_allocated_bytes{instance=~\"$instance\"}",
+          "legendFormat": "allocated by the program",
+          "refId": "C"
         }
       ],
       "fieldConfig": {
@@ -658,7 +667,37 @@
           },
           "unit": "bytes"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "allocated by the program"
+            },
+            "properties": [
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none",
+                  "group": "A"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -671,7 +710,7 @@
           "sort": "desc"
         }
       },
-      "description": "Heap in memory plus swapped out is what the process holds. Swapped out growing means the host needs the memory (games, other services); queries then read from disk."
+      "description": "Heap in memory plus swapped out is what the process holds. Swapped out growing means the host needs the memory (games, other services); queries then read from disk. Allocated by the program is what it actually uses; the heap above it is freed memory the allocator has not yet returned, and should stay close."
     },
     {
       "id": 13,

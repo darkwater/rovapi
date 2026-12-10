@@ -306,6 +306,7 @@ pub fn write_process(out: &mut Text) {
     if let Some(threads) = kilobytes("Threads") {
         out.single("rovapi_process_threads", "gauge", "Threads.", threads);
     }
+    write_allocator(out);
     // utime and stime, fields 14 and 15, in clock ticks of (nearly always)
     // a hundredth of a second; after the command name, which may hold spaces.
     if let Ok(stat) = std::fs::read_to_string("/proc/self/stat")
@@ -323,6 +324,37 @@ pub fn write_process(out: &mut Text) {
         }
     }
 }
+
+/// Writes what the allocator holds: the bytes the program has allocated, and
+/// the pages it keeps resident for them. The difference is fragmentation and
+/// freed memory not yet returned to the system.
+#[cfg(not(target_env = "msvc"))]
+fn write_allocator(out: &mut Text) {
+    use tikv_jemalloc_ctl::{epoch, stats};
+    // The statistics are a snapshot taken when the epoch advances.
+    if epoch::advance().is_err() {
+        return;
+    }
+    if let Ok(allocated) = stats::allocated::read() {
+        out.single(
+            "rovapi_allocator_allocated_bytes",
+            "gauge",
+            "Heap memory the program has allocated and not freed.",
+            allocated,
+        );
+    }
+    if let Ok(resident) = stats::resident::read() {
+        out.single(
+            "rovapi_allocator_resident_bytes",
+            "gauge",
+            "Memory the allocator keeps resident, including freed pages not yet returned.",
+            resident,
+        );
+    }
+}
+
+#[cfg(target_env = "msvc")]
+fn write_allocator(_out: &mut Text) {}
 
 #[cfg(test)]
 mod tests {

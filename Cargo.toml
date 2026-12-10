@@ -28,6 +28,11 @@ quick-xml = "0.38"
 flate2 = "1"
 zeromq = { version = "0.4", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
 
+# jemalloc does not build for MSVC; there the system allocator is used.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"] }
+tikv-jemallocator = { version = "0.8", features = ["background_threads"] }
+
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio-tungstenite = "0.29"

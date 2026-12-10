@@ -30,6 +30,13 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest feed `fetch` downloads.
 const MAX_FEED_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// glibc's allocator fragments under the realtime feeds' churn across many
+/// threads and keeps what it fragments; jemalloc returns freed pages to the
+/// system within seconds.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> Result<(), Box<dyn Error>> {
     // `#[tokio::main]` would wait for running spawn_blocking imports (minutes)
     // on shutdown, so the runtime is built by hand and given a deadline.
