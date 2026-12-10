@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::Arc,
     time::Duration,
 };
@@ -13,7 +14,7 @@ use rovapi::{
     AppState, Config,
     download::{DownloadOutcome, DownloadValidators, FeedDownloader},
     gtfs::ImportLimits,
-    refresh::run_static_refresh,
+    refresh::{BUILD_WORKER_COMMAND, build_worker, run_static_refresh},
     router,
     schedule::{DataDirectory, Installation, ScheduleError, ScheduleVersion},
     storage::{ImportSummary, StorageError},
@@ -37,21 +38,30 @@ const MAX_FEED_BYTES: u64 = 1024 * 1024 * 1024;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    init_tracing();
+    let command = command_from_args()?;
+    // The build worker is synchronous and needs no runtime.
+    if let Command::BuildWorker {
+        data_directory,
+        version,
+    } = command
+    {
+        return Ok(build_worker(&data_directory, &version));
+    }
     // `#[tokio::main]` would wait for running spawn_blocking imports (minutes)
     // on shutdown, so the runtime is built by hand and given a deadline.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(run());
+    let result = runtime.block_on(run(command));
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-    result
+    result.map(|()| ExitCode::SUCCESS)
 }
 
-async fn run() -> Result<(), Box<dyn Error>> {
-    init_tracing();
-
-    match command_from_args()? {
+async fn run(command: Command) -> Result<(), Box<dyn Error>> {
+    match command {
+        Command::BuildWorker { .. } => unreachable!("handled before the runtime starts"),
         Command::Serve => serve().await,
         Command::Import { gtfs_zip, version } => import(&gtfs_zip, version),
         Command::Fetch { url, version } => fetch(&url, version).await,
@@ -340,13 +350,26 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 enum Command {
     Serve,
-    Import { gtfs_zip: PathBuf, version: String },
-    Fetch { url: String, version: String },
-    Activate { version: String },
+    Import {
+        gtfs_zip: PathBuf,
+        version: String,
+    },
+    Fetch {
+        url: String,
+        version: String,
+    },
+    Activate {
+        version: String,
+    },
     Prune,
     Versions,
     Status,
     Help,
+    /// Started by the server to build a schedule; see [`build_worker`].
+    BuildWorker {
+        data_directory: PathBuf,
+        version: String,
+    },
 }
 
 fn command_from_args() -> Result<Command, io::Error> {
@@ -368,6 +391,12 @@ fn command_from_args() -> Result<Command, io::Error> {
         [command] if command == "prune" => Ok(Command::Prune),
         [command] if command == "versions" => Ok(Command::Versions),
         [command] if command == "status" => Ok(Command::Status),
+        [command, data_directory, version] if command == BUILD_WORKER_COMMAND => {
+            Ok(Command::BuildWorker {
+                data_directory: PathBuf::from(data_directory),
+                version: utf8_argument(version, "version")?,
+            })
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "usage: rovapi [import <gtfs.zip> <version> | fetch <url> <version> | activate <version> | prune | versions | status]",

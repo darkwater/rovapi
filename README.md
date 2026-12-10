@@ -119,8 +119,10 @@ ROVAPI_BIND_ADDRESS=0.0.0.0:8080 ROVAPI_DATA_DIR=./data \
 straight from the checkout (`target/release/rovapi`, data in `data/`);
 installation steps are in the file.
 Expect about 0.5 GB of memory in use (plus ~2 GB the OS caches the schedule
-database in), up to ~1.3 GB during a schedule rebuild, and 4–11 GB of disk
-including a rebuild's temporary files. Logs go to the journal.
+database in), and 4–11 GB of disk including a rebuild's temporary files. A
+schedule rebuild runs in a separate process, `rovapi build-worker`, at lower
+priority; it uses up to ~1 GB more and returns all of it when it exits. Logs
+go to the journal.
 
 `GET /metrics` serves Prometheus metrics; `contrib/grafana/rovapi.json` is a
 dashboard for them (schedule database waits and timeouts, memory including

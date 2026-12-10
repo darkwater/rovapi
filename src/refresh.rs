@@ -1,17 +1,20 @@
 use std::{
     fmt,
     fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{ExitCode, ExitStatus, Stdio},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::time::sleep;
+use tokio::{io::AsyncWriteExt, time::sleep};
 use tracing::{error, info, warn};
 
 use crate::{
     AppState,
     gtfs::ImportLimits,
-    schedule::{DataDirectory, Installation, ScheduleError, ScheduleVersion},
+    schedule::{DataDirectory, ScheduleError, ScheduleVersion},
     sources::{
         fetch::{DEFAULT_LOGIN, Mirror},
         pipeline,
@@ -19,6 +22,15 @@ use crate::{
     storage::{ImportSummary, SCHEMA_VERSION, StorageError},
 };
 const INITIAL_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
+/// The subcommand the server starts its build worker with.
+pub const BUILD_WORKER_COMMAND: &str = "build-worker";
+/// Exit status of a build worker whose sources are invalid, so that the
+/// server does not retry them.
+const INVALID_DATA_EXIT: u8 = 3;
+/// How much lower the build worker's priority is than the server's, so the
+/// API stays responsive during a build.
+const WORKER_NICENESS: std::ffi::c_int = 10;
 
 /// Import format label, derived from the storage schema so a schema bump can
 /// never reuse an incompatible installed database.
@@ -31,7 +43,13 @@ pub enum RefreshError {
     Sources(String),
     Schedule(ScheduleError),
     Storage(StorageError),
-    Worker(tokio::task::JoinError),
+    /// The build worker could not be started or given its inputs.
+    Worker(std::io::Error),
+    /// The build worker failed; it logged why.
+    Build {
+        status: ExitStatus,
+        invalid_data: bool,
+    },
 }
 
 /// Polls the Dutch static feed forever (every `interval` with +-10% jitter,
@@ -118,18 +136,13 @@ pub async fn refresh_once(
         return Ok(());
     }
 
-    let installation = data
-        .install_with(&version, async || {
-            build_schedule(&data, inputs, &version).await
-        })
-        .await?;
-    match installation {
-        Installation::Skipped => return Ok(()),
-        Installation::Reused => info!(
+    if data.is_installed(&version) {
+        info!(
             version = version.as_str(),
             "schedule is already installed; reusing it"
-        ),
-        Installation::Imported(_) => {}
+        );
+    } else if !build_schedule(&data, &inputs, &version).await? {
+        return Ok(());
     }
 
     // Opened before activating, so a database that cannot be served never
@@ -148,26 +161,21 @@ pub async fn refresh_once(
     Ok(())
 }
 
-/// Builds the feed for `version` from the mirrored sources and imports it,
-/// unless these very sources failed to build before.
+/// Builds the feed for `version` from the mirrored sources and installs it,
+/// unless these very sources failed to build before; false when skipped.
 async fn build_schedule(
-    data: &Arc<DataDirectory>,
-    inputs: pipeline::Inputs,
+    data: &DataDirectory,
+    inputs: &pipeline::Inputs,
     version: &ScheduleVersion,
-) -> Result<Option<ImportSummary>, RefreshError> {
+) -> Result<bool, RefreshError> {
     if failed_build(data)?.as_deref() == Some(version.as_str()) {
         warn!(
             version = version.as_str(),
             "skipping build: these sources failed before; waiting for new ones"
         );
-        return Ok(None);
+        return Ok(false);
     }
-    let build_data = Arc::clone(data);
-    let build_version = version.clone();
-    let built = tokio::task::spawn_blocking(move || {
-        build_and_install(&build_data, &inputs, &build_version)
-    })
-    .await?;
+    let built = build_in_worker(data, inputs, version).await;
     // Only invalid data fails the same way every time; a full disk or a
     // lost connection deserves another attempt.
     if let Err(error) = &built
@@ -175,7 +183,102 @@ async fn build_schedule(
     {
         remember_failed_build(data, version);
     }
-    built.map(Some)
+    built.map(|()| true)
+}
+
+/// Runs [`build_and_install`] in a child process, `rovapi build-worker`. A
+/// build allocates around two gigabytes; in a process of its own all of it
+/// goes back to the system when the build ends, instead of staying behind,
+/// fragmented, in the server's heap.
+async fn build_in_worker(
+    data: &DataDirectory,
+    inputs: &pipeline::Inputs,
+    version: &ScheduleVersion,
+) -> Result<(), RefreshError> {
+    let input = serde_json::to_vec(inputs).map_err(|error| RefreshError::Worker(error.into()))?;
+    let mut command = tokio::process::Command::new(own_executable().map_err(RefreshError::Worker)?);
+    // Named like the server in ps and top, not `/proc/self/exe`.
+    #[cfg(unix)]
+    if let Some(name) = std::env::args_os().next() {
+        command.arg0(name);
+    }
+    let mut child = command
+        .arg(BUILD_WORKER_COMMAND)
+        .arg(data.root())
+        .arg(version.as_str())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        // Its log goes where the server's goes.
+        .stderr(Stdio::inherit())
+        // Stops the build when the server stops waiting for it, on shutdown.
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(RefreshError::Worker)?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let written = stdin.write_all(&input).await;
+    drop(stdin);
+    // A worker that failed before reading its input explains itself better
+    // through its exit status and log than through the broken pipe.
+    let status = child.wait().await.map_err(RefreshError::Worker)?;
+    if !status.success() {
+        return Err(RefreshError::Build {
+            status,
+            invalid_data: status.code() == Some(i32::from(INVALID_DATA_EXIT)),
+        });
+    }
+    written.map_err(RefreshError::Worker)
+}
+
+/// The running executable, even when a newer build has replaced the file
+/// since, so the worker always matches the server.
+fn own_executable() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return Ok(PathBuf::from("/proc/self/exe"));
+    #[cfg(not(target_os = "linux"))]
+    return std::env::current_exe();
+}
+
+/// `rovapi build-worker <data directory> <version>`: builds and installs
+/// `version` from the [`pipeline::Inputs`] on stdin, as JSON. The server
+/// starts it while holding the data directory's lock; it is not for use by
+/// hand.
+pub fn build_worker(root: &Path, version: &str) -> ExitCode {
+    lower_priority();
+    let result = (|| -> Result<ImportSummary, RefreshError> {
+        let version = ScheduleVersion::parse(version.to_owned())?;
+        let mut input = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut input)
+            .map_err(RefreshError::Worker)?;
+        let inputs: pipeline::Inputs =
+            serde_json::from_slice(&input).map_err(|error| RefreshError::Worker(error.into()))?;
+        build_and_install(&DataDirectory::open_for_worker(root), &inputs, &version)
+    })();
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            error!(%error, "schedule build failed");
+            if error.is_invalid_data() {
+                ExitCode::from(INVALID_DATA_EXIT)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// Lowers this process's CPU (and so, by default, I/O) priority.
+fn lower_priority() {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn nice(increment: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: nice takes no pointers and only changes this process's
+        // priority. Failure leaves the worker at the server's priority, which
+        // is merely less polite, so it is not checked.
+        unsafe { nice(WORKER_NICENESS) };
+    }
 }
 
 /// Builds a GTFS feed from the mirrored sources and imports it.
@@ -239,6 +342,7 @@ impl RefreshError {
         };
         match self {
             Self::Schedule(ScheduleError::Storage(error)) | Self::Storage(error) => invalid(error),
+            Self::Build { invalid_data, .. } => *invalid_data,
             _ => false,
         }
     }
@@ -273,7 +377,10 @@ impl fmt::Display for RefreshError {
             Self::Sources(error) => write!(formatter, "{error}"),
             Self::Schedule(error) => write!(formatter, "{error}"),
             Self::Storage(error) => write!(formatter, "{error}"),
-            Self::Worker(error) => write!(formatter, "GTFS import worker failed: {error}"),
+            Self::Worker(error) => write!(formatter, "schedule build worker: {error}"),
+            Self::Build { status, .. } => {
+                write!(formatter, "schedule build worker failed ({status})")
+            }
         }
     }
 }
@@ -288,11 +395,6 @@ impl From<ScheduleError> for RefreshError {
 impl From<StorageError> for RefreshError {
     fn from(value: StorageError) -> Self {
         Self::Storage(value)
-    }
-}
-impl From<tokio::task::JoinError> for RefreshError {
-    fn from(value: tokio::task::JoinError) -> Self {
-        Self::Worker(value)
     }
 }
 

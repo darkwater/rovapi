@@ -10,9 +10,10 @@
 # After pulling changes: cargo build --release && systemctl --user restart rovapi
 # Logs: journalctl --user -u rovapi -f
 #
-# It uses the checkout's data/ directory. A schedule rebuild takes about three
-# minutes of one core and up to ~1.3 GB of memory and ~7 GB of temporary disk;
-# it runs at lower priority than the API.
+# It uses the checkout's data/ directory. A schedule rebuild runs in a child
+# process (`rovapi build-worker`) at lower priority than the API; it takes
+# about three minutes of one core, up to ~1 GB of memory and ~7 GB of
+# temporary disk.
 
 [Unit]
 Description=ROVAPI public transport API

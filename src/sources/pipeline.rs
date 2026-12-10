@@ -62,8 +62,8 @@ from_error!(
     reqwest::Error
 );
 
-/// The source files of one build.
-#[derive(Clone, Debug)]
+/// The source files of one build. Serialized to hand them to the build worker.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Inputs {
     pub stop_register: PathBuf,
     pub stop_assignments: PathBuf,

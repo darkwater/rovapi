@@ -157,6 +157,20 @@ impl DataDirectory {
         })
     }
 
+    /// Opens a data directory for writing whose lock is held by the process
+    /// that started this one: the server, for its build worker. The server
+    /// runs one worker at a time and waits for it, so their writes do not
+    /// overlap.
+    pub fn open_for_worker(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref().to_path_buf();
+        let schedules = root.join("schedules");
+        Self {
+            root,
+            schedules,
+            _lock: None,
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
