@@ -199,6 +199,21 @@ impl Debug {
                 ui.checkbox(&mut settings.taper, "Narrow with the fade");
                 ui.add(egui::Slider::new(&mut settings.line_width, 0.5..=12.0).text("line width"));
                 ui.add(egui::Slider::new(&mut settings.dot_radius, 0.0..=10.0).text("dot radius"));
+                ui.label(format!(
+                    "Drawn at {:.0}% of these at this zoom",
+                    settings.scale(stats.zoom) * 100.0
+                ));
+                ui.add(
+                    egui::Slider::new(&mut settings.full_size_zoom, 5.0..=18.0)
+                        .text("full size from zoom"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut settings.shrink_per_zoom, 0.5..=1.0)
+                        .text("size kept per zoom level out"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut settings.min_scale, 0.05..=1.0).text("smallest size"),
+                );
 
                 ui.separator();
                 ui.heading("Display");

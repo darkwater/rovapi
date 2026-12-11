@@ -237,7 +237,7 @@ impl LiveMap {
     fn map(&mut self, ui: &mut egui::Ui, now: f64) -> (PaintStats, egui::Rect) {
         let overlay = self.selection.as_ref().map(Selection::overlay);
         let tracks = &self.tracks;
-        let settings = &self.preferences.trails;
+        let full_size = &self.preferences.trails;
         let selected = self.selection.as_ref().map(|selection| &selection.id);
         let map = Map::new(
             Some(&mut self.tiles),
@@ -246,7 +246,9 @@ impl LiveMap {
         )
         // The wheel zooms, as on most web maps; dragging pans.
         .zoom_with_ctrl(false)
-        .show(ui, |ui, response, projector, _memory| {
+        .show(ui, |ui, response, projector, memory| {
+            // Smaller when zoomed out, where more vehicles share the screen.
+            let settings = &full_size.at_zoom(memory.zoom());
             // With a vehicle selected, its route shows instead of any paths.
             let projected = tracks.project(
                 projector,

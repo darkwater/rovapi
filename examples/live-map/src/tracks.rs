@@ -31,6 +31,13 @@ pub struct Settings {
     pub taper: bool,
     pub line_width: f32,
     pub dot_radius: f32,
+    /// Paths and dots are full size from this zoom level in; zoomed out
+    /// further, where more vehicles share the screen, they shrink.
+    pub full_size_zoom: f64,
+    /// The size kept per zoom level below `full_size_zoom`.
+    pub shrink_per_zoom: f32,
+    /// The least share of full size they shrink to.
+    pub min_scale: f32,
 }
 
 impl Default for Settings {
@@ -44,11 +51,32 @@ impl Default for Settings {
             taper: true,
             line_width: 3.5,
             dot_radius: 3.5,
+            full_size_zoom: 13.0,
+            shrink_per_zoom: 0.8,
+            min_scale: 0.3,
         }
     }
 }
 
 impl Settings {
+    /// The share of full size paths and dots are drawn at, at `zoom`.
+    pub fn scale(&self, zoom: f64) -> f32 {
+        let levels_out = (self.full_size_zoom - zoom).max(0.0) as f32;
+        self.shrink_per_zoom
+            .powf(levels_out)
+            .max(self.min_scale.min(1.0))
+    }
+
+    /// These settings with paths and dots sized for `zoom`.
+    pub fn at_zoom(&self, zoom: f64) -> Self {
+        let scale = self.scale(zoom);
+        Self {
+            line_width: self.line_width * scale,
+            dot_radius: self.dot_radius * scale,
+            ..self.clone()
+        }
+    }
+
     /// The ring around the vehicle the pointer is on, at `at`.
     pub fn hover_ring(&self, at: Pos2, colour: Color32) -> Shape {
         Shape::circle_stroke(at, self.dot_radius + 3.0, Stroke::new(2.0, colour))
@@ -461,6 +489,25 @@ mod tests {
         let layers = projected.layers(Some(&near.id));
         // The paths, and the other vehicle's dot; the selected one's dot and ring.
         assert_eq!((layers.others.len(), layers.selected.len()), (2, 2));
+    }
+
+    #[test]
+    fn sizes_shrink_below_the_full_size_zoom() {
+        let settings = Settings {
+            full_size_zoom: 13.0,
+            shrink_per_zoom: 0.5,
+            min_scale: 0.2,
+            ..Settings::default()
+        };
+        assert_eq!(settings.scale(16.0), 1.0);
+        assert_eq!(settings.scale(13.0), 1.0);
+        assert_eq!(settings.scale(12.0), 0.5);
+        assert_eq!(settings.scale(11.0), 0.25);
+        assert_eq!(settings.scale(5.0), 0.2);
+        let small = settings.at_zoom(12.0);
+        assert_eq!(small.line_width, settings.line_width / 2.0);
+        assert_eq!(small.dot_radius, settings.dot_radius / 2.0);
+        assert_eq!(small.points, settings.points);
     }
 
     #[test]
