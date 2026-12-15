@@ -1,6 +1,9 @@
 //! A vehicle's day: the trips it ran and those planned for it.
 
+use std::{collections::HashSet, sync::Arc};
+
 use axum::{Json, extract::State};
+
 use jiff::{Timestamp, civil::Date};
 use rovapi_models::{DrivenSpan, VehicleDay, VehicleDayTrip, VehicleId};
 
@@ -13,14 +16,25 @@ use crate::{
     gtfs::service_day,
     realtime::{
         VehicleRef,
-        state::{LiveRun, RunSpan},
+        state::{LiveRun, RealtimeState, RunSpan},
     },
-    storage::DayTrip,
+    storage::{DayTrip, SqliteStore, StorageError},
 };
+
+/// Learned trips planned ahead at most, against a loop in what was learned.
+const MAX_LEARNED_TRIPS: usize = 40;
+/// A learned next trip may depart this long before the trip before it
+/// arrives (a timetable that leaves no slack)...
+const LEARNED_OVERLAP_SECONDS: u32 = 5 * 60;
+/// ...and at most this long after it; a longer break means the vehicle
+/// probably went elsewhere in between.
+const LEARNED_MAX_BREAK_SECONDS: u32 = 3 * 60 * 60;
 
 /// `/vehicles/{id}/trips`: the trips the vehicle ran (from its reports,
 /// for six hours) and those its operator plans for it (from the block of
-/// its latest trip), merged and by time.
+/// its latest trip), merged and by time. When the operator publishes no
+/// blocks, the plan is what vehicles ran after the latest trip on earlier
+/// days.
 pub(crate) async fn trips(
     State(state): super::State,
     id: PathParam,
@@ -46,18 +60,20 @@ pub(crate) async fn trips(
             .and_then(|vehicle| vehicle.journey)
             .map(|run| LiveRun::Journey(run.journey)),
     };
+    let learned = Arc::clone(realtime);
     let trips = run(&state, move |store, _| {
-        vehicle_day(store, &runs, current.as_ref())
+        vehicle_day(store, &learned, &runs, current.as_ref())
     })
     .await?;
     Ok(Json(VehicleDay { vehicle_id, trips }))
 }
 
 fn vehicle_day(
-    store: &crate::storage::SqliteStore,
+    store: &SqliteStore,
+    realtime: &RealtimeState,
     runs: &[RunSpan],
     current: Option<&LiveRun>,
-) -> Result<Vec<VehicleDayTrip>, crate::storage::StorageError> {
+) -> Result<Vec<VehicleDayTrip>, StorageError> {
     let running = service_day::dates_running_at(Timestamp::now(), &store.timezone()?);
     let candidates = |run: &LiveRun| run.schedule_keys(running);
     let keys: Vec<(String, Date)> = runs.iter().flat_map(|span| candidates(&span.run)).collect();
@@ -92,16 +108,25 @@ fn vehicle_day(
         .collect();
     let is_current = |span: &RunSpan| current == Some(&span.run);
 
-    // The block of the latest scheduled trip: what is planned for the vehicle.
+    // The block of the latest scheduled trip: what is planned for the
+    // vehicle. Without one, what vehicles ran after it on earlier days.
+    let mut learned = false;
     let planned: Vec<(String, Date)> = match ran.iter().rev().find(|ran| ran.trip.is_some()) {
         Some(latest) => {
-            let date = latest.key.1;
+            let (realtime_id, date) = &latest.key;
             let trip = latest.trip.as_deref().unwrap_or_default();
-            store
-                .block_trips(trip, date)?
+            let block: Vec<_> = store
+                .block_trips(trip, *date)?
                 .into_iter()
-                .map(|trip| (trip, date))
-                .collect()
+                .map(|trip| (trip, *date))
+                .collect();
+            if block.is_empty() {
+                let after = learned_trips(store, realtime, realtime_id, trip, *date)?;
+                learned = !after.is_empty();
+                after
+            } else {
+                block
+            }
         }
         None => Vec::new(),
     };
@@ -131,6 +156,7 @@ fn vehicle_day(
             trip.driven = span_of(&driven);
             trip.current = driven.iter().any(|span| is_current(span));
             trip.planned = planned.contains(&key);
+            trip.learned = trip.planned && learned;
             trip
         })
         .collect();
@@ -146,6 +172,58 @@ fn vehicle_day(
             .or(trip.driven.map(|driven| driven.first_report))
     });
     Ok(day)
+}
+
+/// The trips after `trip` (with `realtime_id`, on `date`) that vehicles
+/// ran after it in turn on earlier days, as long as each runs on `date`
+/// and departs about when the one before it arrives.
+fn learned_trips(
+    store: &SqliteStore,
+    realtime: &RealtimeState,
+    realtime_id: &str,
+    trip: &str,
+    date: Date,
+) -> Result<Vec<(String, Date)>, StorageError> {
+    let mut planned = Vec::new();
+    let Some(mut arrival) = store
+        .day_trips(&[(trip.to_owned(), date)])?
+        .pop()
+        .and_then(|found| found.arrival_seconds)
+    else {
+        return Ok(planned);
+    };
+    let mut seen = HashSet::from([realtime_id.to_owned()]);
+    let mut previous = realtime_id.to_owned();
+    while planned.len() < MAX_LEARNED_TRIPS {
+        let Some(next) = realtime.learned_successor(&previous, date) else {
+            break;
+        };
+        if !seen.insert(next.clone()) {
+            break;
+        }
+        let key = (next.clone(), date);
+        let Some(scheduled) = store
+            .trips_by_realtime_id(std::slice::from_ref(&key))?
+            .remove(&key)
+        else {
+            break;
+        };
+        let trip = (scheduled.trip.id.to_string(), date);
+        let Some(found) = store.day_trips(std::slice::from_ref(&trip))?.pop() else {
+            break;
+        };
+        let fits = found.departure_seconds.is_some_and(|departure| {
+            departure + LEARNED_OVERLAP_SECONDS >= arrival
+                && departure <= arrival + LEARNED_MAX_BREAK_SECONDS
+        });
+        let Some(next_arrival) = found.arrival_seconds.filter(|_| fits) else {
+            break;
+        };
+        planned.push(trip);
+        arrival = next_arrival;
+        previous = next;
+    }
+    Ok(planned)
 }
 
 /// A trip of the vehicle's day, with its schedule where it has one; not
@@ -168,6 +246,7 @@ fn day_trip(
         arrival_seconds: None,
         driven: None,
         planned: false,
+        learned: false,
         current: false,
     };
     if let Some(found) = scheduled {

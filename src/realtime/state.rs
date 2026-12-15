@@ -26,6 +26,7 @@ use super::{
     kv8::{Kv8Pass, PassStatus},
     kv15::{Kv15Change, MessageKey, StopMessage},
     progress::delay_seconds,
+    successors::Successors,
 };
 
 /// A vehicle is reported as stale when it has not reported for this long.
@@ -54,6 +55,9 @@ const MAX_PASSAGES: usize = 300;
 const FORGET_PREDICTIONS_AFTER: SignedDuration = SignedDuration::from_mins(30);
 /// Positions older than this are forgotten, even for vehicles still seen.
 const HISTORY_AGE: SignedDuration = SignedDuration::from_hours(6);
+/// A vehicle that starts a journey within this long after its last report
+/// on another one ran them in turn.
+const MAX_GAP_BETWEEN_JOURNEYS: SignedDuration = SignedDuration::from_mins(90);
 /// Batches of live changes a subscriber may fall behind by before it is
 /// told it lagged (and then gets a fresh snapshot).
 const LIVE_CHANNEL_CAPACITY: usize = 1024;
@@ -338,6 +342,8 @@ struct Inner {
     /// Recent positions and runs per vehicle and train; kept after the
     /// vehicle itself is forgotten, until they age out.
     history: HashMap<VehicleId, History>,
+    /// The journey vehicles started after each journey, on earlier days.
+    successors: Successors,
 }
 
 /// What is remembered about a vehicle across its trips, oldest first.
@@ -368,6 +374,23 @@ impl History {
         if self.points.len() > HISTORY_POINTS {
             self.points.pop_front();
         }
+    }
+
+    /// The journey the vehicle was on before it started `run` at `at`,
+    /// when `run` is new and follows it closely. A vehicle that goes back
+    /// to a journey it already reported (a late report, or a corrected
+    /// login) did not run them in turn.
+    fn previous_journey(&self, run: &LiveRun, at: Timestamp) -> Option<&JourneyKey> {
+        let LiveRun::Journey(next) = run else {
+            return None;
+        };
+        let last = self.runs.back()?;
+        let LiveRun::Journey(previous) = &last.run else {
+            return None;
+        };
+        let new = previous != next && !self.runs.iter().any(|span| &span.run == run);
+        (new && at >= last.until && at.duration_since(last.until) <= MAX_GAP_BETWEEN_JOURNEYS)
+            .then_some(previous)
     }
 
     fn note_run(&mut self, run: LiveRun, at: Timestamp) {
@@ -515,6 +538,36 @@ impl RealtimeState {
                 (live, run)
             })
             .collect()
+    }
+
+    /// The journey (`realtime_trip_id`) vehicles ran after `realtime_id`
+    /// on earlier days like `date`, for operators without blocks.
+    pub fn learned_successor(&self, realtime_id: &str, date: Date) -> Option<String> {
+        self.read()
+            .successors
+            .next(realtime_id, date)
+            .map(str::to_owned)
+    }
+
+    /// Writes the learned successors to `path`.
+    pub fn save_successors(&self, path: &std::path::Path) -> std::io::Result<()> {
+        // Copied out so that reports are not held up while it is written.
+        let successors = self.read().successors.clone();
+        let json = serde_json::to_vec(&successors).map_err(std::io::Error::other)?;
+        crate::fs_util::write_atomic(path, &json)
+    }
+
+    /// Restores successors written by [`save_successors`](Self::save_successors).
+    pub fn load_successors(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let successors: Successors =
+            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        self.write().successors = successors;
+        Ok(())
     }
 
     /// Where a vehicle or train has been and on which runs, across trips
@@ -846,6 +899,7 @@ impl RealtimeState {
         });
         let oldest = now - HISTORY_AGE;
         inner.history.retain(|_, history| history.prune(oldest));
+        inner.successors.prune(now);
         // Predictions are for what is still to come; drop them from journeys
         // that went quiet.
         for journey in inner.journeys.values_mut() {
@@ -1015,6 +1069,10 @@ impl Inner {
         after: Option<Fix>,
     ) -> bool {
         let history = self.history.entry(id).or_default();
+        if let (Some(previous), LiveRun::Journey(next)) = (history.previous_journey(&run, at), &run)
+        {
+            self.successors.record(previous, next);
+        }
         history.note_run(run, at);
         let Some(after) = after else {
             return false;
@@ -1173,6 +1231,45 @@ mod tests {
             position,
             distance_since_last_stop: None,
         }
+    }
+
+    #[test]
+    fn learns_which_journey_a_vehicle_runs_next() {
+        let state = RealtimeState::new();
+        let on = |number, kind, at: &str| Kv6Event {
+            journey: journey(number),
+            ..event(kind, at, None, Some(LatLon::new(52.37, 4.89)))
+        };
+        state.apply_kv6([
+            on(31484, Kv6Kind::Departure, "2026-12-04T10:00:00Z"),
+            on(31484, Kv6Kind::End, "2026-12-04T10:40:00Z"),
+            on(31486, Kv6Kind::Init, "2026-12-04T10:45:00Z"),
+            // A late report from the earlier journey, then the next one again:
+            // neither makes the earlier journey follow the later one.
+            on(31484, Kv6Kind::OnRoute, "2026-12-04T10:46:00Z"),
+            on(31486, Kv6Kind::Departure, "2026-12-04T10:50:00Z"),
+            // After a long break it is no longer the same stint of work.
+            on(31490, Kv6Kind::Init, "2026-12-04T14:00:00Z"),
+        ]);
+        // The same weekday a week later.
+        let friday = date(2026, 12, 11);
+        assert_eq!(
+            state.learned_successor("GVB:19:31484", friday).as_deref(),
+            Some("GVB:19:31486")
+        );
+        assert_eq!(state.learned_successor("GVB:19:31486", friday), None);
+
+        let path = std::env::temp_dir().join(format!("rovapi-successors-{}", std::process::id()));
+        state.save_successors(&path).unwrap();
+        let restored = RealtimeState::new();
+        restored.load_successors(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            restored
+                .learned_successor("GVB:19:31484", friday)
+                .as_deref(),
+            Some("GVB:19:31486")
+        );
     }
 
     #[test]

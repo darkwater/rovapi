@@ -15,6 +15,7 @@ pub mod kv6;
 pub mod kv8;
 pub mod progress;
 pub mod state;
+pub mod successors;
 mod xml;
 
 use std::{borrow::Cow, fmt, sync::Arc};
@@ -99,19 +100,35 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Restores the checkpoint, then every minute forgets stale state and saves
-/// the state that is only sent when it changes (KV15 messages, KV17 changes).
-pub async fn maintain(state: Arc<RealtimeState>, checkpoint: std::path::PathBuf) {
+/// Restores the checkpoint and the learned successors, then every minute
+/// forgets stale state and saves the state that is only sent when it
+/// changes (KV15 messages, KV17 changes); the successors, which grow
+/// slowly and are larger, every fifteen minutes.
+pub async fn maintain(
+    state: Arc<RealtimeState>,
+    checkpoint: std::path::PathBuf,
+    successors: std::path::PathBuf,
+) {
     if let Err(error) = state.load_checkpoint(&checkpoint, Timestamp::now()) {
         tracing::warn!(%error, "could not restore the realtime checkpoint");
     }
+    if let Err(error) = state.load_successors(&successors) {
+        tracing::warn!(%error, "could not restore the learned successors");
+    }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.tick().await;
+    let mut minutes = 0_u64;
     loop {
         tick.tick().await;
+        minutes += 1;
         state.prune(Timestamp::now());
         if let Err(error) = state.save_checkpoint(&checkpoint) {
             tracing::warn!(%error, "could not save the realtime checkpoint");
+        }
+        if minutes.is_multiple_of(15)
+            && let Err(error) = state.save_successors(&successors)
+        {
+            tracing::warn!(%error, "could not save the learned successors");
         }
     }
 }

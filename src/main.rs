@@ -304,9 +304,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         if let Some(parent) = checkpoint.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let successors = config.data_directory.join("state").join("successors.json");
         realtime_tasks.push(tokio::spawn(rovapi::realtime::maintain(
             Arc::clone(&realtime),
             checkpoint,
+            successors,
         )));
         for (feed, endpoint) in &config.realtime_feeds {
             realtime_tasks.push(feed.spawn(endpoint.clone(), Arc::clone(&realtime)));

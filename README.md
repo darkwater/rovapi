@@ -163,7 +163,7 @@ publications; to remember a trip run, use its `realtime_id` and service date.
 | `GET /vehicles/in-rect?min_lat=&min_lon=&max_lat=&max_lon=` | Live vehicles in a map viewport, with their trip and route |
 | `GET /vehicles/live` (WebSocket) | Vehicle positions pushed as they are received; see below |
 | `GET /vehicles/{operator}:{number}` | One live vehicle |
-| `GET /vehicles/{operator}:{number}/trips` | The vehicle's day: trips it ran (from its reports, six hours) and those its operator's block plans for it |
+| `GET /vehicles/{operator}:{number}/trips` | The vehicle's day: trips it ran (from its reports, six hours) and those its operator's block plans for it; for operators without blocks (such as Qbuzz), those vehicles ran next on earlier days (`learned`) |
 | `GET /realtime` | Realtime feed status per operator |
 | `GET /metrics` | Prometheus metrics: requests, schedule query times and timeouts, realtime state sizes, live connections, process memory |
 | `GET /alerts` | Operator messages to travellers in effect, with the stops they apply to |
@@ -271,7 +271,10 @@ checkpoint, so they start over after a restart. No
 `realtime` means no report, not "on time". Vehicle state is kept in memory and
 rebuilt within seconds after a restart; KV15 messages and KV17 changes, which
 are only sent when they change, are saved to `data/state/realtime.json` every
-minute and restored at startup.
+minute and restored at startup. Which journey each vehicle started after
+another one is remembered for five weeks, one observation per weekday, in
+`data/state/successors.json` (saved every fifteen minutes); it plans the rest
+of a vehicle's day where the operator publishes no blocks.
 
 ### Live positions
 

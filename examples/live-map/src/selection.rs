@@ -458,6 +458,7 @@ mod tests {
                     last_report: at,
                 }),
                 planned: true,
+                learned: false,
                 current: current == Some(index),
             })
             .collect()

@@ -103,20 +103,36 @@ async fn fixture_app(temporary: &TemporaryDirectory) -> axum::Router {
     fixture_app_with(temporary, None).await
 }
 
+fn fixture_directory() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static_feed")
+}
+
 async fn fixture_app_with(
     temporary: &TemporaryDirectory,
     realtime: Option<Arc<RealtimeState>>,
 ) -> axum::Router {
+    app_from(temporary, &fixture_directory(), realtime, |summary| {
+        assert_eq!(summary.rows.stops, 10);
+        assert_eq!(summary.rows.stop_times, 11);
+        assert_eq!(summary.patterns, 3);
+        assert_eq!(summary.rows.transfers, 1);
+    })
+    .await
+}
+
+/// The app over the GTFS feed in `fixture`, after `check`ing its import.
+async fn app_from(
+    temporary: &TemporaryDirectory,
+    fixture: &Path,
+    realtime: Option<Arc<RealtimeState>>,
+    check: impl FnOnce(&rovapi::storage::ImportSummary),
+) -> axum::Router {
     let data = DataDirectory::open(&temporary.0).unwrap();
     let version = ScheduleVersion::parse("fixture-v1").unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static_feed");
     let (active, summary) = data
-        .import_and_activate(&version, fixture_zip(&fixture), ImportLimits::default())
+        .import_and_activate(&version, fixture_zip(fixture), ImportLimits::default())
         .unwrap();
-    assert_eq!(summary.rows.stops, 10);
-    assert_eq!(summary.rows.stop_times, 11);
-    assert_eq!(summary.patterns, 3);
-    assert_eq!(summary.rows.transfers, 1);
+    check(&summary);
     assert_eq!(data.active().unwrap(), Some(active));
     let reader = SqliteReader::open(data.database_path(&version))
         .await
@@ -1013,4 +1029,86 @@ async fn metrics_report_requests_queries_and_realtime_state() {
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
     }
+}
+
+/// The fixture feed plus two trips without a block that one vehicle
+/// runs in turn: EX:8:200 (09:00 to 09:10) and EX:8:202 (09:15 to 09:25).
+fn fixture_without_blocks(temporary: &TemporaryDirectory) -> PathBuf {
+    let directory = temporary.0.join("feed");
+    fs::create_dir_all(&directory).unwrap();
+    for entry in fs::read_dir(fixture_directory()).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, directory.join(path.file_name().unwrap())).unwrap();
+    }
+    let append = |name: &str, rows: &str| {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(directory.join(name))
+            .unwrap();
+        file.write_all(rows.as_bytes()).unwrap();
+    };
+    append(
+        "trips.txt",
+        "route-8,weekday,trip-solo-out,EX:8:200,Noordlaan,200,,0,shape-8,1,,\n\
+         route-8,weekday,trip-solo-back,EX:8:202,Science Park,202,,1,,1,,\n",
+    );
+    append(
+        "stop_times.txt",
+        "trip-solo-out,09:00:00,09:00:00,platform-a,1,1,\n\
+         trip-solo-out,09:10:00,09:10:00,platform-b,2,1,\n\
+         trip-solo-back,09:15:00,09:15:00,platform-b,1,1,\n\
+         trip-solo-back,09:25:00,09:25:00,platform-a,2,1,\n",
+    );
+    directory
+}
+
+#[tokio::test]
+async fn without_blocks_a_vehicle_is_planned_what_vehicles_ran_before() {
+    let temporary = TemporaryDirectory::new();
+    let realtime = Arc::new(RealtimeState::new());
+    let report = |vehicle, journey, at_time: &str| Kv6Event {
+        kind: Kv6Kind::OnRoute,
+        journey,
+        reinforcement: 0,
+        timestamp: at(at_time),
+        user_stop_code: None,
+        passage_sequence: None,
+        vehicle_number: Some(vehicle),
+        punctuality: None,
+        position: Some(LatLon::new(52.0890, 5.1101)),
+        distance_since_last_stop: None,
+    };
+    // Friday 2 October: vehicle 11 runs 200, then 202.
+    let friday = date(2026, 10, 2);
+    realtime.apply_kv6([
+        report(11, run(200, friday), "2026-10-02T07:05:00Z"),
+        report(11, run(202, friday), "2026-10-02T07:16:00Z"),
+    ]);
+    // A week later vehicle 12 is on 200.
+    let next_friday = date(2026, 10, 9);
+    realtime.apply_kv6([report(12, run(200, next_friday), "2026-10-09T07:05:00Z")]);
+
+    let fixture = fixture_without_blocks(&temporary);
+    let app = app_from(&temporary, &fixture, Some(realtime), |_| {}).await;
+    let day: rovapi_models::VehicleDay = json(&app, "/vehicles/EX:12/trips").await;
+    let trips: Vec<_> = day
+        .trips
+        .iter()
+        .map(|trip| {
+            (
+                trip.trip.as_ref().map(|trip| trip.id.as_str()),
+                trip.planned,
+                trip.learned,
+                trip.current,
+            )
+        })
+        .collect();
+    assert_eq!(
+        trips,
+        [
+            (Some("trip-solo-out"), false, false, true),
+            (Some("trip-solo-back"), true, true, false),
+        ]
+    );
+    assert_eq!(day.trips[1].service_date, next_friday);
 }

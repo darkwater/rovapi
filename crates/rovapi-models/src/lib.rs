@@ -907,8 +907,9 @@ pub struct VehicleDay {
 
 /// One trip of a vehicle's day. Trips it ran come from its own reports
 /// (`driven`), kept for six hours; planned ones from the operator's block,
-/// the trips one vehicle is scheduled to run in turn (not every operator
-/// publishes blocks).
+/// the trips one vehicle is scheduled to run in turn. Not every operator
+/// publishes blocks; for those that do not, the plan is learned from which
+/// trips vehicles ran in turn on earlier days (`learned`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VehicleDayTrip {
     pub service_date: Date,
@@ -927,8 +928,13 @@ pub struct VehicleDayTrip {
     pub arrival_seconds: Option<u32>,
     /// When the vehicle reported being on this trip, if it did.
     pub driven: Option<DrivenSpan>,
-    /// Whether the operator's block plans this trip for the vehicle.
+    /// Whether the trip is planned for the vehicle: by the operator's
+    /// block, or learned (see `learned`).
     pub planned: bool,
+    /// Whether the plan for this trip was learned from earlier days rather
+    /// than published by the operator; a good guess, not a promise.
+    #[serde(default)]
+    pub learned: bool,
     /// Whether the vehicle is on this trip now.
     pub current: bool,
 }
