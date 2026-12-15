@@ -104,7 +104,7 @@ Then start the server:
 cargo run
 ```
 
-The service binds to `127.0.0.1:3000` by default. Set `ROVAPI_BIND_ADDRESS` to
+The service binds to `127.0.0.1:4941` by default. Set `ROVAPI_BIND_ADDRESS` to
 change it, `ROVAPI_DATA_DIR` to select the standalone data directory, and
 `RUST_LOG` to configure tracing.
 
@@ -307,7 +307,7 @@ lives in memory and starts over on a restart.
 A small example client, an egui map that draws the recent path of every
 vehicle in view, coloured by mode, lives in
 `examples/live-map`. Run it natively with `cargo run -p rovapi-live-map`
-(`ROVAPI_LIVE_URL=ws://127.0.0.1:3000/vehicles/live` for a local server), or
+(`ROVAPI_LIVE_URL=ws://127.0.0.1:4941/vehicles/live` for a local server), or
 in the browser with `trunk serve` in that directory (`?api=` to override the
 URL). Its background is CARTO's Dark Matter, using the key in
 `examples/live-map/src/basemap.rs` (`CARTO_API_KEY` at build time overrides

@@ -26,7 +26,7 @@ Type=simple
 WorkingDirectory=%h/github/darkwater/rovapi
 ExecStart=%h/github/darkwater/rovapi/target/release/rovapi
 Environment=ROVAPI_DATA_DIR=data
-Environment=ROVAPI_BIND_ADDRESS=127.0.0.1:3000
+Environment=ROVAPI_BIND_ADDRESS=127.0.0.1:4941
 Environment=RUST_LOG=rovapi=info,tower_http=warn
 # Optional, with their defaults:
 # Environment=ROVAPI_REFRESH_INTERVAL_MINUTES=120

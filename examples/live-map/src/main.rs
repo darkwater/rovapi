@@ -12,7 +12,7 @@
 //! window with statistics and drawing options.
 //!
 //! The API defaults to `wss://rovapi.dark.red/vehicles/live`. Point it
-//! elsewhere with `?api=ws://127.0.0.1:3000/vehicles/live` on the web, or
+//! elsewhere with `?api=ws://127.0.0.1:4941/vehicles/live` on the web, or
 //! the `ROVAPI_LIVE_URL` environment variable natively.
 
 mod api;

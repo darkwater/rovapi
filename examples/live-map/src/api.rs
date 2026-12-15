@@ -253,8 +253,8 @@ mod tests {
     fn the_http_api_sits_beside_the_stream() {
         let client = Client::beside_stream("wss://rovapi.dark.red/vehicles/live");
         assert_eq!(client.base, "https://rovapi.dark.red");
-        let client = Client::beside_stream("ws://127.0.0.1:3000/vehicles/live");
-        assert_eq!(client.base, "http://127.0.0.1:3000");
+        let client = Client::beside_stream("ws://127.0.0.1:4941/vehicles/live");
+        assert_eq!(client.base, "http://127.0.0.1:4941");
     }
 
     #[test]

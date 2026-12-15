@@ -2,7 +2,7 @@ use std::{env, env::VarError, fmt, net::SocketAddr, path::PathBuf, time::Duratio
 
 use crate::realtime::Feed;
 
-const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1:3000";
+const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1:4941";
 const DEFAULT_DATA_DIRECTORY: &str = "data";
 const DEFAULT_REFRESH_INTERVAL_MINUTES: u64 = 120;
 const DEFAULT_KEEP_SCHEDULES: u64 = 2;
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn default_binds_to_localhost() {
-        assert_eq!(Config::default().bind_address.to_string(), "127.0.0.1:3000");
+        assert_eq!(Config::default().bind_address.to_string(), "127.0.0.1:4941");
         assert_eq!(Config::default().data_directory, PathBuf::from("data"));
         assert_eq!(Config::default().keep_schedules, 2);
         assert_eq!(
