@@ -145,10 +145,13 @@ pub static SCHEDULE_QUEUE: Histogram = Histogram::new();
 pub static SCHEDULE_QUERY: Histogram = Histogram::new();
 /// Schedule queries by outcome: `ok`, `error`, `queue_timeout`, `timeout`.
 pub static SCHEDULE_QUERIES: Labelled<Counter> = Labelled::new();
+/// Realtime messages by source and dossier (`KV6posinfo`, ...), with
+/// `failed` for those that could not be parsed.
+pub static REALTIME_MESSAGES: Labelled<Labelled<Counter>> = Labelled::new();
 /// KV6 reports by data owner and what became of them: `position` (taken,
 /// with a position), `no_position`, `no_vehicle`, or ignored as older than
 /// what was already known of the journey (`older_than_journey`) or the
-/// vehicle (`older_than_vehicle`).
+/// vehicle (`older_than_vehicle`); `malformed` records were skipped.
 pub static KV6_REPORTS: Labelled<Labelled<Counter>> = Labelled::new();
 /// Open `/vehicles/live` connections.
 pub static LIVE_CONNECTIONS: Gauge = Gauge::new();
@@ -247,6 +250,20 @@ pub fn write_recorded(out: &mut Text) {
             &[("outcome", &outcome)],
             counter.get(),
         );
+    }
+    out.family(
+        "rovapi_realtime_dossier_messages_total",
+        "counter",
+        "Realtime messages per source and dossier; `failed` could not be parsed.",
+    );
+    for (source, dossiers) in REALTIME_MESSAGES.each() {
+        for (dossier, counter) in dossiers.each() {
+            out.sample(
+                "rovapi_realtime_dossier_messages_total",
+                &[("source", &source), ("dossier", &dossier)],
+                counter.get(),
+            );
+        }
     }
     out.family(
         "rovapi_realtime_kv6_reports_total",

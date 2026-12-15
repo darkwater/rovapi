@@ -207,8 +207,12 @@ impl Feed {
             tracing::debug!(feed = ?self, envelope = %message.envelope, "skipping message with an unknown envelope");
             return;
         };
-        state.note_message(&self.source(envelope), Timestamp::now());
+        let source = self.source(envelope);
+        state.note_message(&source, Timestamp::now());
+        let counts = crate::metrics::REALTIME_MESSAGES.get(&source);
+        counts.get(envelope.dossier).increment();
         if let Err(error) = self.apply(state, envelope, &message.body) {
+            counts.get("failed").increment();
             tracing::debug!(feed = ?self, envelope = %message.envelope, %error, "skipping message");
         }
     }

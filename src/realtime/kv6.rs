@@ -56,7 +56,14 @@ pub fn parse(xml: &[u8]) -> Result<Vec<Kv6Event>, ParseError> {
             };
             match parse_event(kind, record) {
                 Some(event) => events.push(event),
-                None => tracing::debug!(element = %record.name, "skipping malformed KV6 record"),
+                None => {
+                    let owner = record.field("dataownercode").unwrap_or("unknown");
+                    crate::metrics::KV6_REPORTS
+                        .get(owner)
+                        .get("malformed")
+                        .increment();
+                    tracing::debug!(element = %record.name, "skipping malformed KV6 record");
+                }
             }
         }
     }
