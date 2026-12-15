@@ -961,12 +961,19 @@ impl Inner {
             data_owner: event.journey.data_owner.clone(),
             number,
         });
+        let outcome = |name: &str| {
+            crate::metrics::KV6_REPORTS
+                .get(&event.journey.data_owner)
+                .get(name)
+                .increment();
+        };
 
         let journey = self
             .journeys
             .entry(key.clone())
             .or_insert_with(|| JourneyStatus::new(event.timestamp));
         if journey.kv6_at.is_some_and(|at| event.timestamp < at) {
+            outcome("older_than_journey");
             return None;
         }
         journey.kv6_at = Some(event.timestamp);
@@ -1008,7 +1015,10 @@ impl Inner {
         };
         let punctuality = journey.punctuality;
 
-        let vehicle_key = vehicle_key?;
+        let Some(vehicle_key) = vehicle_key else {
+            outcome("no_vehicle");
+            return None;
+        };
         let vehicle = self
             .vehicles
             .entry(vehicle_key.clone())
@@ -1021,8 +1031,14 @@ impl Inner {
                 observed_at: event.timestamp,
             });
         if event.timestamp < vehicle.observed_at {
+            outcome("older_than_vehicle");
             return None;
         }
+        outcome(if event.position.is_some() {
+            "position"
+        } else {
+            "no_position"
+        });
         let before = Fix::of_vehicle(vehicle);
         vehicle.observed_at = event.timestamp;
         vehicle.last_kind = event.kind;

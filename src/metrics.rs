@@ -145,6 +145,11 @@ pub static SCHEDULE_QUEUE: Histogram = Histogram::new();
 pub static SCHEDULE_QUERY: Histogram = Histogram::new();
 /// Schedule queries by outcome: `ok`, `error`, `queue_timeout`, `timeout`.
 pub static SCHEDULE_QUERIES: Labelled<Counter> = Labelled::new();
+/// KV6 reports by data owner and what became of them: `position` (taken,
+/// with a position), `no_position`, `no_vehicle`, or ignored as older than
+/// what was already known of the journey (`older_than_journey`) or the
+/// vehicle (`older_than_vehicle`).
+pub static KV6_REPORTS: Labelled<Labelled<Counter>> = Labelled::new();
 /// Open `/vehicles/live` connections.
 pub static LIVE_CONNECTIONS: Gauge = Gauge::new();
 /// Snapshots sent before their vehicles' routes were all looked up.
@@ -242,6 +247,20 @@ pub fn write_recorded(out: &mut Text) {
             &[("outcome", &outcome)],
             counter.get(),
         );
+    }
+    out.family(
+        "rovapi_realtime_kv6_reports_total",
+        "counter",
+        "KV6 reports per data owner, by what became of them.",
+    );
+    for (owner, outcomes) in KV6_REPORTS.each() {
+        for (outcome, counter) in outcomes.each() {
+            out.sample(
+                "rovapi_realtime_kv6_reports_total",
+                &[("data_owner", &owner), ("outcome", &outcome)],
+                counter.get(),
+            );
+        }
     }
     out.family(
         "rovapi_schedule_queue_seconds",
