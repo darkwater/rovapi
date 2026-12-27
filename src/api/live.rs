@@ -25,7 +25,8 @@ use axum::{
 };
 use jiff::{Timestamp, civil::Date};
 use rovapi_models::{
-    Bounds, LiveMessage, LivePosition, LiveRequest, MAX_LIVE_TRAIL, Mode, RouteSummary, VehicleId,
+    Bounds, LiveMessage, LivePosition, LiveRequest, MAX_TRAIL_SECONDS, Mode, RouteSummary,
+    VehicleId, Waypoint,
 };
 use tokio::{sync::broadcast::error::RecvError, task::JoinHandle, time::timeout};
 use tracing::{debug, warn};
@@ -34,7 +35,7 @@ use super::{INVALID_BOUNDS, run};
 use crate::{
     AppState,
     error::ApiError,
-    geo::LatLon,
+    geo::{LatLon, Plane, line::needed},
     gtfs::service_day,
     metrics,
     realtime::state::{LiveBatch, LiveChange, LiveRun, RealtimeState},
@@ -50,6 +51,11 @@ const MAX_CACHED_RUNS: usize = 100_000;
 const ROUTE_LOOKUP_CHUNK: usize = 200;
 /// How long a snapshot waits for its vehicles' routes to be looked up.
 const SNAPSHOT_ROUTE_WAIT: Duration = Duration::from_secs(2);
+
+/// The steps told apart across the shorter side of the subscribed bounds.
+/// Clients ask for twice the area's sides they show, and zoom in to half of
+/// that before they ask again: then this is half a pixel on a side of 1000.
+const DISTINCT_STEPS: f64 = 8_000.0;
 
 type Located = (LivePosition, Option<LiveRun>);
 
@@ -78,7 +84,7 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeSt
 async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeState>) {
     let mut changes = realtime.subscribe_live();
     let mut bounds: Option<Bounds> = None;
-    let mut trail = 0;
+    let mut trail_seconds = 0;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
     // Route lookups a snapshot went out without; another follows when done.
@@ -87,11 +93,11 @@ async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realt
         let step = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => match parse(&text) {
-                    Ok(LiveRequest::Subscribe { bounds: new, trail: points }) => {
+                    Ok(LiveRequest::Subscribe { bounds: new, trail_seconds: seconds }) => {
                         // Changes from before the snapshot are in it already.
                         changes = changes.resubscribe();
                         bounds = Some(new);
-                        trail = points;
+                        trail_seconds = seconds;
                         Step::Snapshot
                     }
                     Err(message) => Step::Error(message),
@@ -102,7 +108,7 @@ async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realt
             batch = changes.recv() => match (batch, bounds) {
                 (Ok(batch), Some(bounds)) => {
                     let (mut updates, removals) = filter(&batch, &bounds);
-                    if trail == 0 {
+                    if trail_seconds == 0 {
                         for (vehicle, _) in &mut updates {
                             vehicle.via.clear();
                         }
@@ -132,7 +138,8 @@ async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realt
         match step {
             Step::Snapshot => {
                 if let Some(bounds) = bounds {
-                    let (vehicles, lookup) = snapshot(&state, &realtime, &bounds, trail).await;
+                    let (vehicles, lookup) =
+                        snapshot(&state, &realtime, &bounds, trail_seconds).await;
                     pending = lookup;
                     replies.push(LiveMessage::Snapshot { vehicles });
                 }
@@ -168,12 +175,15 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
 fn parse(text: &str) -> Result<LiveRequest, String> {
     let request: LiveRequest =
         serde_json::from_str(text).map_err(|error| format!("invalid request: {error}"))?;
-    let LiveRequest::Subscribe { bounds, trail } = &request;
+    let LiveRequest::Subscribe {
+        bounds,
+        trail_seconds,
+    } = &request;
     if !bounds.is_valid() {
         return Err(INVALID_BOUNDS.to_owned());
     }
-    if *trail > MAX_LIVE_TRAIL {
-        return Err(format!("trail must be at most {MAX_LIVE_TRAIL}"));
+    if *trail_seconds > MAX_TRAIL_SECONDS {
+        return Err(format!("trail_seconds must be at most {MAX_TRAIL_SECONDS}"));
     }
     Ok(request)
 }
@@ -225,9 +235,13 @@ async fn snapshot(
     state: &Arc<AppState>,
     realtime: &RealtimeState,
     bounds: &Bounds,
-    trail: usize,
+    trail_seconds: u32,
 ) -> (Vec<LivePosition>, Option<JoinHandle<()>>) {
-    let positions = realtime.live_positions(bounds, trail);
+    let mut positions = realtime.live_positions(bounds, trail_seconds);
+    let tolerance = visible_metres(bounds);
+    for (vehicle, _) in &mut positions {
+        thin(&mut vehicle.trail, tolerance);
+    }
     let runs: Vec<LiveRun> = positions
         .iter()
         .filter_map(|(_, run)| run.clone())
@@ -247,6 +261,29 @@ async fn snapshot(
         with_routes(positions, &routes),
         (!finished).then_some(lookup),
     )
+}
+
+/// The least distance that can be told apart on a map of `bounds`.
+fn visible_metres(bounds: &Bounds) -> f64 {
+    let south_west = LatLon::new(bounds.min_lat, bounds.min_lon);
+    let height = south_west.distance(LatLon::new(bounds.max_lat, bounds.min_lon));
+    let width = south_west.distance(LatLon::new(bounds.min_lat, bounds.max_lon));
+    height.min(width) / DISTINCT_STEPS
+}
+
+/// Leaves out the points of a trail that move it by less than `tolerance`
+/// metres.
+fn thin(trail: &mut Vec<Waypoint>, tolerance: f64) {
+    let Some(first) = trail.first() else {
+        return;
+    };
+    let plane = Plane::at(LatLon::new(first.0, first.1));
+    let points: Vec<_> = trail
+        .iter()
+        .map(|point| plane.project(LatLon::new(point.0, point.1)))
+        .collect();
+    let mut needed = needed(&points, tolerance).into_iter();
+    trail.retain(|_| needed.next() == Some(true));
 }
 
 fn with_routes(positions: Vec<Located>, routes: &HashMap<LiveRun, LiveRoute>) -> Vec<LivePosition> {
@@ -483,6 +520,29 @@ mod tests {
         assert_eq!(removals, ["A:2", "A:5"]);
         let (updates, removals) = filter(&vec![moved("A:3", None, (40.0, 5.0))].into(), &bounds);
         assert!(updates.is_empty() && removals.is_empty());
+    }
+
+    #[test]
+    fn trails_lose_only_what_cannot_be_seen() {
+        let bounds = Bounds {
+            min_lat: 52.0,
+            min_lon: 5.0,
+            max_lat: 52.72,
+            max_lon: 7.0,
+        };
+        let tolerance = visible_metres(&bounds);
+        assert!((tolerance - 10.0).abs() < 0.1, "{tolerance}");
+        let at = "2026-12-04T10:00:00Z".parse().unwrap();
+        // A wobble of 7 m, then a corner of 700 m.
+        let mut trail = [(52.1, 5.1), (52.11, 5.1001), (52.12, 5.1), (52.12, 5.11)]
+            .map(|(latitude, longitude)| Waypoint(latitude, longitude, at))
+            .to_vec();
+        let whole = trail.clone();
+        thin(&mut trail, tolerance);
+        assert_eq!(trail, [whole[0], whole[2], whole[3]]);
+        thin(&mut trail, 1.0e6);
+        assert_eq!(trail, [whole[0], whole[3]]);
+        thin(&mut Vec::new(), tolerance);
     }
 
     #[test]

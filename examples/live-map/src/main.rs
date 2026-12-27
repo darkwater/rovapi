@@ -296,8 +296,12 @@ impl LiveMap {
         if panned && let Some(selection) = &mut self.selection {
             selection.following = false;
         }
-        self.live
-            .follow(ui.ctx(), viewport, self.preferences.trails.points, now);
+        self.live.follow(
+            ui.ctx(),
+            viewport,
+            self.preferences.trails.fade_seconds,
+            now,
+        );
         if let Some(tap) = tap {
             selection::apply_tap(&mut self.selection, tap, &self.api);
         }

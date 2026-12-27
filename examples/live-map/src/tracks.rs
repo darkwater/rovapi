@@ -12,7 +12,8 @@ use crate::{
 };
 
 /// A jump this far (in degrees, roughly 2 km) is not a path but a vehicle
-/// that was gone for a while; its path starts over.
+/// that was gone for a while; its path starts over. The server sees to this
+/// in the trails it sends, whose steps can be long where they are straight.
 const MAX_STEP_DEGREES: f64 = 0.02;
 /// How close (in points) the pointer or a tap must be to a vehicle to
 /// describe or select it: generous, for fingers.
@@ -22,8 +23,6 @@ const TAP_RADIUS: f32 = 64.0;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Reported positions per vehicle to ask of the server on subscribing.
-    pub points: usize,
     /// Paths fade linearly with the age of each stretch, to nothing at this
     /// many seconds old.
     pub fade_seconds: f64,
@@ -43,10 +42,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            // About five minutes for most vehicles (measured: trains report
-            // every 10 s; nine in ten buses moved at most 29 times in five
-            // minutes).
-            points: 32,
             fade_seconds: 8.0 * 60.0,
             taper: true,
             line_width: 3.5,
@@ -130,6 +125,14 @@ struct Point {
     at: f64,
 }
 
+impl Point {
+    /// Whether going here from there is a jump rather than a path.
+    fn is_far_from(&self, other: &Point) -> bool {
+        (self.latitude - other.latitude).abs() > MAX_STEP_DEGREES
+            || (self.longitude - other.longitude).abs() > MAX_STEP_DEGREES
+    }
+}
+
 fn unix_seconds(at: Timestamp) -> f64 {
     at.as_millisecond() as f64 / 1000.0
 }
@@ -206,6 +209,13 @@ impl Tracks {
             track.points.clear();
         }
         if trail.is_empty() && via.is_empty() {
+            if track
+                .points
+                .back()
+                .is_some_and(|last| last.is_far_from(&point))
+            {
+                track.points.clear();
+            }
             extend(&mut track.points, point);
         }
         // These end at the vehicle's position, moved onto its route.
@@ -243,8 +253,8 @@ impl Tracks {
         let mut dots = Vec::new();
         // Reused for every track: its points on screen newest first, and
         // the path drawn of them.
-        let mut screen = Vec::with_capacity(settings.points + 1);
-        let mut path = Vec::with_capacity(settings.points + 1);
+        let mut screen = Vec::new();
+        let mut path = Vec::new();
         for track in self.tracks.values() {
             screen.clear();
             screen.extend(track.points.iter().rev().map(|point| {
@@ -355,22 +365,13 @@ fn fade(
     }
 }
 
-/// Adds a position to a path, unless the path already ends there. A big
-/// jump starts the path over.
+/// Adds a position to a path, unless the path already ends there.
 fn extend(points: &mut VecDeque<Point>, point: Point) {
-    match points.back() {
-        Some(last) if (last.latitude, last.longitude) == (point.latitude, point.longitude) => {
-            return;
-        }
-        Some(last)
-            if (last.latitude - point.latitude).abs() > MAX_STEP_DEGREES
-                || (last.longitude - point.longitude).abs() > MAX_STEP_DEGREES =>
-        {
-            points.clear();
-        }
-        _ => {}
+    let ends_there =
+        |last: &Point| (last.latitude, last.longitude) == (point.latitude, point.longitude);
+    if !points.back().is_some_and(ends_there) {
+        points.push_back(point);
     }
-    points.push_back(point);
 }
 
 #[cfg(test)]
@@ -536,7 +537,6 @@ mod tests {
         let small = settings.at_zoom(12.0);
         assert_eq!(small.line_width, settings.line_width / 2.0);
         assert_eq!(small.dot_radius, settings.dot_radius / 2.0);
-        assert_eq!(small.points, settings.points);
     }
 
     #[test]

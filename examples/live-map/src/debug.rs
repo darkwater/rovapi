@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use eframe::egui;
-use rovapi_models::{Bounds, LiveMessage, MAX_LIVE_TRAIL};
+use rovapi_models::{Bounds, LiveMessage, MAX_TRAIL_SECONDS};
 
 use crate::{Preferences, tracks::PaintStats};
 
@@ -185,13 +185,12 @@ impl Debug {
                 ui.separator();
                 ui.heading("Trails");
                 let settings = &mut preferences.trails;
-                ui.add(
-                    egui::Slider::new(&mut settings.points, 2..=MAX_LIVE_TRAIL)
-                        .text("positions to ask for"),
-                );
                 let mut minutes = settings.fade_seconds / 60.0;
                 if ui
-                    .add(egui::Slider::new(&mut minutes, 0.5..=30.0).text("fade out after (min)"))
+                    .add(
+                        egui::Slider::new(&mut minutes, 0.5..=f64::from(MAX_TRAIL_SECONDS) / 60.0)
+                            .text("fade out after (min)"),
+                    )
                     .changed()
                 {
                     settings.fade_seconds = minutes * 60.0;

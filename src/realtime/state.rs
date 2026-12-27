@@ -587,11 +587,12 @@ impl RealtimeState {
     }
 
     /// Every tracked vehicle and train with a position inside the bounds,
-    /// with the run it is on.
+    /// with the run it is on and, when not zero, its path in the
+    /// `trail_seconds` before it got there.
     pub fn live_positions(
         &self,
         bounds: &rovapi_models::Bounds,
-        trail: usize,
+        trail_seconds: u32,
     ) -> Vec<(LivePosition, Option<LiveRun>)> {
         let inner = self.read();
         let vehicles = inner.vehicles.iter().filter_map(|(key, vehicle)| {
@@ -617,8 +618,11 @@ impl RealtimeState {
                 if !bounds.contains(live.latitude, live.longitude) {
                     return None;
                 }
-                if let Some(history) = history {
-                    live.trail = history.path.tail(trail);
+                if trail_seconds > 0
+                    && let Some(path) = history.map(|history| &history.path)
+                    && let Some(last) = path.last()
+                {
+                    live.trail = path.since(last.at - i64::from(trail_seconds));
                 }
                 Some((live, run))
             })
@@ -661,7 +665,7 @@ impl RealtimeState {
         let inner = self.read();
         let history = inner.history.get(id)?;
         Some(VehicleHistory {
-            positions: history.path.tail(usize::MAX),
+            positions: history.path.since(i64::MIN),
             runs: history.runs.iter().cloned().collect(),
         })
     }
@@ -1649,13 +1653,13 @@ mod tests {
             Kv6Kind::End,
             "2026-12-04T10:30:00Z",
             None,
-            Some(LatLon::new(52.1, 5.0)),
+            Some(LatLon::new(52.01, 5.0)),
         );
         let mut next = event(
             Kv6Kind::Departure,
             "2026-12-04T10:40:00Z",
             None,
-            Some(LatLon::new(52.1, 5.001)),
+            Some(LatLon::new(52.01, 5.001)),
         );
         next.journey.journey_number = 31486;
         for report in [&mut first, &mut end, &mut next] {

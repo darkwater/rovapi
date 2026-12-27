@@ -61,8 +61,12 @@ async fn subscribe(client: &mut Client, bounds: Bounds) {
     subscribe_with_trail(client, bounds, 0).await;
 }
 
-async fn subscribe_with_trail(client: &mut Client, bounds: Bounds, trail: usize) {
-    let request = serde_json::to_string(&LiveRequest::Subscribe { bounds, trail }).unwrap();
+async fn subscribe_with_trail(client: &mut Client, bounds: Bounds, trail_seconds: u32) {
+    let request = serde_json::to_string(&LiveRequest::Subscribe {
+        bounds,
+        trail_seconds,
+    })
+    .unwrap();
     client.send(Message::text(request)).await.unwrap();
 }
 
@@ -152,7 +156,7 @@ async fn snapshots_carry_the_trail_asked_for() {
         .await
         .unwrap();
 
-    subscribe_with_trail(&mut client, UTRECHT, 2).await;
+    subscribe_with_trail(&mut client, UTRECHT, 10).await;
     let LiveMessage::Snapshot { vehicles } = receive(&mut client).await else {
         panic!("expected a snapshot");
     };
@@ -176,7 +180,7 @@ async fn snapshots_carry_the_trail_asked_for() {
     };
     assert!(vehicles[0].trail.is_empty());
 
-    subscribe_with_trail(&mut client, UTRECHT, 65).await;
+    subscribe_with_trail(&mut client, UTRECHT, 1801).await;
     assert!(matches!(
         receive(&mut client).await,
         LiveMessage::Error { .. }
@@ -195,7 +199,7 @@ async fn updates_carry_the_way_along_the_shape_when_a_trail_is_asked_for() {
 
     let url = serve(Arc::clone(&realtime)).await;
     let (mut with_trail, _) = connect_async(&url).await.unwrap();
-    subscribe_with_trail(&mut with_trail, UTRECHT, 8).await;
+    subscribe_with_trail(&mut with_trail, UTRECHT, 60).await;
     receive(&mut with_trail).await;
     let (mut without, _) = connect_async(&url).await.unwrap();
     subscribe(&mut without, UTRECHT).await;
@@ -218,7 +222,7 @@ async fn updates_carry_the_way_along_the_shape_when_a_trail_is_asked_for() {
     assert!(vehicles[0].via.is_empty());
 
     // A new snapshot has the same path.
-    subscribe_with_trail(&mut with_trail, UTRECHT, 8).await;
+    subscribe_with_trail(&mut with_trail, UTRECHT, 60).await;
     let LiveMessage::Snapshot { vehicles } = receive(&mut with_trail).await else {
         panic!("expected a snapshot");
     };

@@ -1008,16 +1008,16 @@ pub enum LiveRequest {
     /// changes; the server answers each with a fresh snapshot.
     Subscribe {
         bounds: Bounds,
-        /// How many recent positions to send per vehicle in snapshots, as
-        /// its `trail`; up to [`MAX_LIVE_TRAIL`]. When not zero, updates
-        /// carry how the vehicle got there, as `via`.
+        /// How much of each vehicle's path before its position to send in
+        /// snapshots, as its `trail`; up to [`MAX_TRAIL_SECONDS`]. When not
+        /// zero, updates carry how the vehicle got there, as `via`.
         #[serde(default)]
-        trail: usize,
+        trail_seconds: u32,
     },
 }
 
-/// The most positions a live subscription can ask for.
-pub const MAX_LIVE_TRAIL: usize = 64;
+/// The longest trails a live subscription can ask for: half an hour.
+pub const MAX_TRAIL_SECONDS: u32 = 30 * 60;
 
 /// A past position: `[latitude, longitude, observed_at]` on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1059,10 +1059,11 @@ pub struct LivePosition {
     pub line: Option<String>,
     /// The route's colour as hex RGB without `#`, when the operator has one.
     pub color: Option<String>,
-    /// In snapshots, when asked for: the vehicle's last positions, oldest
-    /// first and ending with this one. Positions along the vehicle's
-    /// scheduled route are moved onto it, with the route's corners between
-    /// them added, so there can be more than asked for. Empty otherwise.
+    /// In snapshots, when asked for: where the vehicle has been, oldest first
+    /// and ending with this position. It starts at or just before the time
+    /// asked for, and follows the vehicle's scheduled route where the vehicle
+    /// did. Detail too small to see on a map of the bounds is left out.
+    /// Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trail: Vec<Waypoint>,
     /// In updates, when a trail was asked for: what to extend it with. The

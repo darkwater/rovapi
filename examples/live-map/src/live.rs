@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
-use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_LIVE_TRAIL};
+use rovapi_models::{Bounds, LiveMessage, LiveRequest, MAX_TRAIL_SECONDS};
 
 use crate::debug::StreamStats;
 
@@ -45,17 +45,16 @@ enum Connection {
 #[derive(Clone, Copy, Debug)]
 struct Subscription {
     bounds: Bounds,
-    /// Positions asked for per vehicle.
-    trail: usize,
+    trail_seconds: u32,
     /// When it was sent, on the UI's clock.
     at: f64,
 }
 
 impl Subscription {
-    /// Whether this still serves a map showing `viewport` with trails of
-    /// `trail` positions: covering it, not far too generously.
-    fn serves(&self, viewport: &Bounds, trail: usize) -> bool {
-        self.trail == trail
+    /// Whether this still serves a map showing `viewport` with trails that
+    /// long: covering it, not far too generously.
+    fn serves(&self, viewport: &Bounds, trail_seconds: u32) -> bool {
+        self.trail_seconds == trail_seconds
             && self.bounds.covers(viewport)
             && self.bounds.area() <= MAX_OVERSIZE * viewport.area()
     }
@@ -173,9 +172,15 @@ impl LiveStream {
         received
     }
 
-    /// Subscribes to the area around the viewport, with trails of `trail`
-    /// positions per vehicle, unless the last subscription still serves.
-    pub fn follow(&mut self, context: &egui::Context, viewport: Bounds, trail: usize, now: f64) {
+    /// Subscribes to the area around the viewport, with trails of
+    /// `trail_seconds`, unless the last subscription still serves.
+    pub fn follow(
+        &mut self,
+        context: &egui::Context,
+        viewport: Bounds,
+        trail_seconds: f64,
+        now: f64,
+    ) {
         let Connection::Open {
             sender,
             opened: true,
@@ -184,10 +189,10 @@ impl LiveStream {
         else {
             return;
         };
-        let trail = trail.min(MAX_LIVE_TRAIL);
+        let trail_seconds = (trail_seconds.ceil() as u32).min(MAX_TRAIL_SECONDS);
         if self
             .subscription
-            .is_some_and(|subscription| subscription.serves(&viewport, trail))
+            .is_some_and(|subscription| subscription.serves(&viewport, trail_seconds))
         {
             return;
         }
@@ -199,14 +204,17 @@ impl LiveStream {
             }
         }
         let bounds = viewport.expand(MARGIN);
-        let request = LiveRequest::Subscribe { bounds, trail };
+        let request = LiveRequest::Subscribe {
+            bounds,
+            trail_seconds,
+        };
         self.stats.subscriptions += 1;
         sender.send(WsMessage::Text(
             serde_json::to_string(&request).expect("requests serialize"),
         ));
         self.subscription = Some(Subscription {
             bounds,
-            trail,
+            trail_seconds,
             at: now,
         });
     }
@@ -238,18 +246,18 @@ mod tests {
     fn subscriptions_serve_until_left_zoomed_far_into_or_retrailed() {
         let subscription = Subscription {
             bounds: VIEW.expand(MARGIN),
-            trail: 32,
+            trail_seconds: 480,
             at: 0.0,
         };
-        assert!(subscription.serves(&VIEW, 32));
-        assert!(!subscription.serves(&VIEW, 16));
-        assert!(!subscription.serves(&VIEW.expand(1.0), 32));
+        assert!(subscription.serves(&VIEW, 480));
+        assert!(!subscription.serves(&VIEW, 60));
+        assert!(!subscription.serves(&VIEW.expand(1.0), 480));
         let zoomed_in = Bounds {
             min_lat: 52.04,
             min_lon: 5.09,
             max_lat: 52.06,
             max_lon: 5.11,
         };
-        assert!(!subscription.serves(&zoomed_in, 32));
+        assert!(!subscription.serves(&zoomed_in, 480));
     }
 }

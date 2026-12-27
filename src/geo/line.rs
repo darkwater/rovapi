@@ -2,7 +2,7 @@
 
 use super::{LatLon, Plane, Xy};
 
-/// Vertices closer than this to the line without them are left out.
+/// Vertices of a [`Line`] closer than this to it without them are left out.
 const TOLERANCE_METRES: f64 = 1.0;
 /// How far a vehicle may seem to go back along its line, by GPS jitter.
 const MAX_BACKWARD_METRES: f64 = 50.0;
@@ -51,7 +51,12 @@ impl Line {
         let plane = Plane::at(*points.first()?);
         let projected: Vec<Xy> = points.iter().map(|&point| plane.project(point)).collect();
         let mut vertices: Vec<Vertex> = Vec::new();
-        for at in simplify(&projected) {
+        let needed = needed(&projected, TOLERANCE_METRES);
+        for at in projected
+            .into_iter()
+            .zip(needed)
+            .filter_map(|(at, needed)| needed.then_some(at))
+        {
             let along = match vertices.last() {
                 Some(last) if last.at == at => continue,
                 Some(last) => last.along + last.at.distance(at),
@@ -170,9 +175,12 @@ impl Line {
     }
 }
 
-/// The points needed to stay within [`TOLERANCE_METRES`] of all of them
-/// (Douglas–Peucker).
-fn simplify(points: &[Xy]) -> Vec<Xy> {
+/// Which points are needed for a line through them to stay within `tolerance`
+/// metres of all of them (Douglas–Peucker); the first and last always are.
+pub fn needed(points: &[Xy], tolerance: f64) -> Vec<bool> {
+    if points.is_empty() {
+        return Vec::new();
+    }
     let mut keep = vec![false; points.len()];
     keep[0] = true;
     keep[points.len() - 1] = true;
@@ -185,18 +193,14 @@ fn simplify(points: &[Xy]) -> Vec<Xy> {
             })
             .max_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((index, gap)) = farthest
-            && gap > TOLERANCE_METRES
+            && gap > tolerance
         {
             keep[index] = true;
             spans.push((first, index));
             spans.push((index, last));
         }
     }
-    points
-        .iter()
-        .zip(keep)
-        .filter_map(|(&point, keep)| keep.then_some(point))
-        .collect()
+    keep
 }
 
 #[cfg(test)]

@@ -297,18 +297,22 @@ vehicle's scheduled run and are absent when it is not in the schedule (trains
 are always `rail`). Invalid requests get an `error` message and the
 connection stays open; the server pings every 30 seconds.
 
-A subscribe can ask for `"trail": n` (up to 64): snapshot positions then carry
-the vehicle's last `n` positions as `trail`, `[lat, lon, observed_at]` triples
-ending with the current one, so a map can draw paths straight away. Where a
-vehicle follows its trip's shape, the trail does too: positions are moved onto
-the shape and its corners between them are added (so there can be more than `n`
-points), with times in proportion to the distance. That takes two positions in
-a row on the same trip, both near the shape (20 m, or 75 m for trains), that it
-can have driven along it between; elsewhere, as on a detour, trails connect the
-positions as reported. Updates to such a subscription carry what to extend the
-trail with as `via`, in the same form, or no `via` when that is just the
-position itself. `latitude` and `longitude` are moved onto the shape in the same
-way, with or without a trail; `/vehicles/{id}` has them as reported.
+A subscribe can ask for `"trail_seconds": n` (up to 1800): snapshot positions
+then carry where the vehicle was in the last `n` seconds before its position as
+`trail`, `[lat, lon, observed_at]` triples ending with the current one, so a
+map can draw paths straight away. Where a vehicle follows its trip's shape, the
+trail does too: positions are moved onto the shape and its corners between them
+are added, with times in proportion to the distance. That takes two positions
+in a row on the same trip, both near the shape (20 m, or 75 m for trains), that
+it can have driven along it between; elsewhere, as on a detour, trails connect
+the positions as reported. Detail too small to see on a map of the bounds is
+left out of snapshots, so subscribe again after zooming in: at the latest when
+showing a quarter of the width and height subscribed to.
+
+Updates to such a subscription carry what to extend the trail with as `via`, in
+the same form, or no `via` when that is just the position itself. `latitude`
+and `longitude` are moved onto the shape in the same way, with or without a
+trail; `/vehicles/{id}` has them as reported.
 
 The server remembers this for the last thousand or so positions per vehicle,
 and the runs it was on, across trips and for up to six hours, also after the

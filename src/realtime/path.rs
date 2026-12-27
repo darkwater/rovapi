@@ -14,6 +14,9 @@ use crate::geo::LatLon;
 
 /// Reported positions per block.
 const BLOCK_POSITIONS: usize = 64;
+/// Positions farther apart than this, without corners between them, are not
+/// joined up.
+const MAX_STEP_METRES: f64 = 2_000.0;
 
 /// A place and time, in microdegrees and Unix seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -132,34 +135,34 @@ impl Path {
         self.blocks.is_empty()
     }
 
-    /// The path from the `count`th last reported position on.
-    pub(super) fn tail(&self, count: usize) -> Vec<Waypoint> {
-        if count == 0 {
-            return Vec::new();
+    /// The path since `start`, in Unix seconds, and the point before that. It
+    /// starts over after a jump: a vehicle that was gone for a while.
+    pub(super) fn since(&self, start: i64) -> Vec<Waypoint> {
+        // The last block that begins at or before `start`.
+        let first = self
+            .blocks
+            .iter()
+            .rposition(|block| block.base.at <= start)
+            .unwrap_or(0);
+        let mut points: Vec<Point> = Vec::new();
+        if first > 0 {
+            // The last point of the block before it, a reported one.
+            points.push(self.blocks[first].base);
         }
-        let mut first = self.blocks.len();
-        let mut skip = 0;
-        let mut positions = 0;
-        while first > 0 && positions < count {
-            first -= 1;
-            positions += usize::from(self.blocks[first].positions);
-            skip = positions.saturating_sub(count);
-        }
-        let mut waypoints = Vec::new();
+        let mut last_reported = true;
         for (point, reported) in self.blocks.range(first..).flat_map(Block::points) {
-            if waypoints.is_empty() {
-                // Corners on the way to the first position are not part of it.
-                if !reported {
-                    continue;
-                }
-                if skip > 0 {
-                    skip -= 1;
-                    continue;
+            if let Some(last) = points.last() {
+                let jumped = last_reported
+                    && reported
+                    && last.position().distance(point.position()) > MAX_STEP_METRES;
+                if jumped || point.at <= start {
+                    points.clear();
                 }
             }
-            waypoints.push(point.waypoint());
+            last_reported = reported;
+            points.push(point);
         }
-        waypoints
+        points.into_iter().map(Point::waypoint).collect()
     }
 
     pub(super) fn size(&self) -> PathSize {
@@ -249,15 +252,15 @@ mod tests {
     const START: i64 = 1_796_378_400;
 
     fn point(step: i64) -> Point {
-        // North-west, then back, with some large steps.
-        let away = f64::from((step % 100 - 50) as i32) * 0.0037;
+        // Back and forth, by over a hundred metres at a time.
+        let away = f64::from(((step % 100) - 50).abs() as i32) * 0.0017;
         Point::new(LatLon::new(52.0 + away, 5.0 - away), START + step * 10)
     }
 
     #[test]
     fn paths_unpack_to_what_was_put_in() {
         let mut path = Path::default();
-        assert_eq!(path.tail(5), []);
+        assert_eq!(path.since(0), []);
         let mut expected = Vec::new();
         for step in 0..300 {
             let corners: Vec<Point> = (0..step % 3)
@@ -270,18 +273,34 @@ mod tests {
             expected.extend(corners.iter().map(|corner| corner.waypoint()));
             expected.push(point(step).waypoint());
         }
-        assert_eq!(path.tail(1000), expected);
+        assert_eq!(path.since(0), expected);
         assert_eq!(path.last(), Some(point(299)));
         assert_eq!(
             (path.size().positions, path.size().corners),
             (300, expected.len() - 300)
         );
-        // Any shorter tail starts at a reported position.
-        for count in [1, 2, 44, 45, 64, 108, 200] {
-            let tail = path.tail(count);
-            assert_eq!(tail[0], point(300 - count as i64).waypoint());
-            assert_eq!(tail, expected[expected.len() - tail.len()..]);
+        // Any later start gives the point at or before it, and what follows.
+        for step in [0, 1, 63, 64, 65, 128, 191, 192, 256, 298, 299] {
+            for start in [point(step).at, point(step).at + 5] {
+                let tail = path.since(start);
+                assert_eq!(tail[0], point(step).waypoint());
+                assert_eq!(tail, expected[expected.len() - tail.len()..]);
+            }
         }
+        assert_eq!(path.since(i64::MAX), [point(299).waypoint()]);
+    }
+
+    #[test]
+    fn paths_start_over_after_a_jump() {
+        let mut path = Path::default();
+        let at = |latitude, step| Point::new(LatLon::new(latitude, 5.0), START + step);
+        path.push(&[], at(52.0, 0), 100);
+        path.push(&[], at(52.03, 10), 100);
+        path.push(&[], at(52.031, 20), 100);
+        assert_eq!(path.since(0).len(), 2);
+        // Going far around a corner is not one.
+        path.push(&[at(52.06, 40)], at(52.09, 60), 100);
+        assert_eq!(path.since(0).len(), 4);
     }
 
     #[test]
@@ -299,7 +318,7 @@ mod tests {
         assert!(path.is_empty());
         assert_eq!(path.last(), None);
         path.push(&[], point(2000), 200);
-        assert_eq!(path.tail(9), [point(2000).waypoint()]);
+        assert_eq!(path.since(0), [point(2000).waypoint()]);
     }
 
     #[test]
