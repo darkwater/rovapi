@@ -101,7 +101,12 @@ async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realt
             },
             batch = changes.recv() => match (batch, bounds) {
                 (Ok(batch), Some(bounds)) => {
-                    let (updates, removals) = filter(&batch, &bounds);
+                    let (mut updates, removals) = filter(&batch, &bounds);
+                    if trail == 0 {
+                        for (vehicle, _) in &mut updates {
+                            vehicle.via.clear();
+                        }
+                    }
                     Step::Changes(updates, removals)
                 }
                 (Ok(_), None) => Step::Idle,
@@ -187,7 +192,7 @@ fn filter(batch: &LiveBatch, bounds: &Bounds) -> (Vec<Located>, Vec<VehicleId>) 
                 run,
             } => {
                 if bounds.contains(position.latitude, position.longitude) {
-                    updates.push((position.clone(), run.clone()));
+                    updates.push(((**position).clone(), run.clone()));
                 } else if previous.is_some_and(inside) {
                     removals.push(position.id.clone());
                 }
@@ -430,7 +435,7 @@ mod tests {
     fn moved(id: &str, previous: Option<(f64, f64)>, now: (f64, f64)) -> LiveChange {
         LiveChange::Moved {
             previous: previous.map(|(lat, lon)| LatLon::new(lat, lon)),
-            position: LivePosition {
+            position: Box::new(LivePosition {
                 id: VehicleId::from(id.to_owned()),
                 latitude: now.0,
                 longitude: now.1,
@@ -440,7 +445,8 @@ mod tests {
                 line: None,
                 color: None,
                 trail: Vec::new(),
-            },
+                via: Vec::new(),
+            }),
             run: None,
         }
     }

@@ -299,10 +299,20 @@ connection stays open; the server pings every 30 seconds.
 
 A subscribe can ask for `"trail": n` (up to 64): snapshot positions then carry
 the vehicle's last `n` positions as `trail`, `[lat, lon, observed_at]` triples
-ending with the current one, so a map can draw paths straight away. The server
-remembers up to 1024 positions per vehicle and the runs it was on, across
-trips and for up to six hours, also after the vehicle stops reporting; it
-lives in memory and starts over on a restart.
+ending with the current one, so a map can draw paths straight away. Where a
+vehicle follows its trip's shape, the trail does too: positions are moved onto
+the shape and its corners between them are added (so there can be more than `n`
+points), with times in proportion to the distance. That takes two positions in
+a row on the same trip, both near the shape (20 m, or 75 m for trains), that it
+can have driven along it between; elsewhere, as on a detour, trails connect the
+positions as reported. Updates to such a subscription carry what to extend the
+trail with as `via`, in the same form, or no `via` when that is just the
+position itself. `latitude` and `longitude` are moved onto the shape in the same
+way, with or without a trail; `/vehicles/{id}` has them as reported.
+
+The server remembers this for the last thousand or so positions per vehicle,
+and the runs it was on, across trips and for up to six hours, also after the
+vehicle stops reporting; it lives in memory and starts over on a restart.
 
 A small example client, an egui map that draws the recent path of every
 vehicle in view, coloured by mode, lives in

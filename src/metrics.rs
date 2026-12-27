@@ -153,6 +153,10 @@ pub static REALTIME_MESSAGES: Labelled<Labelled<Counter>> = Labelled::new();
 /// what was already known of the journey (`older_than_journey`) or the
 /// vehicle (`older_than_vehicle`); `malformed` records were skipped.
 pub static KV6_REPORTS: Labelled<Labelled<Counter>> = Labelled::new();
+/// Vehicles' movements by how their trail got them: `followed` their trip's
+/// shape, went from or to a place `off_shape`, or had `no_shape` to follow
+/// (yet). `new_run` is the first position on a trip.
+pub static TRAIL_STEPS: Labelled<Counter> = Labelled::new();
 /// Open `/vehicles/live` connections.
 pub static LIVE_CONNECTIONS: Gauge = Gauge::new();
 /// Snapshots sent before their vehicles' routes were all looked up.
@@ -278,6 +282,18 @@ pub fn write_recorded(out: &mut Text) {
                 counter.get(),
             );
         }
+    }
+    out.family(
+        "rovapi_realtime_trail_steps_total",
+        "counter",
+        "Vehicle movements, by whether their trail follows the trip's shape.",
+    );
+    for (outcome, counter) in TRAIL_STEPS.each() {
+        out.sample(
+            "rovapi_realtime_trail_steps_total",
+            &[("outcome", &outcome)],
+            counter.get(),
+        );
     }
     out.family(
         "rovapi_schedule_queue_seconds",

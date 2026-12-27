@@ -310,6 +310,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             checkpoint,
             successors,
         )));
+        realtime_tasks.push(tokio::spawn(rovapi::realtime::shapes::provide(
+            state.clone(),
+            Arc::clone(&realtime),
+        )));
         for (feed, endpoint) in &config.realtime_feeds {
             realtime_tasks.push(feed.spawn(endpoint.clone(), Arc::clone(&realtime)));
         }

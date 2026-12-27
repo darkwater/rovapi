@@ -187,7 +187,7 @@ impl Debug {
                 let settings = &mut preferences.trails;
                 ui.add(
                     egui::Slider::new(&mut settings.points, 2..=MAX_LIVE_TRAIL)
-                        .text("positions per vehicle"),
+                        .text("positions to ask for"),
                 );
                 let mut minutes = settings.fade_seconds / 60.0;
                 if ui

@@ -650,6 +650,15 @@
           "expr": "rovapi_allocator_allocated_bytes{instance=~\"$instance\"}",
           "legendFormat": "allocated by the program",
           "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rovapi_realtime_history_bytes{instance=~\"$instance\"}",
+          "legendFormat": "vehicle paths",
+          "refId": "D"
         }
       ],
       "fieldConfig": {
@@ -963,6 +972,24 @@
           "expr": "rovapi_realtime_history_runs{instance=~\"$instance\"}",
           "legendFormat": "path runs",
           "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rovapi_realtime_history_corners{instance=~\"$instance\"}",
+          "legendFormat": "path corners",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rovapi_realtime_shape_vertices{instance=~\"$instance\"}",
+          "legendFormat": "shape vertices",
+          "refId": "F"
         }
       ],
       "fieldConfig": {
@@ -1364,6 +1391,60 @@
         }
       },
       "description": "Early snapshots mean route lookups were slow when a map loaded; it gets a fresh snapshot once they finish."
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Movements by what their trail follows",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (outcome) (rate(rovapi_realtime_trail_steps_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
     }
   ]
 }

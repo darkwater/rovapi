@@ -6,7 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use jiff::civil::date;
 use rovapi::{
     AppState,
-    geo::LatLon,
+    geo::{LatLon, Line},
     realtime::{JourneyKey, Kv6Event, Kv6Kind, state::RealtimeState},
     router,
 };
@@ -181,4 +181,46 @@ async fn snapshots_carry_the_trail_asked_for() {
         receive(&mut client).await,
         LiveMessage::Error { .. }
     ));
+}
+
+#[tokio::test]
+async fn updates_carry_the_way_along_the_shape_when_a_trail_is_asked_for() {
+    let realtime = Arc::new(RealtimeState::new());
+    let mut wanted = realtime.wanted_shapes();
+    realtime.apply_kv6([report(1, "2026-12-04T10:00:00Z", (52.090, 5.11))]);
+    // North, then east.
+    let shape = [(52.090, 5.11), (52.092, 5.11), (52.092, 5.12)];
+    let shape = Line::new(&shape.map(|(lat, lon)| LatLon::new(lat, lon))).unwrap();
+    realtime.set_shapes([(wanted.try_recv().unwrap(), Arc::new(shape))]);
+
+    let url = serve(Arc::clone(&realtime)).await;
+    let (mut with_trail, _) = connect_async(&url).await.unwrap();
+    subscribe_with_trail(&mut with_trail, UTRECHT, 8).await;
+    receive(&mut with_trail).await;
+    let (mut without, _) = connect_async(&url).await.unwrap();
+    subscribe(&mut without, UTRECHT).await;
+    receive(&mut without).await;
+
+    realtime.apply_kv6([report(1, "2026-12-04T10:00:30Z", (52.0921, 5.113))]);
+    let LiveMessage::Update { vehicles } = receive(&mut with_trail).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(
+        (vehicles[0].latitude, vehicles[0].longitude),
+        (52.092, 5.113)
+    );
+    let via = vehicles[0].via.clone();
+    let places: Vec<_> = via.iter().map(|point| (point.0, point.1)).collect();
+    assert_eq!(places, [(52.092, 5.11), (52.092, 5.113)]);
+    let LiveMessage::Update { vehicles } = receive(&mut without).await else {
+        panic!("expected an update");
+    };
+    assert!(vehicles[0].via.is_empty());
+
+    // A new snapshot has the same path.
+    subscribe_with_trail(&mut with_trail, UTRECHT, 8).await;
+    let LiveMessage::Snapshot { vehicles } = receive(&mut with_trail).await else {
+        panic!("expected a snapshot");
+    };
+    assert_eq!(vehicles[0].trail[1..], via);
 }

@@ -22,7 +22,7 @@ const TAP_RADIUS: f32 = 64.0;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Positions kept per vehicle, and asked of the server on subscribing.
+    /// Reported positions per vehicle to ask of the server on subscribing.
     pub points: usize,
     /// Paths fade linearly with the age of each stretch, to nothing at this
     /// many seconds old.
@@ -158,9 +158,9 @@ impl Tracks {
         self.tracks.clear();
     }
 
-    /// Takes in a message from the live stream, keeping up to `limit`
-    /// positions per vehicle.
-    pub fn apply(&mut self, message: LiveMessage, limit: usize) {
+    /// Takes in a message from the live stream, keeping the last
+    /// `keep_seconds` of each path.
+    pub fn apply(&mut self, message: LiveMessage, keep_seconds: f64) {
         match message {
             LiveMessage::Snapshot { vehicles } => {
                 // Keep the paths of vehicles that are still in view.
@@ -168,12 +168,12 @@ impl Tracks {
                     vehicles.iter().map(|vehicle| &vehicle.id).collect();
                 self.tracks.retain(|id, _| present.contains(id));
                 for vehicle in vehicles {
-                    self.push(vehicle, limit);
+                    self.push(vehicle, keep_seconds);
                 }
             }
             LiveMessage::Update { vehicles } => {
                 for vehicle in vehicles {
-                    self.push(vehicle, limit);
+                    self.push(vehicle, keep_seconds);
                 }
             }
             LiveMessage::Remove { ids } => {
@@ -185,13 +185,14 @@ impl Tracks {
         }
     }
 
-    fn push(&mut self, mut vehicle: LivePosition, limit: usize) {
+    fn push(&mut self, mut vehicle: LivePosition, keep_seconds: f64) {
         let point = Point {
             latitude: vehicle.latitude,
             longitude: vehicle.longitude,
             at: unix_seconds(vehicle.observed_at),
         };
         let trail = std::mem::take(&mut vehicle.trail);
+        let via = std::mem::take(&mut vehicle.via);
         let track = self
             .tracks
             .entry(vehicle.id.clone())
@@ -201,18 +202,30 @@ impl Tracks {
             });
         track.latest = vehicle;
         if !trail.is_empty() {
-            // The server's memory of the path replaces ours; it ends here.
+            // The server's memory of the path replaces ours.
             track.points.clear();
-            for waypoint in trail {
-                let point = Point {
-                    latitude: waypoint.0,
-                    longitude: waypoint.1,
-                    at: unix_seconds(waypoint.2),
-                };
-                extend(&mut track.points, point, limit);
-            }
         }
-        extend(&mut track.points, point, limit);
+        if trail.is_empty() && via.is_empty() {
+            extend(&mut track.points, point);
+        }
+        // These end at the vehicle's position, moved onto its route.
+        for waypoint in trail.into_iter().chain(via) {
+            let point = Point {
+                latitude: waypoint.0,
+                longitude: waypoint.1,
+                at: unix_seconds(waypoint.2),
+            };
+            extend(&mut track.points, point);
+        }
+        // The point before the oldest kept is kept too: the path fades out
+        // on the way to it.
+        while track
+            .points
+            .get(1)
+            .is_some_and(|second| second.at < point.at - keep_seconds)
+        {
+            track.points.pop_front();
+        }
     }
 
     /// The vehicles in view, each at its last position, with (when `paths`)
@@ -344,7 +357,7 @@ fn fade(
 
 /// Adds a position to a path, unless the path already ends there. A big
 /// jump starts the path over.
-fn extend(points: &mut VecDeque<Point>, point: Point, limit: usize) {
+fn extend(points: &mut VecDeque<Point>, point: Point) {
     match points.back() {
         Some(last) if (last.latitude, last.longitude) == (point.latitude, point.longitude) => {
             return;
@@ -358,9 +371,6 @@ fn extend(points: &mut VecDeque<Point>, point: Point, limit: usize) {
         _ => {}
     }
     points.push_back(point);
-    while points.len() > limit.max(1) {
-        points.pop_front();
-    }
 }
 
 #[cfg(test)]
@@ -369,7 +379,7 @@ mod tests {
 
     use super::*;
 
-    const LIMIT: usize = 32;
+    const KEEP: f64 = 300.0;
 
     fn at(id: &str, latitude: f64, longitude: f64) -> LivePosition {
         LivePosition {
@@ -382,6 +392,7 @@ mod tests {
             line: Some("12".to_owned()),
             color: None,
             trail: Vec::new(),
+            via: Vec::new(),
         }
     }
 
@@ -394,24 +405,26 @@ mod tests {
     }
 
     #[test]
-    fn paths_grow_with_distinct_positions_up_to_a_limit() {
+    fn paths_grow_with_distinct_positions_up_to_an_age() {
         let mut tracks = Tracks::default();
-        let limit = LIMIT;
-        for step in 0..limit + 4 {
+        for step in 0..40 {
             let latitude = 52.0 + step as f64 * 0.001;
-            let update = vec![at("A:1", latitude, 5.0), at("A:1", latitude, 5.0)];
-            tracks.apply(LiveMessage::Update { vehicles: update }, LIMIT);
+            let mut vehicle = at("A:1", latitude, 5.0);
+            vehicle.observed_at = Timestamp::from_second(1_796_378_400 + step * 10).unwrap();
+            let update = vec![vehicle.clone(), vehicle];
+            tracks.apply(LiveMessage::Update { vehicles: update }, KEEP);
         }
         let path = track(&tracks, "A:1");
-        assert_eq!(path.len(), limit);
-        assert_eq!(path.last(), Some(&(52.0 + (limit + 3) as f64 * 0.001, 5.0)));
+        // Five minutes of steps, and the ends of the first and last.
+        assert_eq!(path.len(), 32);
+        assert_eq!(path.last(), Some(&(52.0 + 39.0 * 0.001, 5.0)));
 
         // A vehicle that reappears far away starts a new path.
         tracks.apply(
             LiveMessage::Update {
                 vehicles: vec![at("A:1", 52.5, 5.0)],
             },
-            LIMIT,
+            KEEP,
         );
         assert_eq!(track(&tracks, "A:1"), [(52.5, 5.0)]);
     }
@@ -423,13 +436,13 @@ mod tests {
             LiveMessage::Update {
                 vehicles: vec![at("A:1", 52.0, 5.0), at("A:2", 52.0, 5.0)],
             },
-            LIMIT,
+            KEEP,
         );
         tracks.apply(
             LiveMessage::Snapshot {
                 vehicles: vec![at("A:1", 52.001, 5.0)],
             },
-            LIMIT,
+            KEEP,
         );
         assert_eq!(tracks.len(), 1);
         assert_eq!(track(&tracks, "A:1"), [(52.0, 5.0), (52.001, 5.0)]);
@@ -437,7 +450,7 @@ mod tests {
             LiveMessage::Remove {
                 ids: vec![VehicleId::from("A:1".to_owned())],
             },
-            LIMIT,
+            KEEP,
         );
         assert_eq!(tracks.len(), 0);
     }
@@ -449,7 +462,7 @@ mod tests {
             LiveMessage::Update {
                 vehicles: vec![at("A:1", 52.1, 5.0)],
             },
-            LIMIT,
+            KEEP,
         );
         let mut vehicle = at("A:1", 52.003, 5.0);
         vehicle.trail = [52.001, 52.002, 52.003]
@@ -459,11 +472,27 @@ mod tests {
             LiveMessage::Snapshot {
                 vehicles: vec![vehicle],
             },
-            LIMIT,
+            KEEP,
         );
         assert_eq!(
             track(&tracks, "A:1"),
             [(52.001, 5.0), (52.002, 5.0), (52.003, 5.0)]
+        );
+
+        // Updates extend it with how the vehicle got to its position.
+        let mut vehicle = at("A:1", 52.0051, 5.0011);
+        vehicle.via = [(52.005, 5.0), (52.005, 5.001)]
+            .map(|(latitude, longitude)| Waypoint(latitude, longitude, vehicle.observed_at))
+            .to_vec();
+        tracks.apply(
+            LiveMessage::Update {
+                vehicles: vec![vehicle],
+            },
+            KEEP,
+        );
+        assert_eq!(
+            track(&tracks, "A:1")[2..],
+            [(52.003, 5.0), (52.005, 5.0), (52.005, 5.001)]
         );
     }
 

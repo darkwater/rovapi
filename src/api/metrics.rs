@@ -104,6 +104,26 @@ fn write_realtime(out: &mut Text, realtime: &RealtimeState) {
             stats.history_points,
         ),
         ("history_runs", "Remembered runs.", stats.history_runs),
+        (
+            "history_corners",
+            "Corners of shapes remembered between path points.",
+            stats.history_corners,
+        ),
+        (
+            "history_bytes",
+            "Memory the remembered paths take.",
+            stats.history_bytes,
+        ),
+        (
+            "shapes",
+            "Shapes held for the trips being driven.",
+            stats.shapes,
+        ),
+        (
+            "shape_vertices",
+            "Vertices of the shapes held.",
+            stats.shape_vertices,
+        ),
     ] {
         out.single(&format!("rovapi_realtime_{name}"), "gauge", help, value);
     }

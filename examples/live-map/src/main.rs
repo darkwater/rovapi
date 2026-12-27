@@ -138,7 +138,8 @@ impl LiveMap {
             self.tracks.clear();
         }
         for message in received.messages {
-            self.tracks.apply(message, self.preferences.trails.points);
+            self.tracks
+                .apply(message, self.preferences.trails.fade_seconds);
         }
     }
 }

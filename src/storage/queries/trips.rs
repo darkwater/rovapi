@@ -12,6 +12,7 @@ use super::{
     Lookup, NotFound,
     rows::{Cols, Columns, group_consecutive, read},
 };
+use crate::geo::LatLon;
 use crate::gtfs::service_day::{self, ServiceDay};
 use crate::storage::{SqliteStore, StorageError};
 
@@ -312,6 +313,46 @@ impl SqliteStore {
             }
         }
         Ok(found)
+    }
+
+    /// The shapes of realtime trip runs, keyed by (realtime ID, service
+    /// date); runs not in the schedule or without a shape are absent.
+    pub fn shapes_by_realtime_id(
+        &self,
+        runs: &[(String, Date)],
+    ) -> Result<HashMap<(String, Date), i64>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT t.shape_id FROM trips AS t
+             JOIN service_dates AS sd ON sd.date = ?2 AND sd.service_id = t.service_id
+             WHERE t.realtime_id = ?1
+             ORDER BY t.first_departure, t.source_id
+             LIMIT 1",
+        )?;
+        let mut found = HashMap::with_capacity(runs.len());
+        for (realtime_id, date) in runs {
+            let shape: Option<Option<i64>> = statement
+                .query_row(params![realtime_id, service_day::compact(*date)], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(shape) = shape.flatten() {
+                found.insert((realtime_id.clone(), *date), shape);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The points of a shape found by
+    /// [`shapes_by_realtime_id`](Self::shapes_by_realtime_id), in order.
+    pub fn shape_line(&self, shape: i64) -> Result<Vec<LatLon>, StorageError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT latitude, longitude FROM shape_points
+             WHERE shape_id = ?1 ORDER BY sequence",
+        )?;
+        let points = statement
+            .query_map([shape], |row| Ok(LatLon::new(row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(points)
     }
 
     /// The trips in the same block as `trip` (its vehicle's planned work)

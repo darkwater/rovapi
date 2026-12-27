@@ -1,0 +1,315 @@
+//! Where a vehicle has been, packed: millions of positions are remembered,
+//! but few are ever read, so they are stored small and unpacked on request.
+//!
+//! Points are kept in blocks of [`BLOCK_POSITIONS`] reported positions, each
+//! point as its difference from the one before in variable-length integers:
+//! some five bytes for a typical one. The oldest are forgotten by the block.
+
+use std::collections::VecDeque;
+
+use jiff::Timestamp;
+use rovapi_models::Waypoint;
+
+use crate::geo::LatLon;
+
+/// Reported positions per block.
+const BLOCK_POSITIONS: usize = 64;
+
+/// A place and time, in microdegrees and Unix seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Point {
+    latitude: i32,
+    longitude: i32,
+    pub(super) at: i64,
+}
+
+impl Point {
+    pub(super) fn new(position: LatLon, at: i64) -> Self {
+        let micro = |degrees: f64| (degrees * 1e6).round() as i32;
+        Self {
+            latitude: micro(position.lat),
+            longitude: micro(position.lon),
+            at,
+        }
+    }
+
+    pub(super) fn position(self) -> LatLon {
+        LatLon::new(
+            f64::from(self.latitude) / 1e6,
+            f64::from(self.longitude) / 1e6,
+        )
+    }
+
+    pub(super) fn waypoint(self) -> Waypoint {
+        let position = self.position();
+        Waypoint(
+            position.lat,
+            position.lon,
+            Timestamp::from_second(self.at).unwrap_or(Timestamp::UNIX_EPOCH),
+        )
+    }
+}
+
+/// A vehicle's path, oldest first: the positions it reported, and the
+/// corners it took between them.
+#[derive(Debug, Default)]
+pub(super) struct Path {
+    blocks: VecDeque<Block>,
+    last: Point,
+}
+
+#[derive(Debug)]
+struct Block {
+    /// The point before the first one, which that is relative to.
+    base: Point,
+    /// When the last point was.
+    until: i64,
+    positions: u16,
+    corners: u16,
+    packed: Vec<u8>,
+}
+
+/// How much a [`Path`] holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct PathSize {
+    pub positions: usize,
+    pub corners: usize,
+    pub bytes: usize,
+}
+
+impl Path {
+    /// The last reported position.
+    pub(super) fn last(&self) -> Option<Point> {
+        (!self.blocks.is_empty()).then_some(self.last)
+    }
+
+    /// Adds a reported position and the corners taken to get there. At
+    /// least the last `keep` positions are kept.
+    pub(super) fn push(&mut self, corners: &[Point], position: Point, keep: usize) {
+        let full = |block: &Block| usize::from(block.positions) >= BLOCK_POSITIONS;
+        if self.blocks.back().is_none_or(full) {
+            if let Some(block) = self.blocks.back_mut() {
+                block.packed.shrink_to_fit();
+            }
+            self.blocks.push_back(Block {
+                base: self.last,
+                until: position.at,
+                positions: 0,
+                corners: 0,
+                packed: Vec::new(),
+            });
+            // The new block and the full ones after the first suffice.
+            while self.blocks.len().saturating_sub(2) * BLOCK_POSITIONS >= keep {
+                self.blocks.pop_front();
+            }
+        }
+        let block = self.blocks.back_mut().expect("just added");
+        for &corner in corners {
+            pack(&mut block.packed, self.last, corner, false);
+            self.last = corner;
+        }
+        pack(&mut block.packed, self.last, position, true);
+        self.last = position;
+        block.until = position.at;
+        block.positions += 1;
+        block.corners = block
+            .corners
+            .saturating_add(u16::try_from(corners.len()).unwrap_or(u16::MAX));
+    }
+
+    /// Forgets blocks that ended before `oldest`, in Unix seconds.
+    pub(super) fn prune(&mut self, oldest: i64) {
+        while self
+            .blocks
+            .front()
+            .is_some_and(|block| block.until < oldest)
+        {
+            self.blocks.pop_front();
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// The path from the `count`th last reported position on.
+    pub(super) fn tail(&self, count: usize) -> Vec<Waypoint> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut first = self.blocks.len();
+        let mut skip = 0;
+        let mut positions = 0;
+        while first > 0 && positions < count {
+            first -= 1;
+            positions += usize::from(self.blocks[first].positions);
+            skip = positions.saturating_sub(count);
+        }
+        let mut waypoints = Vec::new();
+        for (point, reported) in self.blocks.range(first..).flat_map(Block::points) {
+            if waypoints.is_empty() {
+                // Corners on the way to the first position are not part of it.
+                if !reported {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+            }
+            waypoints.push(point.waypoint());
+        }
+        waypoints
+    }
+
+    pub(super) fn size(&self) -> PathSize {
+        let mut size = PathSize::default();
+        for block in &self.blocks {
+            size.positions += usize::from(block.positions);
+            size.corners += usize::from(block.corners);
+            size.bytes += block.packed.capacity();
+        }
+        size.bytes += self.blocks.capacity() * size_of::<Block>();
+        size
+    }
+}
+
+impl Block {
+    /// The points, each with whether it was reported rather than a corner.
+    fn points(&self) -> impl Iterator<Item = (Point, bool)> {
+        let mut packed = self.packed.as_slice();
+        let mut last = self.base;
+        std::iter::from_fn(move || {
+            let (point, reported) = unpack(&mut packed, last)?;
+            last = point;
+            Some((point, reported))
+        })
+    }
+}
+
+/// Appends `point` relative to `last`.
+fn pack(out: &mut Vec<u8>, last: Point, point: Point, reported: bool) {
+    let latitude = i64::from(point.latitude) - i64::from(last.latitude);
+    let longitude = i64::from(point.longitude) - i64::from(last.longitude);
+    let seconds = point.at - last.at;
+    write_integer(out, zigzag(latitude));
+    write_integer(out, zigzag(longitude));
+    write_integer(out, zigzag(seconds) << 1 | u64::from(reported));
+}
+
+/// Takes the next point off `packed`; `None` at the end.
+fn unpack(packed: &mut &[u8], last: Point) -> Option<(Point, bool)> {
+    let latitude = unzigzag(read_integer(packed)?);
+    let longitude = unzigzag(read_integer(packed)?);
+    let time = read_integer(packed)?;
+    let point = Point {
+        latitude: (i64::from(last.latitude) + latitude) as i32,
+        longitude: (i64::from(last.longitude) + longitude) as i32,
+        at: last.at + unzigzag(time >> 1),
+    };
+    Some((point, time & 1 == 1))
+}
+
+/// Small numbers of either sign as small unsigned ones.
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn unzigzag(value: u64) -> i64 {
+    (value >> 1) as i64 ^ -((value & 1) as i64)
+}
+
+/// Seven bits per byte, lowest first; the high bit says more follow.
+fn write_integer(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn read_integer(packed: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    let mut shift = 0;
+    loop {
+        let (&byte, rest) = packed.split_first()?;
+        *packed = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: i64 = 1_796_378_400;
+
+    fn point(step: i64) -> Point {
+        // North-west, then back, with some large steps.
+        let away = f64::from((step % 100 - 50) as i32) * 0.0037;
+        Point::new(LatLon::new(52.0 + away, 5.0 - away), START + step * 10)
+    }
+
+    #[test]
+    fn paths_unpack_to_what_was_put_in() {
+        let mut path = Path::default();
+        assert_eq!(path.tail(5), []);
+        let mut expected = Vec::new();
+        for step in 0..300 {
+            let corners: Vec<Point> = (0..step % 3)
+                .map(|corner| Point {
+                    at: point(step).at - 3 + corner,
+                    ..point(step * 7 + corner)
+                })
+                .collect();
+            path.push(&corners, point(step), 1000);
+            expected.extend(corners.iter().map(|corner| corner.waypoint()));
+            expected.push(point(step).waypoint());
+        }
+        assert_eq!(path.tail(1000), expected);
+        assert_eq!(path.last(), Some(point(299)));
+        assert_eq!(
+            (path.size().positions, path.size().corners),
+            (300, expected.len() - 300)
+        );
+        // Any shorter tail starts at a reported position.
+        for count in [1, 2, 44, 45, 64, 108, 200] {
+            let tail = path.tail(count);
+            assert_eq!(tail[0], point(300 - count as i64).waypoint());
+            assert_eq!(tail, expected[expected.len() - tail.len()..]);
+        }
+    }
+
+    #[test]
+    fn old_blocks_are_forgotten() {
+        let mut path = Path::default();
+        for step in 0..1000 {
+            path.push(&[], point(step), 200);
+            let kept = path.size().positions as i64;
+            assert!(kept >= 200.min(step + 1) && kept <= 200 + 2 * 64, "{kept}");
+        }
+        path.prune(point(990).at);
+        assert_eq!(path.last(), Some(point(999)));
+        assert!(path.size().positions <= 64);
+        path.prune(point(1000).at);
+        assert!(path.is_empty());
+        assert_eq!(path.last(), None);
+        path.push(&[], point(2000), 200);
+        assert_eq!(path.tail(9), [point(2000).waypoint()]);
+    }
+
+    #[test]
+    fn typical_points_take_few_bytes() {
+        let mut path = Path::default();
+        for step in 0..1024 {
+            let along = step as f64 * 0.001;
+            let position = LatLon::new(52.0 + along, 5.0 + along);
+            path.push(&[], Point::new(position, START + step * 15), 1024);
+        }
+        assert!(path.size().bytes < 1024 * 8, "{:?}", path.size());
+    }
+}

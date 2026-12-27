@@ -5,7 +5,7 @@
 //! scheduled trip. Older reports never overwrite newer ones.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     hash::Hash,
     sync::{Arc, PoisonError, RwLock},
@@ -15,9 +15,9 @@ use jiff::{SignedDuration, Timestamp, civil::Date};
 
 use rovapi_models::{Bounds, LivePosition, TripProgress, VehicleId, Waypoint};
 
-use crate::geo::LatLon;
+use crate::geo::{LatLon, Line};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use super::{
     JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation, RealtimeTripId, RunKey, StopVisit,
@@ -25,6 +25,7 @@ use super::{
     infoplus::{TrainDeparture, TrainPosition, TrainRun},
     kv8::{Kv8Pass, PassStatus},
     kv15::{Kv15Change, MessageKey, StopMessage},
+    path::{Path, PathSize, Point},
     progress::delay_seconds,
     successors::Successors,
 };
@@ -44,7 +45,13 @@ const FORGET_CHANGED_JOURNEY_AFTER: SignedDuration = SignedDuration::from_hours(
 const FORGET_OPEN_MESSAGE_AFTER: SignedDuration = SignedDuration::from_hours(24 * 7);
 /// Minimum movement for a new heading, to ignore GPS jitter at standstill.
 const MIN_HEADING_DISTANCE_METRES: f64 = 15.0;
-/// Positions remembered per vehicle, for trails and history.
+/// How far from its trip's shape a road vehicle or tram can be and still be
+/// on it (measured: 95% are within 12 m).
+const ROAD_REACH_METRES: f64 = 20.0;
+/// The same for trains, whose shapes do not know which track they take
+/// through a station (measured: 95% are within 58 m).
+const RAIL_REACH_METRES: f64 = 75.0;
+/// Reported positions remembered per vehicle, at least.
 const HISTORY_POINTS: usize = 1024;
 /// Runs remembered per vehicle.
 const HISTORY_RUNS: usize = 256;
@@ -71,6 +78,14 @@ pub enum LiveRun {
 }
 
 impl LiveRun {
+    /// How far from its shape a vehicle on this run can be, in metres.
+    fn reach(&self) -> f64 {
+        match self {
+            Self::Journey(_) => ROAD_REACH_METRES,
+            Self::Train(_) => RAIL_REACH_METRES,
+        }
+    }
+
     /// The scheduled runs, as (`realtime_trip_id`, service date), that may
     /// be this run, most likely first. A train's date is not reported, so
     /// it is one of the service dates `running` now.
@@ -97,7 +112,7 @@ pub enum LiveChange {
     /// The position's route fields are left empty.
     Moved {
         previous: Option<LatLon>,
-        position: LivePosition,
+        position: Box<LivePosition>,
         run: Option<LiveRun>,
     },
     /// The vehicle is no longer tracked; `last` is its last position.
@@ -304,7 +319,11 @@ pub struct RealtimeStats {
     pub stop_messages: usize,
     pub history_vehicles: usize,
     pub history_points: usize,
+    pub history_corners: usize,
+    pub history_bytes: usize,
     pub history_runs: usize,
+    pub shapes: usize,
+    pub shape_vertices: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -344,12 +363,20 @@ struct Inner {
     history: HashMap<VehicleId, History>,
     /// The journey vehicles started after each journey, on earlier days.
     successors: Successors,
+    /// The shapes of the runs being driven; `None` for those asked for that
+    /// did not come (yet).
+    shapes: HashMap<LiveRun, Option<Arc<Line>>>,
+    /// Where to ask for the shapes of new runs, when somebody provides them.
+    wanted_shapes: Option<mpsc::UnboundedSender<LiveRun>>,
 }
 
 /// What is remembered about a vehicle across its trips, oldest first.
 #[derive(Debug, Default)]
 struct History {
-    points: VecDeque<Point>,
+    /// Along the shapes of the trips it was on, where it followed them.
+    path: Path,
+    /// The run the vehicle was on at the last position.
+    path_run: Option<LiveRun>,
     runs: VecDeque<RunSpan>,
 }
 
@@ -361,19 +388,101 @@ pub struct RunSpan {
     pub until: Timestamp,
 }
 
-/// A vehicle's remembered positions and runs, oldest first.
+/// A vehicle's remembered path and runs, oldest first. The path has the
+/// corners the vehicle took as well as the positions it reported.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehicleHistory {
     pub positions: Vec<Waypoint>,
     pub runs: Vec<RunSpan>,
 }
 
-impl History {
-    fn remember(&mut self, position: LatLon, at: Timestamp) {
-        self.points.push_back(Point::new(position, at));
-        if self.points.len() > HISTORY_POINTS {
-            self.points.pop_front();
+/// What a report changed about where a vehicle is on live maps.
+struct Movement {
+    /// Where it was before.
+    previous: Option<LatLon>,
+    position: LatLon,
+    /// What extends its trail; see [`LivePosition::via`].
+    via: Vec<Waypoint>,
+}
+
+impl Movement {
+    /// The change to publish; `live` has the rest of the vehicle's state.
+    fn publish(self, live: LivePosition, run: Option<LiveRun>) -> LiveChange {
+        LiveChange::Moved {
+            previous: self.previous,
+            position: Box::new(LivePosition {
+                latitude: self.position.lat,
+                longitude: self.position.lon,
+                via: self.via,
+                ..live
+            }),
+            run,
         }
+    }
+}
+
+impl History {
+    /// Where the vehicle is on live maps: on its trip's shape when near it.
+    fn place(&self) -> Option<LatLon> {
+        self.path.last().map(Point::position)
+    }
+
+    /// Remembers where the vehicle went, along `shape` (the shape of `run`)
+    /// if it was following it. Returns what its trail is to be extended
+    /// with, or nothing when that is just the position itself.
+    fn remember(
+        &mut self,
+        run: &LiveRun,
+        shape: Option<&Line>,
+        position: LatLon,
+        at: Timestamp,
+    ) -> Vec<Waypoint> {
+        let at = at.as_second();
+        let reach = run.reach();
+        let same_run = self.path_run.as_ref() == Some(run);
+        if !same_run {
+            self.path_run = Some(run.clone());
+        }
+        let previous = self.path.last().filter(|_| same_run);
+        let followed = shape.zip(previous).and_then(|(shape, previous)| {
+            let stretch = shape.follow(previous.position(), position, reach)?;
+            Some((shape, previous, stretch))
+        });
+        let outcome = match (shape, previous, followed) {
+            (_, _, Some(_)) => "followed",
+            (None, ..) => "no_shape",
+            (_, None, _) => "new_run",
+            _ => "off_shape",
+        };
+        crate::metrics::TRAIL_STEPS.get(outcome).increment();
+
+        let (corners, on_shape) = match followed {
+            Some((shape, previous, stretch)) => {
+                let duration = (at - previous.at) as f64;
+                let corners: Vec<Point> = shape
+                    .vertices_in(stretch)
+                    .map(|(corner, fraction)| {
+                        Point::new(corner, previous.at + (duration * fraction).round() as i64)
+                    })
+                    .collect();
+                (corners, Some(shape.position_at(stretch.end)))
+            }
+            None => {
+                let on_shape = shape
+                    .and_then(|shape| Some(shape.position_at(shape.nearest(position, reach)?)));
+                (Vec::new(), on_shape)
+            }
+        };
+        let end = Point::new(on_shape.unwrap_or(position), at);
+        self.path.push(&corners, end, HISTORY_POINTS);
+        if on_shape.is_none() {
+            return Vec::new();
+        }
+        corners
+            .into_iter()
+            .chain([end])
+            .map(Point::waypoint)
+            .collect()
     }
 
     /// The journey the vehicle was on before it started `run` at `at`,
@@ -411,54 +520,11 @@ impl History {
 
     /// Forgets what happened before `oldest`; false when nothing is left.
     fn prune(&mut self, oldest: Timestamp) -> bool {
-        let oldest_second = oldest.as_second();
-        while self
-            .points
-            .front()
-            .is_some_and(|point| point.at < oldest_second)
-        {
-            self.points.pop_front();
-        }
+        self.path.prune(oldest.as_second());
         while self.runs.front().is_some_and(|span| span.until < oldest) {
             self.runs.pop_front();
         }
-        !self.points.is_empty() || !self.runs.is_empty()
-    }
-
-    /// The last `count` positions.
-    fn trail(&self, count: usize) -> Vec<Waypoint> {
-        self.points
-            .iter()
-            .skip(self.points.len().saturating_sub(count))
-            .map(|point| point.waypoint())
-            .collect()
-    }
-}
-
-/// A remembered position, compactly: microdegrees and Unix seconds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    latitude: i32,
-    longitude: i32,
-    at: i64,
-}
-
-impl Point {
-    fn new(position: LatLon, at: Timestamp) -> Self {
-        let micro = |degrees: f64| (degrees * 1e6).round() as i32;
-        Self {
-            latitude: micro(position.lat),
-            longitude: micro(position.lon),
-            at: at.as_second(),
-        }
-    }
-
-    fn waypoint(self) -> Waypoint {
-        Waypoint(
-            f64::from(self.latitude) / 1e6,
-            f64::from(self.longitude) / 1e6,
-            Timestamp::from_second(self.at).unwrap_or(Timestamp::UNIX_EPOCH),
-        )
+        !self.path.is_empty() || !self.runs.is_empty()
     }
 }
 
@@ -498,6 +564,21 @@ impl RealtimeState {
         self.live.subscribe()
     }
 
+    /// The runs vehicles start on from now on, for whoever receives them to
+    /// provide their shapes with [`set_shapes`](Self::set_shapes). A run
+    /// without one is asked for again after a while.
+    pub fn wanted_shapes(&self) -> mpsc::UnboundedReceiver<LiveRun> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.write().wanted_shapes = Some(sender);
+        receiver
+    }
+
+    /// Provides the shapes of runs, for vehicles' trails to follow.
+    pub fn set_shapes(&self, shapes: impl IntoIterator<Item = (LiveRun, Arc<Line>)>) {
+        let shapes = shapes.into_iter().map(|(run, shape)| (run, Some(shape)));
+        self.write().shapes.extend(shapes);
+    }
+
     fn publish(&self, changes: Vec<LiveChange>) {
         if !changes.is_empty() {
             // Fails only when nobody is subscribed.
@@ -528,14 +609,18 @@ impl RealtimeState {
         });
         vehicles
             .chain(trains)
-            .filter(|(live, _)| bounds.contains(live.latitude, live.longitude))
-            .map(|(mut live, run)| {
-                if trail > 0
-                    && let Some(history) = inner.history.get(&live.id)
-                {
-                    live.trail = history.trail(trail);
+            .filter_map(|(mut live, run)| {
+                let history = inner.history.get(&live.id);
+                if let Some(at) = history.and_then(History::place) {
+                    (live.latitude, live.longitude) = (at.lat, at.lon);
                 }
-                (live, run)
+                if !bounds.contains(live.latitude, live.longitude) {
+                    return None;
+                }
+                if let Some(history) = history {
+                    live.trail = history.path.tail(trail);
+                }
+                Some((live, run))
             })
             .collect()
     }
@@ -576,7 +661,7 @@ impl RealtimeState {
         let inner = self.read();
         let history = inner.history.get(id)?;
         Some(VehicleHistory {
-            positions: history.trail(usize::MAX),
+            positions: history.path.tail(usize::MAX),
             runs: history.runs.iter().cloned().collect(),
         })
     }
@@ -641,18 +726,11 @@ impl RealtimeState {
                     continue;
                 }
                 let run = LiveRun::Train(number);
-                if inner.track(
-                    live.id.clone(),
-                    run.clone(),
-                    live.observed_at,
-                    before,
-                    Some(after),
-                ) {
-                    changes.push(LiveChange::Moved {
-                        previous: before.map(|fix| fix.position),
-                        position: live,
-                        run: Some(run),
-                    });
+                let at = live.observed_at;
+                if let Some(movement) =
+                    inner.track(live.id.clone(), run.clone(), at, before, Some(after))
+                {
+                    changes.push(movement.publish(live, Some(run)));
                 }
             }
         }
@@ -832,6 +910,20 @@ impl RealtimeState {
     /// How much is held in memory, for metrics.
     pub fn stats(&self) -> RealtimeStats {
         let inner = self.read();
+        let mut paths = PathSize::default();
+        for history in inner.history.values() {
+            let path = history.path.size();
+            paths.positions += path.positions;
+            paths.corners += path.corners;
+            paths.bytes += path.bytes;
+        }
+        // Trips share shapes.
+        let shapes: HashMap<*const Line, usize> = inner
+            .shapes
+            .values()
+            .flatten()
+            .map(|shape| (Arc::as_ptr(shape), shape.vertex_count()))
+            .collect();
         RealtimeStats {
             journeys: inner.journeys.len(),
             changed_journeys: inner.journeys.values().filter(|j| j.changed()).count(),
@@ -843,8 +935,12 @@ impl RealtimeState {
             train_runs: inner.train_runs.len(),
             stop_messages: inner.messages.len(),
             history_vehicles: inner.history.len(),
-            history_points: inner.history.values().map(|h| h.points.len()).sum(),
+            history_points: paths.positions,
+            history_corners: paths.corners,
+            history_bytes: paths.bytes,
             history_runs: inner.history.values().map(|h| h.runs.len()).sum(),
+            shapes: shapes.len(),
+            shape_vertices: shapes.values().sum(),
         }
     }
 
@@ -859,11 +955,19 @@ impl RealtimeState {
     /// Forgets vehicles and journeys that have been silent for long.
     pub fn prune(&self, now: Timestamp) {
         let mut forgotten = Vec::new();
-        let mut inner = self.write();
+        let mut guard = self.write();
+        let inner = &mut *guard;
+        let history = &inner.history;
+        let place = |id: &VehicleId, reported: LatLon| {
+            let history = history.get(id);
+            history.and_then(History::place).unwrap_or(reported)
+        };
         inner.vehicles.retain(|key, vehicle| {
             let keep = now.duration_since(vehicle.observed_at) < FORGET_VEHICLE_AFTER;
             if !keep && let Some(last) = vehicle.position {
-                forgotten.push(LiveChange::Forgotten { id: key.id(), last });
+                let id = key.id();
+                let last = place(&id, last);
+                forgotten.push(LiveChange::Forgotten { id, last });
             }
             keep
         });
@@ -884,10 +988,9 @@ impl RealtimeState {
         inner.train_positions.retain(|_, train| {
             let keep = now.duration_since(train.timestamp) < FORGET_VEHICLE_AFTER;
             if !keep {
-                forgotten.push(LiveChange::Forgotten {
-                    id: VehicleRef::Train(train.train_number).id(),
-                    last: train.position,
-                });
+                let id = VehicleRef::Train(train.train_number).id();
+                let last = place(&id, train.position);
+                forgotten.push(LiveChange::Forgotten { id, last });
             }
             keep
         });
@@ -900,6 +1003,7 @@ impl RealtimeState {
         let oldest = now - HISTORY_AGE;
         inner.history.retain(|_, history| history.prune(oldest));
         inner.successors.prune(now);
+        inner.prune_shapes();
         // Predictions are for what is still to come; drop them from journeys
         // that went quiet.
         for journey in inner.journeys.values_mut() {
@@ -909,7 +1013,7 @@ impl RealtimeState {
                 journey.predictions = Vec::new();
             }
         }
-        drop(inner);
+        drop(guard);
         self.publish(forgotten);
     }
 }
@@ -925,6 +1029,7 @@ fn vehicle_position(key: &VehicleKey, vehicle: &VehicleStatus, position: LatLon)
         line: None,
         color: None,
         trail: Vec::new(),
+        via: Vec::new(),
     }
 }
 
@@ -947,6 +1052,7 @@ fn train_position(train: &TrainPosition) -> LivePosition {
         line: None,
         color: None,
         trail: Vec::new(),
+        via: Vec::new(),
     }
 }
 
@@ -1062,20 +1168,13 @@ impl Inner {
         let run = vehicle_run(vehicle);
         // Every report names its run, the last one (END) included.
         let ran = LiveRun::Journey(event.journey.clone());
-        let changed = self.track(vehicle_key.id(), ran, event.timestamp, before, after);
-        if !changed {
-            return None;
-        }
-        Some(LiveChange::Moved {
-            previous: before.map(|fix| fix.position),
-            position: live?,
-            run,
-        })
+        let movement = self.track(vehicle_key.id(), ran, event.timestamp, before, after)?;
+        Some(movement.publish(live?, run))
     }
 
     /// Notes a vehicle's report in its history: the run it names, and where
-    /// it went if it moved. Returns whether subscribers should hear of it,
-    /// as it moved or turned.
+    /// it went if it moved. Returns `None` when subscribers need not hear of
+    /// it, as it did not move or turn.
     fn track(
         &mut self,
         id: VehicleId,
@@ -1083,20 +1182,47 @@ impl Inner {
         at: Timestamp,
         before: Option<Fix>,
         after: Option<Fix>,
-    ) -> bool {
+    ) -> Option<Movement> {
+        let shape = match self.shapes.get(&run) {
+            Some(shape) => shape.clone(),
+            None => {
+                if let Some(wanted) = &self.wanted_shapes
+                    && wanted.send(run.clone()).is_ok()
+                {
+                    self.shapes.insert(run.clone(), None);
+                }
+                None
+            }
+        };
         let history = self.history.entry(id).or_default();
         if let (Some(previous), LiveRun::Journey(next)) = (history.previous_journey(&run, at), &run)
         {
             self.successors.record(previous, next);
         }
-        history.note_run(run, at);
-        let Some(after) = after else {
-            return false;
-        };
-        if before.is_none_or(|before| before.position != after.position) {
-            history.remember(after.position, at);
+        let previous = before.map(|before| history.place().unwrap_or(before.position));
+        let mut via = Vec::new();
+        if let Some(after) = after
+            && before.is_none_or(|before| before.position != after.position)
+        {
+            via = history.remember(&run, shape.as_deref(), after.position, at);
         }
-        before != Some(after)
+        history.note_run(run, at);
+        let after = after.filter(|_| before != after)?;
+        Some(Movement {
+            previous,
+            position: history.place().unwrap_or(after.position),
+            via,
+        })
+    }
+
+    /// Lets go of the shapes of runs no vehicle is on any more, and of the
+    /// runs without one, to ask again: the schedule may know them by now.
+    fn prune_shapes(&mut self) {
+        let journeys = self.vehicles.values().filter_map(vehicle_run);
+        let trains = self.train_positions.keys().copied().map(LiveRun::Train);
+        let driven: HashSet<LiveRun> = journeys.chain(trains).collect();
+        self.shapes
+            .retain(|run, shape| shape.is_some() && driven.contains(run));
     }
 
     fn apply_kv17(&mut self, mutation: Kv17Mutation) {
@@ -1426,7 +1552,7 @@ mod tests {
             )]);
         }
         let history = state.vehicle_history(&id).unwrap();
-        assert_eq!(history.positions.len(), HISTORY_POINTS);
+        assert_eq!(history.positions.len(), HISTORY_POINTS + 10);
         let last = history.positions.last().unwrap();
         assert_eq!((last.0, last.1), (53.033, 5.0));
         let [span] = &history.runs[..] else {
@@ -1441,6 +1567,73 @@ mod tests {
         assert!(state.vehicle_history(&id).is_some());
         state.prune(last_seen + SignedDuration::from_hours(7));
         assert_eq!(state.vehicle_history(&id), None);
+    }
+
+    #[test]
+    fn trails_follow_the_shape_of_the_trip() {
+        let state = RealtimeState::new();
+        let mut wanted = state.wanted_shapes();
+        let mut live = state.subscribe_live();
+        let mut report = |at: &str, journey: u32, position: (f64, f64)| {
+            let mut event = event(
+                Kv6Kind::OnRoute,
+                at,
+                None,
+                Some(LatLon::new(position.0, position.1)),
+            );
+            event.journey.journey_number = journey;
+            state.apply_kv6([event]);
+            let batch = live.try_recv().unwrap();
+            let LiveChange::Moved { position, .. } = &batch[0] else {
+                panic!("expected a move, got {batch:?}");
+            };
+            // The vehicle is where its trail ends.
+            if let Some(end) = position.via.last() {
+                assert_eq!((position.latitude, position.longitude), (end.0, end.1));
+            }
+            let via = position.via.iter();
+            via.map(|point| (point.0, point.1, point.2.to_string()))
+                .collect::<Vec<_>>()
+        };
+        // No shape is known at the first position; it is asked for once.
+        assert_eq!(report("2026-12-04T10:00:00Z", 31484, (52.0, 5.0001)), []);
+        let run = wanted.try_recv().unwrap();
+        assert!(wanted.try_recv().is_err());
+        // North, then east.
+        let corners = [(52.0, 5.0), (52.002, 5.0), (52.002, 5.01)];
+        let shape = Line::new(&corners.map(|(lat, lon)| LatLon::new(lat, lon))).unwrap();
+        state.set_shapes([(run, Arc::new(shape))]);
+
+        let corner = |at: &str| (52.002, 5.0, at.to_owned());
+        assert_eq!(
+            report("2026-12-04T10:00:40Z", 31484, (52.0021, 5.00325)),
+            [
+                corner("2026-12-04T10:00:20Z"),
+                (52.002, 5.00325, "2026-12-04T10:00:40Z".to_owned())
+            ]
+        );
+        // On a detour, and on another trip, there is nothing to follow.
+        assert_eq!(report("2026-12-04T10:00:50Z", 31484, (52.004, 5.004)), []);
+        assert_eq!(report("2026-12-04T10:01:00Z", 31486, (52.002, 5.005)), []);
+
+        let id = VehicleId::from("GVB:2090".to_owned());
+        let path = state.vehicle_history(&id).unwrap().positions;
+        let path: Vec<_> = path.iter().map(|point| (point.0, point.1)).collect();
+        assert_eq!(
+            path,
+            [
+                (52.0, 5.0001),
+                (52.002, 5.0),
+                (52.002, 5.00325),
+                (52.004, 5.004),
+                (52.002, 5.005)
+            ]
+        );
+
+        // Shapes go when their trip is over.
+        assert_eq!(state.stats().shapes, 1);
+        state.prune("2026-12-04T10:02:00Z".parse().unwrap());
+        assert_eq!(state.stats().shapes, 0);
     }
 
     #[test]

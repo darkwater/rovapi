@@ -137,6 +137,7 @@ mod tests {
             line: Some("12".to_owned()),
             color: None,
             trail: Vec::new(),
+            via: Vec::new(),
         }
     }
 

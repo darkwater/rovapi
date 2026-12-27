@@ -4,8 +4,10 @@
 //! headings use an equirectangular approximation, which is accurate to well
 //! under a percent over the tens of kilometres it is used for.
 
+pub mod line;
 pub mod rd;
 
+pub use line::Line;
 pub use rd::Rd;
 
 /// Mean earth radius.
@@ -134,6 +136,14 @@ impl Plane {
 
     pub fn project(&self, point: LatLon) -> Xy {
         self.offset(self.origin, point)
+    }
+
+    /// The inverse of [`project`](Self::project).
+    pub fn unproject(&self, point: Xy) -> LatLon {
+        LatLon {
+            lat: self.origin.lat + (point.north / EARTH_RADIUS_METRES).to_degrees(),
+            lon: self.origin.lon + (point.east / (EARTH_RADIUS_METRES * self.scale)).to_degrees(),
+        }
     }
 
     /// The vector from `from` to `to`.
