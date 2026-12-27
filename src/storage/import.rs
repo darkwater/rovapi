@@ -279,8 +279,8 @@ impl Importer<'_> {
         let mut statement = self.transaction.prepare(
             "INSERT INTO routes(
                 source_id, agency_id, short_name, long_name, description,
-                route_type, url, color, text_color
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                route_type, url, color, text_color, on_demand, monitored
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         // agency_id may be omitted when the feed has a single agency.
         let only_agency = self.agencies.only();
@@ -301,6 +301,8 @@ impl Importer<'_> {
                 non_empty(&route.route_url),
                 non_empty(&route.route_color),
                 non_empty(&route.route_text_color),
+                route.on_demand == Some(1),
+                route.monitored.map(|monitored| monitored == 1),
             ])?;
             routes.insert(route.route_id, self.transaction.last_insert_rowid());
             Ok::<_, StorageError>(())

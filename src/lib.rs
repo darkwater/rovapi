@@ -4,6 +4,7 @@ pub mod config;
 pub mod download;
 pub mod dutch_time;
 pub mod error;
+pub mod estimation;
 pub mod fs_util;
 pub mod geo;
 pub mod gtfs;

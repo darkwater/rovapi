@@ -77,6 +77,14 @@ impl Successors {
             .map(|old| old.next.as_str())
     }
 
+    /// Every journey a vehicle ran as far as remembered, with its day.
+    pub fn seen(&self) -> impl Iterator<Item = (&str, Date)> {
+        self.by_journey.iter().flat_map(|(journey, seen)| {
+            seen.iter()
+                .flat_map(move |old| [(journey.as_str(), old.date), (old.next.as_str(), old.date)])
+        })
+    }
+
     /// Forgets observations from more than five weeks before `now`.
     pub fn prune(&mut self, now: Timestamp) {
         let Ok(oldest) = now

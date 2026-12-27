@@ -273,6 +273,8 @@ impl FeedBuilder {
                     route_type: netex_route_type(line.mode),
                     route_color: line.colour.clone(),
                     route_text_color: line.text_colour.clone(),
+                    on_demand: u8::from(line.on_demand),
+                    monitored: line.monitored.map(u8::from),
                 })?;
             }
             let shape = match journey
@@ -404,19 +406,28 @@ impl FeedBuilder {
             } else {
                 number
             };
-            let route_id = format!("IFF:{}:{mode}:{series}", company.code);
+            // By line; without one, trains numbered in the same hundred are
+            // likely to belong together.
+            let line = service.line.as_deref();
+            let group = line.map_or_else(|| series.to_string(), ToOwned::to_owned);
+            let route_id = format!("IFF:{}:{mode}:{group}", company.code);
             if !self.routes.contains(&route_id) {
                 self.route(RouteRow {
                     route_id: route_id.clone(),
                     agency_id,
-                    route_short_name: Some(mode_name.to_owned()),
-                    route_long_name: Some(format!(
-                        "{} – {} ({mode}{series})",
-                        station_name(first),
-                        station_name(last)
-                    )),
+                    route_short_name: Some(line.unwrap_or(mode_name).to_owned()),
+                    route_long_name: Some(match line {
+                        Some(_) => format!("{} – {}", station_name(first), station_name(last)),
+                        None => format!(
+                            "{} – {} ({mode}{series})",
+                            station_name(first),
+                            station_name(last)
+                        ),
+                    }),
                     route_type,
                     route_color: None,
+                    on_demand: 0,
+                    monitored: None,
                     route_text_color: None,
                 })?;
             }
@@ -641,7 +652,7 @@ fn pack(directory: &Path, names: &[&str], output: &Path) -> Result<(), BuildErro
 
 /// Bumped whenever the converter's output changes, so installed schedules
 /// are rebuilt even when the sources have not changed.
-pub const CONVERTER_VERSION: u32 = 4;
+pub const CONVERTER_VERSION: u32 = 6;
 
 fn netex_route_type(mode: super::netex::Mode) -> u16 {
     use super::netex::Mode;

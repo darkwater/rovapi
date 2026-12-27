@@ -493,6 +493,10 @@ impl Collected {
             mode: mode(node.text_of("TransportMode")),
             colour: colour("Colour"),
             text_colour: colour("TextColour"),
+            on_demand: node
+                .ref_of("TypeOfServiceRef")
+                .is_some_and(|service| service.ends_with(":Flex")),
+            monitored: node.text_of("Monitored").and_then(parse_bool),
             brand: node.ref_of("BrandingRef").map(ToString::to_string),
             wheelchair_accessible: node
                 .path(&["AccessibilityAssessment", "MobilityImpairedAccess"])

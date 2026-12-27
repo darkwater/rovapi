@@ -7,8 +7,9 @@ use jiff::civil::Date;
 use rovapi_models::VehicleId;
 use serde::{Deserialize, Serialize};
 
-/// The operator code of trains in vehicle IDs: `NS:{train number}`.
-pub const TRAIN_OPERATOR: &str = "NS";
+/// What stands for the operator in the vehicle IDs of trains, whose numbers
+/// are unique among all operators: `train:{train number}`.
+const TRAIN_VEHICLE_PREFIX: &str = "train";
 
 /// The prefix of a train's `realtime_trip_id`: `IFF:{train number}`.
 const TRAIN_TRIP_PREFIX: &str = "IFF";
@@ -160,11 +161,11 @@ pub enum VehicleRef {
 }
 
 impl VehicleRef {
-    /// Parses `{operator}:{number}`; the `NS` operator names trains.
+    /// Parses `{operator}:{number}`; `train` names trains.
     pub fn parse(id: &str) -> Option<Self> {
         let (operator, number) = id.rsplit_once(':')?;
         let number = number.parse().ok()?;
-        Some(if operator == TRAIN_OPERATOR {
+        Some(if operator == TRAIN_VEHICLE_PREFIX {
             Self::Train(number)
         } else {
             Self::Bison(VehicleKey {
@@ -177,7 +178,7 @@ impl VehicleRef {
     pub fn id(&self) -> VehicleId {
         match self {
             Self::Bison(key) => key.id(),
-            Self::Train(number) => VehicleId::from(format!("{TRAIN_OPERATOR}:{number}")),
+            Self::Train(number) => VehicleId::from(format!("{TRAIN_VEHICLE_PREFIX}:{number}")),
         }
     }
 }
@@ -207,10 +208,10 @@ mod tests {
 
     #[test]
     fn vehicle_ids_name_buses_and_trains() {
-        assert_eq!(VehicleRef::parse("NS:583"), Some(VehicleRef::Train(583)));
+        assert_eq!(VehicleRef::parse("train:583"), Some(VehicleRef::Train(583)));
         let bus = VehicleRef::parse("GVB:2090").unwrap();
         assert_eq!(bus.id().as_str(), "GVB:2090");
-        assert_eq!(VehicleRef::Train(583).id().as_str(), "NS:583");
+        assert_eq!(VehicleRef::Train(583).id().as_str(), "train:583");
         assert_eq!(VehicleRef::parse("GVB"), None);
     }
 }

@@ -164,7 +164,7 @@ publications; to remember a trip run, use its `realtime_id` and service date.
 | `GET /trips/{id}/shape` | GeoJSON-ordered `[lon, lat]` coordinates and shape distances |
 | `GET /vehicles/in-rect?min_lat=&min_lon=&max_lat=&max_lon=` | Live vehicles in a map viewport, with their trip and route |
 | `GET /vehicles/live` (WebSocket) | Vehicle positions pushed as they are received; see below |
-| `GET /vehicles/{operator}:{number}` | One live vehicle |
+| `GET /vehicles/{id}` | One live vehicle: `{operator}:{number}`, or `trip:{trip id}` for an estimated one only known by its trip |
 | `GET /vehicles/{operator}:{number}/trips` | The vehicle's day: trips it ran (from its reports, six hours) and those its operator's block plans for it; for operators without blocks (such as Qbuzz), those vehicles ran next on earlier days (`learned`) |
 | `GET /realtime` | Realtime feed status per operator |
 | `GET /metrics` | Prometheus metrics: requests, schedule query times and timeouts, realtime state sizes, live connections, process memory |
@@ -251,7 +251,7 @@ positions. A train is matched by train number and date. For trains the
 train's `composition` (rolling-stock units with their number of carriages),
 NS's change notices and travel tips, and marks stations the train no longer
 calls at as skipped. Train positions appear among the vehicles as
-`NS:{train number}`.
+`train:{train number}`.
 
 Predictions per stop come from a third stream, KV78Turbo
 (`tcp://pubsub.besteffort.ndovloket.nl:7817`, `ROVAPI_KV78_ENDPOINT`, `off` to
@@ -293,10 +293,11 @@ then pushes an `update` for vehicles that move inside or into the bounds the
 moment their report is processed, and a `remove` for vehicles that leave or are
 no longer tracked. A client that falls behind gets a fresh `snapshot`. A
 position is `{id, latitude, longitude, bearing, observed_at, mode, line,
-color}`, with the same `id` as `/vehicles/{id}`; `mode`, `line` (the route's
-short name, `Intercity` or `Sprinter` for trains) and `color` come from the
+operator, color}`, with the same `id` as `/vehicles/{id}`; `mode`, `line` (the route's
+short name, such as `RS7` or `IC27` for trains), `operator` and `color` come from the
 vehicle's scheduled run and are absent when it is not in the schedule (trains
-are always `rail`). Invalid requests get an `error` message and the
+are always `rail`). Positions with `estimated` were not reported; see
+[Estimated positions](#estimated-positions). Invalid requests get an `error` message and the
 connection stays open; the server pings every 30 seconds.
 
 A subscribe can ask for `"trail_seconds": n` (up to 1800): snapshot positions
@@ -321,9 +322,39 @@ The server remembers this for the last thousand or so positions per vehicle,
 and the runs it was on, across trips and for up to six hours, also after the
 vehicle stops reporting; it lives in memory and starts over on a restart.
 
+### Estimated positions
+
+Some vehicles do not report where they are, such as Arriva's trains and
+Rotterdam's metros. The server estimates it, and sends it along with the
+reported positions, trails included. Such a position has `estimated`:
+
+- `basis`: `live` when the vehicle is known to run and only its position is
+  not, `timetable` when nothing was reported about the trip. The latter may
+  not be running at all, above all when `monitored` is true.
+- `monitored`: whether the operator says the line reports live data.
+- `delay_seconds` and `reported_at`: the last known delay, and when anything
+  was last reported about the trip; absent without reports.
+- `previous` and `next`: the stops it is between, each `{stop_id, name, at}`.
+
+A vehicle is placed on its trip's shape by its expected times at the stops
+around it: at an even speed, except that trains speed up and brake. When those
+times change it goes on from where it was, faster or slower, and never back.
+A position the vehicle reports itself always replaces the estimate; when it
+stops reporting for three minutes, the estimate goes on from there. For NS's
+trains, whose real positions are known, the estimates by live times were about
+400 m off (the median).
+
+Not estimated are trips that only run when booked, copies of a trip that
+another operator has in its timetable too, and trips without reports on lines
+that should report but have not for two weeks. When each line last reported is
+kept in `data/state/lines.json`.
+
+### Example map
+
 A small example client, an egui map that draws the recent path of every
 vehicle in view, coloured by mode, lives in
-`examples/live-map`. Run it natively with `cargo run -p rovapi-live-map`
+`examples/live-map`. Estimated vehicles are rings instead of dots, unless they
+are drawn too small to tell; selecting one tells what its place is based on. Run it natively with `cargo run -p rovapi-live-map`
 (`ROVAPI_LIVE_URL=ws://127.0.0.1:4941/vehicles/live` for a local server), or
 in the browser with `trunk serve` in that directory (`?api=` to override the
 URL). Its background is CARTO's Dark Matter, using the key in

@@ -59,6 +59,13 @@ pub struct Route {
     pub route_color: String,
     #[serde(default)]
     pub route_text_color: String,
+    /// Our extension: 1 when it only runs when booked.
+    #[serde(default)]
+    pub on_demand: Option<u8>,
+    /// Our extension: 1 when its vehicles are supposed to report live data,
+    /// 0 when they do not; absent when not known.
+    #[serde(default)]
+    pub monitored: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

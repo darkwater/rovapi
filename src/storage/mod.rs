@@ -17,8 +17,8 @@ pub use import::ImportSummary;
 pub use pool::SqliteReader;
 pub use queries::{
     DayTrip, DepartureCursor, DepartureFilter, DepartureWindow, LinesWindow, NotFound,
-    RouteTripsCursor, RouteTripsFilter, ScheduledRun, TrainPart, TrainParts,
-    decode_departure_cursor, decode_route_trips_cursor,
+    RouteTripsCursor, RouteTripsFilter, RunningCall, RunningTrip, ScheduledRun, TrainPart,
+    TrainParts, decode_departure_cursor, decode_route_trips_cursor,
 };
 pub use store::SqliteStore;
 
@@ -26,7 +26,7 @@ use crate::gtfs::{GtfsError, ValidationReport};
 
 /// Version of `schema.sql`. Bump it whenever the schema or the meaning of the
 /// imported data changes; databases with another version are rebuilt.
-pub const SCHEMA_VERSION: u32 = 16;
+pub const SCHEMA_VERSION: u32 = 17;
 
 #[derive(Debug)]
 pub enum StorageError {

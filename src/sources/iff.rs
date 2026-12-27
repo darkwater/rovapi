@@ -96,6 +96,9 @@ pub struct StopSpan {
 pub struct Service {
     pub id: u32,
     pub company: u32,
+    /// The public line number, such as `IC27` or `RS7`; replacement buses
+    /// have none.
+    pub line: Option<String>,
     /// The days the service runs, in [`IffTimetable::day_sets`].
     pub days: DaySetId,
     /// Stops and passing points in order.
@@ -335,6 +338,7 @@ struct Pending {
     calls: Vec<Call>,
     /// Index in `calls` of each stop (passing points excluded).
     stops: Vec<usize>,
+    line: Option<String>,
     numbers: Vec<(u32, StopSpan)>,
     modes: Vec<(String, StopSpan)>,
     tracks_set: bool,
@@ -368,6 +372,7 @@ impl Pending {
         Some(Service {
             id: self.id,
             company: self.company,
+            line: self.line,
             days: footnotes.days(self.id, self.footnote),
             calls: self.calls,
             stops: self.stops,
@@ -404,6 +409,8 @@ fn parse_services(data: &[u8], footnotes: &mut Footnotes) -> Vec<Service> {
             b'%' if f.len() >= 5 => match (num(f[0]), num(f[1]), num(f[3]), num(f[4])) {
                 (Some(c), Some(n), Some(a), Some(b)) => {
                     p.company = c;
+                    let line = f.get(5).map(|line| text(line));
+                    p.line = p.line.take().or(line.filter(|line| !line.is_empty()));
                     p.numbers.push((n, StopSpan { first: a, last: b }));
                     true
                 }
@@ -591,6 +598,7 @@ mod tests {
         assert_eq!(last.arrival, Some(12 * 3600 + 32 * 60));
         assert_eq!(last.arrival_track.as_deref(), Some("4b"));
         assert_eq!(last.departure_track, None);
+        assert_eq!(s.line.as_deref(), Some("IC27"));
         assert_eq!(s.train_numbers, [(2744, StopSpan { first: 1, last: 3 })]);
         assert_eq!(
             s.modes,

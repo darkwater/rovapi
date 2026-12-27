@@ -83,6 +83,16 @@ fn write_realtime(out: &mut Text, realtime: &RealtimeState) {
             stats.train_positions,
         ),
         (
+            "estimates_live",
+            "Positions estimated from live times.",
+            stats.estimates[0],
+        ),
+        (
+            "estimates_timetable",
+            "Positions estimated from the timetable alone.",
+            stats.estimates[1],
+        ),
+        (
             "train_departures",
             "InfoPlus departures held, per train number and station.",
             stats.train_departures,

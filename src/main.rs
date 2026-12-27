@@ -305,12 +305,18 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             std::fs::create_dir_all(parent)?;
         }
         let successors = config.data_directory.join("state").join("successors.json");
+        let lines = config.data_directory.join("state").join("lines.json");
         realtime_tasks.push(tokio::spawn(rovapi::realtime::maintain(
             Arc::clone(&realtime),
             checkpoint,
             successors,
+            lines,
         )));
         realtime_tasks.push(tokio::spawn(rovapi::realtime::shapes::provide(
+            state.clone(),
+            Arc::clone(&realtime),
+        )));
+        realtime_tasks.push(tokio::spawn(rovapi::estimation::run(
             state.clone(),
             Arc::clone(&realtime),
         )));

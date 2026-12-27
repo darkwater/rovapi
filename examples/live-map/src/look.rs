@@ -2,7 +2,7 @@
 //! the short description shown when pointing at it.
 
 use eframe::egui::{Color32, RichText, Ui};
-use rovapi_models::{LivePosition, Mode};
+use rovapi_models::{EstimateBasis, LivePosition, Mode};
 
 use crate::times;
 
@@ -90,33 +90,58 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
-/// What riders would call the vehicle: "Bus 12", "Intercity 583".
+/// What riders would call the vehicle: "Bus 12", "Train RS7", "Intercity".
 pub fn title(vehicle: &LivePosition) -> String {
-    let number = vehicle.id.number();
     match (vehicle.mode, vehicle.line.as_deref()) {
-        // Train "lines" are the service, such as Intercity; add the number.
-        (Some(Mode::Rail), Some(service)) => format!("{service} {number}"),
-        (Some(Mode::Rail), None) => format!("Train {number}"),
+        // Trains without a line number are named by their service.
+        (Some(Mode::Rail), Some(service)) if !service.contains(|c: char| c.is_ascii_digit()) => {
+            service.to_owned()
+        }
         (Some(mode), Some(line)) => format!("{} {line}", mode_name(mode)),
         (Some(mode), None) => mode_name(mode).to_owned(),
         (None, _) => "Not on a scheduled trip".to_owned(),
     }
 }
 
-/// The number painted on the vehicle, worth showing: none for trains,
-/// whose IDs carry the train number instead (part of their title).
-pub fn vehicle_number<N>(mode: Option<Mode>, number: N) -> Option<N> {
-    (mode != Some(Mode::Rail)).then_some(number)
+/// Whether only the trip is known, not the vehicle on it: its ID has no
+/// number then.
+fn known_by_trip(vehicle: &LivePosition) -> bool {
+    vehicle.id.as_str().starts_with("trip:")
+}
+
+/// The vehicle by its number: the one painted on it, or for trains the train
+/// number.
+fn number(vehicle: &LivePosition) -> Option<String> {
+    let what = match vehicle.mode {
+        Some(Mode::Rail) => "train",
+        _ => "vehicle",
+    };
+    (!known_by_trip(vehicle)).then(|| format!("{what} {}", vehicle.id.number()))
 }
 
 /// A few lines about the vehicle, for a tooltip.
 pub fn describe(ui: &mut Ui, vehicle: &LivePosition) {
-    let operator = vehicle.id.operator().unwrap_or("");
     ui.label(RichText::new(title(vehicle)).strong());
-    match vehicle_number(vehicle.mode, vehicle.id.number()) {
-        Some(number) => ui.label(format!("{operator} · vehicle {number}")),
-        None => ui.label(operator),
-    };
+    // Off their scheduled trip, vehicles are known by their operator's code.
+    let operator = vehicle
+        .operator
+        .as_deref()
+        .or_else(|| vehicle.id.operator().filter(|_| vehicle.mode.is_none()));
+    let about: Vec<String> = operator
+        .map(ToOwned::to_owned)
+        .into_iter()
+        .chain(number(vehicle))
+        .collect();
+    if !about.is_empty() {
+        ui.label(about.join(" · "));
+    }
+    if let Some(estimated) = &vehicle.estimated {
+        ui.label(match estimated.basis {
+            EstimateBasis::Live => "Estimated from live times",
+            EstimateBasis::Timetable => "Estimated from the timetable",
+        });
+        return;
+    }
     ui.label(format!("Reported {}", times::ago(vehicle.observed_at)));
 }
 
@@ -136,8 +161,10 @@ mod tests {
             mode: Some(Mode::Bus),
             line: Some("12".to_owned()),
             color: None,
+            operator: None,
             trail: Vec::new(),
             via: Vec::new(),
+            estimated: None,
         }
     }
 
@@ -164,14 +191,18 @@ mod tests {
     }
 
     #[test]
-    fn trains_are_titled_by_service_and_number() {
+    fn trains_are_titled_by_line_or_service() {
         let mut vehicle = bus();
         assert_eq!(title(&vehicle), "Bus 12");
-        assert_eq!(vehicle_number(vehicle.mode, 7), Some(7));
-        vehicle.id = VehicleId::from("NS:583".to_owned());
+        assert_eq!(number(&vehicle).as_deref(), Some("vehicle 1"));
+        vehicle.id = VehicleId::from("train:583".to_owned());
         vehicle.mode = Some(Mode::Rail);
         vehicle.line = Some("Intercity".to_owned());
-        assert_eq!(title(&vehicle), "Intercity 583");
-        assert_eq!(vehicle_number(vehicle.mode, 7), None);
+        assert_eq!(title(&vehicle), "Intercity");
+        vehicle.line = Some("RS7".to_owned());
+        assert_eq!(title(&vehicle), "Train RS7");
+        assert_eq!(number(&vehicle).as_deref(), Some("train 583"));
+        vehicle.id = VehicleId::from("trip:IFF:13186".to_owned());
+        assert_eq!(number(&vehicle), None);
     }
 }

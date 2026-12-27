@@ -142,6 +142,11 @@ pub(super) struct RouteRow {
     pub route_type: u16,
     pub route_color: Option<String>,
     pub route_text_color: Option<String>,
+    /// Our extension: 1 when it only runs when booked.
+    pub on_demand: u8,
+    /// Our extension: whether its vehicles are supposed to report live data;
+    /// empty when not known.
+    pub monitored: Option<u8>,
 }
 
 impl Row for RouteRow {

@@ -215,7 +215,9 @@ fn trains_keep_their_numbers_stops_and_route_lines() {
     assert_eq!(trip["trip_headsign"], "Amsterdam Centraal");
     assert_eq!(trip["trip_short_name"], "2744");
     assert_eq!(trip["trip_long_name"], "Intercity");
-    assert_eq!(trip["route_id"], "IFF:NS:IC:2700");
+    assert_eq!(trip["route_id"], "IFF:NS:IC:IC27");
+    let route = feed.rows("routes.txt", "route_id", "IFF:NS:IC:IC27")[0];
+    assert_eq!(route["route_short_name"], "IC27");
     assert!(trip["shape_id"].starts_with("rail:"));
 
     // The passing point at Utrecht Zuilen is left out.

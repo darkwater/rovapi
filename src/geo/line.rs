@@ -65,6 +65,21 @@ impl Line {
         (vertices.len() > 1).then_some(Self { plane, vertices })
     }
 
+    /// A line through points at known distances along it, in order.
+    pub fn measured(points: &[(LatLon, f64)]) -> Option<Self> {
+        let plane = Plane::at(points.first()?.0);
+        let projected: Vec<Xy> = points.iter().map(|&(at, _)| plane.project(at)).collect();
+        let needed = needed(&projected, TOLERANCE_METRES);
+        let mut vertices: Vec<Vertex> = Vec::new();
+        for ((at, &(_, along)), needed) in projected.into_iter().zip(points).zip(needed) {
+            if needed && vertices.last().is_none_or(|last| last.along < along) {
+                vertices.push(Vertex { at, along });
+            }
+        }
+        vertices.shrink_to_fit();
+        (vertices.len() > 1).then_some(Self { plane, vertices })
+    }
+
     pub fn vertex_count(&self) -> usize {
         self.vertices.len()
     }

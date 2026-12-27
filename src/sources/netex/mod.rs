@@ -97,6 +97,10 @@ pub struct Line {
     pub colour: Option<String>,
     /// Hex `RRGGBB`.
     pub text_colour: Option<String>,
+    /// Whether it only runs when booked.
+    pub on_demand: bool,
+    /// Whether its vehicles are supposed to report live data.
+    pub monitored: Option<bool>,
     /// The id of the line's brand, if it has one.
     pub brand: Option<String>,
     /// Whether the line is accessible with a wheelchair, where it says.

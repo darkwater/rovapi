@@ -5,8 +5,8 @@ use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{self, Color32, RichText};
 use rovapi_models::{
-    CallStatus, Date, LivePosition, StopCall, TripDetails, TripId, TripShape, Vehicle,
-    VehicleActivity, VehicleDay, VehicleDayTrip, VehicleId,
+    CallStatus, Date, EstimateBasis, Estimated, LivePosition, Mode, StopCall, TripDetails, TripId,
+    TripShape, Vehicle, VehicleActivity, VehicleDay, VehicleDayTrip, VehicleId,
 };
 
 use crate::{
@@ -199,6 +199,10 @@ impl Selection {
                     );
                     ui.add(egui::Label::new(name).truncate());
                 }
+                if let Some(estimated) = &vehicle.estimated {
+                    ui.add_space(6.0);
+                    estimate_note(ui, estimated);
+                }
                 ui.add_space(6.0);
                 rows(ui, &vehicle);
             }
@@ -383,37 +387,78 @@ fn call_time(call: &StopCall) -> Option<(i64, Option<i64>)> {
     Some((i64::from(planned), call.expected_delay_seconds()))
 }
 
+/// Says that the vehicle's position is estimated, from what, and how much
+/// that is worth.
+fn estimate_note(ui: &mut egui::Ui, estimated: &Estimated) {
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, ui.visuals().weak_text_color()))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Estimated position").strong());
+            ui.add(egui::Label::new(estimate_reason(estimated)).wrap());
+        });
+}
+
+fn estimate_reason(estimated: &Estimated) -> &'static str {
+    match (estimated.basis, estimated.monitored) {
+        (EstimateBasis::Live, _) => {
+            "This vehicle does not share where it is. It is placed between stops by its live times."
+        }
+        (EstimateBasis::Timetable, Some(true)) => {
+            "This trip should be reporting, but is not. It is placed by the timetable, and may not \
+             be running at all."
+        }
+        (EstimateBasis::Timetable, Some(false)) => {
+            "This line has no live data. It is placed by the timetable."
+        }
+        (EstimateBasis::Timetable, None) => {
+            "There is no live data for this trip. It is placed by the timetable."
+        }
+    }
+}
+
 fn rows(ui: &mut egui::Ui, vehicle: &Vehicle) {
     let mut rows = Vec::new();
     let mut row = |label: &'static str, value: String| rows.push((label, value));
     row("Delay", times::delay_words(vehicle.delay_seconds));
     row("Status", activity(vehicle.activity).to_owned());
-    let reported = times::ago(vehicle.observed_at);
     row(
         "Last report",
-        if vehicle.stale {
-            format!("{reported} (position may be outdated)")
-        } else {
-            reported
+        match &vehicle.estimated {
+            Some(estimated) => estimated
+                .reported_at
+                .map_or("none for this trip".to_owned(), times::ago),
+            None if vehicle.stale => format!(
+                "{} (position may be outdated)",
+                times::ago(vehicle.observed_at)
+            ),
+            None => times::ago(vehicle.observed_at),
         },
     );
     let trip = vehicle.trip.as_ref();
     let operator = trip
         .and_then(|trip| trip.route.as_ref())
         .and_then(|route| route.agency_id.as_ref())
-        .map_or(vehicle.operator.clone(), |agency| {
-            // Agencies are `OPERATOR:Brand`; the brand is what riders see.
-            agency
-                .as_str()
-                .rsplit_once(':')
-                .map_or(agency.to_string(), |(_, brand)| brand.to_owned())
-        });
-    row("Operator", operator);
+        .map_or(vehicle.operator.as_str(), |agency| agency.brand());
+    if !operator.is_empty() {
+        row("Operator", operator.to_owned());
+    }
     let mode = trip
         .and_then(|trip| trip.route.as_ref())
         .map(|route| route.mode);
-    if let Some(number) = look::vehicle_number(mode, vehicle.number) {
-        row("Vehicle", number.to_string());
+    // What a train is, such as a Stoptrein, is the name of its trip.
+    let service = trip
+        .and_then(|trip| trip.trip.as_ref()?.long_name.clone())
+        .filter(|_| mode == Some(Mode::Rail));
+    let number = vehicle.number.map(|number| number.to_string());
+    let known: Vec<String> = service.into_iter().chain(number).collect();
+    if !known.is_empty() {
+        let label = match mode {
+            Some(Mode::Rail) => "Train",
+            _ => "Vehicle",
+        };
+        row(label, known.join(" "));
     }
     let labels = rows.iter().map(|(label, _)| RichText::new(*label).weak());
     let columns = Columns::new(12.0, [Columns::<1>::widest(ui, labels)]);

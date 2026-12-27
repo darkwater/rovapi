@@ -167,9 +167,18 @@ id_type!(StopId, "stop");
 id_type!(TripId, "trip");
 id_type!(VehicleId, "vehicle (`{operator}:{number}`)");
 
+impl AgencyId {
+    /// The name riders know: agencies are `OPERATOR:Brand`, or the operator
+    /// alone.
+    pub fn brand(&self) -> &str {
+        self.0.rsplit_once(':').map_or(&self.0, |(_, brand)| brand)
+    }
+}
+
 impl VehicleId {
     /// The operator code, such as `GVB` in `GVB:2090`: everything before
-    /// the last colon, as the server splits it. `None` without a colon.
+    /// the last colon, as the server splits it. `None` without a colon. For
+    /// trains it is `train`.
     pub fn operator(&self) -> Option<&str> {
         self.0.rsplit_once(':').map(|(operator, _)| operator)
     }
@@ -707,8 +716,10 @@ pub struct VehicleTrip {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Vehicle {
     pub id: VehicleId,
+    /// The operator's code; empty when it is not known.
     pub operator: String,
-    pub number: u32,
+    /// Absent when only the trip is known, not the vehicle on it.
+    pub number: Option<u32>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     /// Heading of travel in degrees clockwise from north, from recent movement.
@@ -719,6 +730,10 @@ pub struct Vehicle {
     /// No report for a few minutes; the position may be outdated.
     pub stale: bool,
     pub trip: Option<VehicleTrip>,
+    /// Present when the vehicle does not report its position, and this is
+    /// where it probably is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<Estimated>,
 }
 
 impl Vehicle {
@@ -1050,13 +1065,17 @@ pub struct LivePosition {
     pub longitude: f64,
     /// Heading of travel in degrees clockwise from north, when known.
     pub bearing: Option<f64>,
-    /// When the vehicle reported this position.
+    /// When the vehicle reported this position, or was estimated to be here.
     pub observed_at: Timestamp,
     /// The mode of the route the vehicle runs on; trains are always `rail`.
     /// Absent when its run is not in the schedule.
     pub mode: Option<Mode>,
-    /// The route's public name, such as `12`, or `Intercity` for trains.
+    /// The route's public name, such as `12` or `RS7`; for trains without a
+    /// line number, what they are, such as `Intercity`.
     pub line: Option<String>,
+    /// Whose route it is, by the name riders know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
     /// The route's colour as hex RGB without `#`, when the operator has one.
     pub color: Option<String>,
     /// In snapshots, when asked for: where the vehicle has been, oldest first
@@ -1072,6 +1091,45 @@ pub struct LivePosition {
     /// trail then goes straight to the position itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<Waypoint>,
+    /// Present when the vehicle does not report its position, and this is
+    /// where it probably is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<Estimated>,
+}
+
+/// What an estimated position is based on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Estimated {
+    pub basis: EstimateBasis,
+    /// Whether the line's vehicles are supposed to report live data; absent
+    /// when not known. With the basis `timetable`: when true, this trip is
+    /// expected to report but has not, so it may not be running.
+    pub monitored: Option<bool>,
+    /// Seconds behind schedule, as last reported; negative when early.
+    pub delay_seconds: Option<i32>,
+    /// When something was last reported about the trip.
+    pub reported_at: Option<Timestamp>,
+    /// The stop it is at or left last, with when it leaves or left.
+    pub previous: Option<EstimatedCall>,
+    /// The next stop, with when it arrives.
+    pub next: Option<EstimatedCall>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateBasis {
+    /// Live times: the vehicle is known to run, only not where it is.
+    Live,
+    /// The timetable alone: nothing was reported about this trip.
+    Timetable,
+}
+
+/// A stop an estimated vehicle is between, with its expected time there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EstimatedCall {
+    pub stop_id: StopId,
+    pub name: String,
+    pub at: Timestamp,
 }
 
 #[cfg(test)]

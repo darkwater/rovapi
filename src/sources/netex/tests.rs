@@ -89,6 +89,8 @@ fn operators_lines_and_stops() {
             mode: Mode::Tram,
             colour: Some("77216F".into()),
             text_colour: Some("FFFFFF".into()),
+            on_demand: false,
+            monitored: Some(true),
             brand: Some("NL:GVB:Branding:Tram".into()),
             wheelchair_accessible: Some(true),
         }]

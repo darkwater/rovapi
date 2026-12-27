@@ -13,18 +13,23 @@ use std::{
 
 use jiff::{SignedDuration, Timestamp, civil::Date};
 
-use rovapi_models::{Bounds, LivePosition, TripProgress, VehicleId, Waypoint};
+use rovapi_models::{Bounds, EstimateBasis, LivePosition, TripProgress, VehicleId, Waypoint};
 
-use crate::geo::{LatLon, Line};
+use crate::{
+    geo::{LatLon, Line},
+    gtfs::service_day,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
 use super::{
     JourneyChange, JourneyKey, Kv6Event, Kv6Kind, Kv17Mutation, RealtimeTripId, RunKey, StopVisit,
     VehicleKey, VehicleRef,
+    estimates::Estimate,
     infoplus::{TrainDeparture, TrainPosition, TrainRun},
     kv8::{Kv8Pass, PassStatus},
     kv15::{Kv15Change, MessageKey, StopMessage},
+    lines::LineReports,
     path::{Path, PathSize, Point},
     progress::delay_seconds,
     successors::Successors,
@@ -57,7 +62,7 @@ const ROAD_JITTER_METRES: f64 = 50.0;
 /// and then, mostly around stations.
 const RAIL_JITTER_METRES: f64 = 200.0;
 /// Reported positions remembered per vehicle, at least.
-const HISTORY_POINTS: usize = 1024;
+pub(super) const HISTORY_POINTS: usize = 1024;
 /// Runs remembered per vehicle.
 const HISTORY_RUNS: usize = 256;
 /// Stop passages (and predictions) remembered per journey; far more than
@@ -309,6 +314,8 @@ impl JourneyStatus {
 pub struct VehicleStatus {
     pub journey: Option<RunKey>,
     pub position: Option<LatLon>,
+    /// When it last reported a position.
+    pub positioned_at: Option<Timestamp>,
     /// Heading in degrees clockwise from north, from the vehicle's movement.
     pub bearing: Option<f64>,
     pub punctuality: Option<i32>,
@@ -327,6 +334,8 @@ pub struct RealtimeStats {
     pub passages: usize,
     pub vehicles: usize,
     pub train_positions: usize,
+    /// Estimated positions, from live times and from the timetable alone.
+    pub estimates: [usize; 2],
     pub train_departures: usize,
     pub train_runs: usize,
     pub stop_messages: usize,
@@ -360,9 +369,9 @@ impl Default for RealtimeState {
 }
 
 #[derive(Default)]
-struct Inner {
-    journeys: HashMap<RunKey, JourneyStatus>,
-    vehicles: HashMap<VehicleKey, VehicleStatus>,
+pub(super) struct Inner {
+    pub(super) journeys: HashMap<RunKey, JourneyStatus>,
+    pub(super) vehicles: HashMap<VehicleKey, VehicleStatus>,
     sources: HashMap<String, SourceStatus>,
     messages: HashMap<MessageKey, StopMessage>,
     /// NS InfoPlus departures by (train or run number, date, station code).
@@ -370,12 +379,16 @@ struct Inner {
     /// NS InfoPlus runs by (train number, date).
     train_runs: HashMap<(u32, Date), TrainRun>,
     /// Latest position per train number.
-    train_positions: HashMap<u32, TrainPosition>,
+    pub(super) train_positions: HashMap<u32, TrainPosition>,
+    /// Where vehicles that do not report their position probably are.
+    pub(super) estimates: HashMap<VehicleId, Estimate>,
     /// Recent positions and runs per vehicle and train; kept after the
     /// vehicle itself is forgotten, until they age out.
-    history: HashMap<VehicleId, History>,
+    pub(super) history: HashMap<VehicleId, History>,
     /// The journey vehicles started after each journey, on earlier days.
     successors: Successors,
+    /// When each line last reported.
+    pub(super) lines: LineReports,
     /// The shapes of the runs being driven; `None` for those asked for that
     /// did not come (yet).
     shapes: HashMap<LiveRun, Option<Arc<Line>>>,
@@ -385,11 +398,12 @@ struct Inner {
 
 /// What is remembered about a vehicle across its trips, oldest first.
 #[derive(Debug, Default)]
-struct History {
+pub(super) struct History {
     /// Along the shapes of the trips it was on, where it followed them.
-    path: Path,
-    /// The run the vehicle was on at the last position.
-    path_run: Option<LiveRun>,
+    pub(super) path: Path,
+    /// The run the vehicle was on at the last position; `None` when that
+    /// was estimated.
+    pub(super) path_run: Option<LiveRun>,
     runs: VecDeque<RunSpan>,
 }
 
@@ -577,11 +591,11 @@ impl RealtimeState {
         Self::default()
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+    pub(super) fn read(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
         self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
+    pub(super) fn write(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
         self.inner.write().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -624,7 +638,7 @@ impl RealtimeState {
             .collect()
     }
 
-    fn publish(&self, changes: Vec<LiveChange>) {
+    pub(super) fn publish(&self, changes: Vec<LiveChange>) {
         if !changes.is_empty() {
             // Fails only when nobody is subscribed.
             let _ = self.live.send(changes.into());
@@ -647,6 +661,8 @@ impl RealtimeState {
                 vehicle_run(vehicle),
             ))
         });
+        let estimates = inner.estimates.values();
+        let estimates = estimates.map(|estimate| (estimate.live.clone(), None));
         let trains = inner.train_positions.values().map(|train| {
             (
                 train_position(train),
@@ -655,6 +671,8 @@ impl RealtimeState {
         });
         vehicles
             .chain(trains)
+            .filter(|(live, _)| !inner.estimates.contains_key(&live.id))
+            .chain(estimates)
             .filter_map(|(mut live, run)| {
                 let history = inner.history.get(&live.id);
                 if let Some(at) = history.and_then(History::place) {
@@ -701,6 +719,26 @@ impl RealtimeState {
         let successors: Successors =
             serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
         self.write().successors = successors;
+        Ok(())
+    }
+
+    /// Writes when each line last reported to `path`.
+    pub fn save_lines(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let lines = self.read().lines.clone();
+        crate::fs_util::write_json_atomic(path, &lines)
+    }
+
+    /// Restores what [`save_lines`](Self::save_lines) wrote; without it,
+    /// what the learned successors tell.
+    pub fn load_lines(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let lines = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                LineReports::from_successors(&self.read().successors)
+            }
+            Err(error) => return Err(error),
+        };
+        self.write().lines = lines;
         Ok(())
     }
 
@@ -776,9 +814,20 @@ impl RealtimeState {
                 }
                 let run = LiveRun::Train(number);
                 let at = live.observed_at;
-                if let Some(movement) =
+                if let Some(estimate) = inner.estimates.get(&live.id)
+                    && estimate.live.observed_at.duration_since(at) >= STALE_AFTER
+                {
+                    // An old position sent again: the estimate stands.
+                    continue;
+                }
+                let estimated = inner.estimates.remove(&live.id);
+                let before = before.filter(|_| estimated.is_none());
+                if let Some(mut movement) =
                     inner.track(live.id.clone(), run.clone(), at, before, Some(after))
                 {
+                    if let Some(estimate) = estimated {
+                        movement.previous = Some(estimate.position());
+                    }
                     changes.push(movement.publish(live, Some(run)));
                 }
             }
@@ -831,7 +880,15 @@ impl RealtimeState {
                 .entry(key)
                 .or_insert_with(|| JourneyStatus::new(pass.updated_at));
             journey.observed_at = journey.observed_at.max(pass.updated_at);
+            let driven = matches!(
+                pass.status,
+                PassStatus::Driving | PassStatus::Arrived | PassStatus::Passed
+            )
+            .then(|| pass.journey.clone());
             journey.apply_prediction(pass);
+            if let Some(journey) = driven {
+                inner.lines.record(&journey);
+            }
         }
     }
 
@@ -980,6 +1037,15 @@ impl RealtimeState {
             passages: inner.journeys.values().map(|j| j.passages.len()).sum(),
             vehicles: inner.vehicles.len(),
             train_positions: inner.train_positions.len(),
+            estimates: [EstimateBasis::Live, EstimateBasis::Timetable].map(|basis| {
+                let estimates = inner.estimates.values();
+                estimates
+                    .filter(|estimate| {
+                        let estimated = estimate.live.estimated.as_ref();
+                        estimated.is_some_and(|estimated| estimated.basis == basis)
+                    })
+                    .count()
+            }),
             train_departures: inner.train_departures.len(),
             train_runs: inner.train_runs.len(),
             stop_messages: inner.messages.len(),
@@ -1013,8 +1079,11 @@ impl RealtimeState {
         };
         inner.vehicles.retain(|key, vehicle| {
             let keep = now.duration_since(vehicle.observed_at) < FORGET_VEHICLE_AFTER;
-            if !keep && let Some(last) = vehicle.position {
-                let id = key.id();
+            let id = key.id();
+            if !keep
+                && let Some(last) = vehicle.position
+                && !inner.estimates.contains_key(&id)
+            {
                 let last = place(&id, last);
                 forgotten.push(LiveChange::Forgotten { id, last });
             }
@@ -1036,8 +1105,8 @@ impl RealtimeState {
             .retain(|_, run| now.duration_since(run.timestamp) < FORGET_CHANGED_JOURNEY_AFTER);
         inner.train_positions.retain(|_, train| {
             let keep = now.duration_since(train.timestamp) < FORGET_VEHICLE_AFTER;
-            if !keep {
-                let id = VehicleRef::Train(train.train_number).id();
+            let id = VehicleRef::Train(train.train_number).id();
+            if !keep && !inner.estimates.contains_key(&id) {
                 let last = place(&id, train.position);
                 forgotten.push(LiveChange::Forgotten { id, last });
             }
@@ -1052,6 +1121,9 @@ impl RealtimeState {
         let oldest = now - HISTORY_AGE;
         inner.history.retain(|_, history| history.prune(oldest));
         inner.successors.prune(now);
+        inner
+            .lines
+            .prune(service_day::local_date(now, &crate::dutch_time::zone()));
         inner.prune_shapes();
         // Predictions are for what is still to come; drop them from journeys
         // that went quiet.
@@ -1077,8 +1149,10 @@ fn vehicle_position(key: &VehicleKey, vehicle: &VehicleStatus, position: LatLon)
         mode: None,
         line: None,
         color: None,
+        operator: None,
         trail: Vec::new(),
         via: Vec::new(),
+        estimated: None,
     }
 }
 
@@ -1100,8 +1174,10 @@ fn train_position(train: &TrainPosition) -> LivePosition {
         mode: None,
         line: None,
         color: None,
+        operator: None,
         trail: Vec::new(),
         via: Vec::new(),
+        estimated: None,
     }
 }
 
@@ -1123,6 +1199,7 @@ impl Inner {
                 .increment();
         };
 
+        self.lines.record(&event.journey);
         let journey = self
             .journeys
             .entry(key.clone())
@@ -1180,6 +1257,7 @@ impl Inner {
             .or_insert_with(|| VehicleStatus {
                 journey: None,
                 position: None,
+                positioned_at: None,
                 bearing: None,
                 punctuality: None,
                 last_kind: event.kind,
@@ -1200,6 +1278,7 @@ impl Inner {
         vehicle.punctuality = punctuality;
         vehicle.journey = (event.kind != Kv6Kind::End).then_some(key);
         if let Some(position) = event.position {
+            vehicle.positioned_at = Some(event.timestamp);
             if let Some(previous) = vehicle.position
                 && previous.distance(position) >= MIN_HEADING_DISTANCE_METRES
             {
@@ -1217,7 +1296,21 @@ impl Inner {
         let run = vehicle_run(vehicle);
         // Every report names its run, the last one (END) included.
         let ran = LiveRun::Journey(event.journey.clone());
-        let movement = self.track(vehicle_key.id(), ran, event.timestamp, before, after)?;
+        let id = vehicle_key.id();
+        let estimated = event.position.and_then(|_| self.estimates.remove(&id));
+        if self.estimates.contains_key(&id) {
+            // The position is an old one: the estimate stands.
+            self.history
+                .entry(id)
+                .or_default()
+                .note_run(ran, event.timestamp);
+            return None;
+        }
+        let before = before.filter(|_| estimated.is_none());
+        let mut movement = self.track(id, ran, event.timestamp, before, after)?;
+        if let Some(estimate) = estimated {
+            movement.previous = Some(estimate.position());
+        }
         Some(movement.publish(live?, run))
     }
 

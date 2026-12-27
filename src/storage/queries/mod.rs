@@ -11,6 +11,7 @@ mod lines;
 mod paging;
 mod routes;
 mod rows;
+mod running;
 mod stops;
 mod trips;
 
@@ -26,6 +27,7 @@ pub use paging::{
     DepartureCursor, RouteTripsCursor, decode_departure_cursor, decode_route_trips_cursor,
 };
 pub use routes::RouteTripsFilter;
+pub use running::{RunningCall, RunningTrip};
 pub use trips::{DayTrip, ScheduledRun, TrainPart, TrainParts};
 
 /// A referenced entity that does not exist.

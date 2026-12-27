@@ -94,7 +94,11 @@ CREATE TABLE routes (
     route_type  INTEGER NOT NULL,
     url         TEXT,
     color       TEXT,
-    text_color  TEXT
+    text_color  TEXT,
+    -- Whether it only runs when booked.
+    on_demand   INTEGER NOT NULL,
+    -- Whether its vehicles are supposed to report live data, if known.
+    monitored   INTEGER
 ) STRICT;
 
 CREATE TABLE services (

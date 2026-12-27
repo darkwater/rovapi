@@ -295,6 +295,7 @@ fn with_routes(positions: Vec<Located>, routes: &HashMap<LiveRun, LiveRoute>) ->
                     position.mode = Some(route.mode);
                     position.line.clone_from(&route.line);
                     position.color.clone_from(&route.color);
+                    position.operator.clone_from(&route.operator);
                 }
                 None if matches!(run, Some(LiveRun::Train(_))) => position.mode = Some(Mode::Rail),
                 None => {}
@@ -309,6 +310,7 @@ struct LiveRoute {
     mode: Mode,
     line: Option<String>,
     color: Option<String>,
+    operator: Option<String>,
 }
 
 impl From<RouteSummary> for LiveRoute {
@@ -317,6 +319,7 @@ impl From<RouteSummary> for LiveRoute {
             mode: route.mode,
             line: route.short_name,
             color: route.color,
+            operator: route.agency_id.map(|agency| agency.brand().to_owned()),
         }
     }
 }
@@ -481,8 +484,10 @@ mod tests {
                 mode: None,
                 line: None,
                 color: None,
+                operator: None,
                 trail: Vec::new(),
                 via: Vec::new(),
+                estimated: None,
             }),
             run: None,
         }

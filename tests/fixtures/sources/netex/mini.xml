@@ -79,6 +79,8 @@
                             <PublicCode>19</PublicCode>
                             <OperatorRef ref="NL:GVB:Operator:GVB" version="1"/>
                             <BrandingRef ref="NL:GVB:Branding:Tram" version="1"/>
+                            <TypeOfServiceRef ref="BISON:TypeOfService:Standaard" version="any"/>
+                            <Monitored>true</Monitored>
                             <Presentation>
                                 <Colour>77216f</Colour>
                                 <TextColour>FFFFFF</TextColour>

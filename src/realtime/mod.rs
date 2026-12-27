@@ -7,12 +7,14 @@
 //! service date equal to the BISON operating day.
 
 pub mod bison;
+pub mod estimates;
 pub mod ids;
 pub mod infoplus;
 pub mod kv15;
 pub mod kv17;
 pub mod kv6;
 pub mod kv8;
+pub mod lines;
 mod path;
 pub mod progress;
 pub mod shapes;
@@ -102,20 +104,25 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Restores the checkpoint and the learned successors, then every minute
+/// Restores the checkpoint and what was learned, then every minute
 /// forgets stale state and saves the state that is only sent when it
-/// changes (KV15 messages, KV17 changes); the successors, which grow
-/// slowly and are larger, every fifteen minutes.
+/// changes (KV15 messages, KV17 changes); what was learned (successors and
+/// which lines report), which grows slowly and is larger, every fifteen
+/// minutes.
 pub async fn maintain(
     state: Arc<RealtimeState>,
     checkpoint: std::path::PathBuf,
     successors: std::path::PathBuf,
+    lines: std::path::PathBuf,
 ) {
     if let Err(error) = state.load_checkpoint(&checkpoint, Timestamp::now()) {
         tracing::warn!(%error, "could not restore the realtime checkpoint");
     }
     if let Err(error) = state.load_successors(&successors) {
         tracing::warn!(%error, "could not restore the learned successors");
+    }
+    if let Err(error) = state.load_lines(&lines) {
+        tracing::warn!(%error, "could not restore which lines report");
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.tick().await;
@@ -127,10 +134,13 @@ pub async fn maintain(
         if let Err(error) = state.save_checkpoint(&checkpoint) {
             tracing::warn!(%error, "could not save the realtime checkpoint");
         }
-        if minutes.is_multiple_of(15)
-            && let Err(error) = state.save_successors(&successors)
-        {
-            tracing::warn!(%error, "could not save the learned successors");
+        if minutes.is_multiple_of(15) {
+            if let Err(error) = state.save_successors(&successors) {
+                tracing::warn!(%error, "could not save the learned successors");
+            }
+            if let Err(error) = state.save_lines(&lines) {
+                tracing::warn!(%error, "could not save which lines report");
+            }
         }
     }
 }

@@ -1,11 +1,15 @@
 //! Live vehicles and trains, with the trips they are on.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{Json, extract::State};
 use jiff::{Timestamp, civil::Date};
 use rovapi_models::{
-    RealtimeSource, RealtimeStatus, RectQuery, Vehicle, VehicleActivity, VehicleTrip,
+    EstimatedCall, RealtimeSource, RealtimeStatus, RectQuery, Vehicle, VehicleActivity, VehicleId,
+    VehicleTrip,
 };
 
 use super::{PathParam, QueryParams, bounds, path, query, run};
@@ -15,12 +19,12 @@ use crate::{
     gtfs::service_day,
     realtime::{
         Kv6Kind, RealtimeTripId, VehicleKey, VehicleRef,
-        ids::TRAIN_OPERATOR,
+        estimates::{Estimate, TRIP_VEHICLE_PREFIX},
         infoplus::TrainPosition,
         progress::delay_seconds,
         state::{LiveRun, RealtimeState, STALE_AFTER, VehicleStatus},
     },
-    storage::ScheduledRun,
+    storage::{DayTrip, ScheduledRun},
 };
 
 /// The realtime state, or the error for a server running without it.
@@ -65,6 +69,13 @@ pub(crate) async fn in_rect(
     trains.truncate(params.limit.saturating_sub(vehicles.len()));
     let mut described = describe(&state, vehicles).await?;
     described.extend(describe_trains(&state, trains).await?);
+    let mut estimates = realtime.estimates_in(&bounds);
+    // They replace positions reported long ago.
+    let estimated: HashSet<_> = estimates.iter().map(|e| e.live.id.clone()).collect();
+    described.retain(|vehicle| !estimated.contains(&vehicle.id));
+    estimates.sort_by(|left, right| left.live.id.as_str().cmp(right.live.id.as_str()));
+    estimates.truncate(params.limit.saturating_sub(described.len()));
+    described.extend(describe_estimates(&state, estimates).await?);
     Ok(Json(described))
 }
 
@@ -73,6 +84,13 @@ pub(crate) async fn details(
     id: PathParam,
 ) -> Result<Json<Vehicle>, ApiError> {
     let id = path(id)?;
+    if let Some(estimate) = realtime(&state)?.estimate(&VehicleId::from(id.clone())) {
+        return describe_estimates(&state, vec![estimate])
+            .await?
+            .pop()
+            .map(Json)
+            .ok_or_else(|| ApiError::not_found("vehicle is not on its way any more"));
+    }
     let key = match vehicle_ref(&id)? {
         VehicleRef::Train(number) => {
             let train = realtime(&state)?
@@ -177,10 +195,11 @@ async fn describe_trains(
                 });
             let moving = train.speed_kmh.is_some_and(|speed| speed > 2.0);
             let realtime_id = RealtimeTripId::Train(train.train_number).to_string();
+            let trip = Some(vehicle_trip(realtime_id, service_date, scheduled));
             Vehicle {
                 id: VehicleRef::Train(train.train_number).id(),
-                operator: TRAIN_OPERATOR.to_owned(),
-                number: train.train_number,
+                operator: trip.as_ref().map(train_operator).unwrap_or_default(),
+                number: Some(train.train_number),
                 latitude: Some(train.position.lat),
                 longitude: Some(train.position.lon),
                 bearing: train.heading,
@@ -192,8 +211,83 @@ async fn describe_trains(
                 },
                 observed_at: train.timestamp,
                 stale: now.duration_since(train.timestamp) > STALE_AFTER,
-                trip: Some(vehicle_trip(realtime_id, service_date, scheduled)),
+                trip,
+                estimated: None,
             }
+        })
+        .collect())
+}
+
+/// The code of the operator of a train, by its scheduled trip.
+fn train_operator(trip: &VehicleTrip) -> String {
+    let agency = trip
+        .route
+        .as_ref()
+        .and_then(|route| route.agency_id.as_ref());
+    agency.map_or_else(String::new, |agency| agency.brand().to_owned())
+}
+
+/// Joins estimated vehicles with their trips.
+async fn describe_estimates(
+    state: &AppState,
+    estimates: Vec<Estimate>,
+) -> Result<Vec<Vehicle>, ApiError> {
+    if estimates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trips: Vec<(String, Date)> = estimates
+        .iter()
+        .map(|estimate| (estimate.trip_id.clone(), estimate.service_date))
+        .collect();
+    let trips = run(state, move |store, _| store.day_trips(&trips)).await?;
+    let mut trips: HashMap<(String, Date), DayTrip> = trips
+        .into_iter()
+        .map(|trip| ((trip.trip.id.to_string(), trip.service_date), trip))
+        .collect();
+    let now = Timestamp::now();
+    Ok(estimates
+        .into_iter()
+        .filter_map(|estimate| {
+            let live = estimate.live;
+            let estimated = live.estimated?;
+            let waiting = |call: &EstimatedCall| call.at > now;
+            let vehicle = VehicleRef::parse(live.id.as_str())
+                .filter(|_| !live.id.as_str().starts_with(TRIP_VEHICLE_PREFIX));
+            let trip = trips
+                .remove(&(estimate.trip_id, estimate.service_date))
+                .map(|day| VehicleTrip {
+                    realtime_id: day.trip.realtime_id.clone().unwrap_or_default(),
+                    service_date: day.service_date,
+                    trip: Some(day.trip),
+                    route: Some(day.route),
+                    destination: day.destination,
+                });
+            let (operator, number) = match vehicle {
+                Some(VehicleRef::Train(number)) => (
+                    trip.as_ref().map(train_operator).unwrap_or_default(),
+                    Some(number),
+                ),
+                Some(VehicleRef::Bison(key)) => (key.data_owner, Some(key.number)),
+                None => (String::new(), None),
+            };
+            Some(Vehicle {
+                id: live.id,
+                operator,
+                number,
+                latitude: Some(live.latitude),
+                longitude: Some(live.longitude),
+                bearing: live.bearing,
+                delay_seconds: estimated.delay_seconds,
+                activity: if estimated.previous.as_ref().is_some_and(waiting) {
+                    VehicleActivity::AtStop
+                } else {
+                    VehicleActivity::InTransit
+                },
+                observed_at: live.observed_at,
+                stale: false,
+                trip,
+                estimated: Some(estimated),
+            })
         })
         .collect())
 }
@@ -244,7 +338,7 @@ async fn describe(
             Vehicle {
                 id: key.id(),
                 operator: key.data_owner,
-                number: key.number,
+                number: Some(key.number),
                 latitude: vehicle.position.map(|position| position.lat),
                 longitude: vehicle.position.map(|position| position.lon),
                 bearing: vehicle.bearing,
@@ -253,6 +347,7 @@ async fn describe(
                 observed_at: vehicle.observed_at,
                 stale: now.duration_since(vehicle.observed_at) > STALE_AFTER,
                 trip,
+                estimated: None,
             }
         })
         .collect())
