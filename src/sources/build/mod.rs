@@ -652,7 +652,7 @@ fn pack(directory: &Path, names: &[&str], output: &Path) -> Result<(), BuildErro
 
 /// Bumped whenever the converter's output changes, so installed schedules
 /// are rebuilt even when the sources have not changed.
-pub const CONVERTER_VERSION: u32 = 6;
+pub const CONVERTER_VERSION: u32 = 7;
 
 fn netex_route_type(mode: super::netex::Mode) -> u16 {
     use super::netex::Mode;

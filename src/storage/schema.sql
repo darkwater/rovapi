@@ -83,6 +83,7 @@ CREATE TABLE stop_codes (
     stop_id         INTEGER NOT NULL REFERENCES stops(id),
     PRIMARY KEY (data_owner, user_stop_code, stop_id)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX stop_codes_by_stop ON stop_codes(stop_id, data_owner);
 
 CREATE TABLE routes (
     id          INTEGER PRIMARY KEY,
