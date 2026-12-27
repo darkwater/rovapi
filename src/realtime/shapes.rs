@@ -2,7 +2,8 @@
 //! so that their trails can follow them.
 //!
 //! A shape is read from the schedule once, when the first vehicle starts on
-//! a trip with it; usually at the first stop, before it drives.
+//! a trip with it; usually at the first stop, before it drives. When another
+//! schedule is activated, those in use are read again from that.
 
 use std::{
     collections::HashMap,
@@ -37,36 +38,45 @@ pub async fn provide(state: AppState, realtime: Arc<RealtimeState>) {
     let mut loaded = Loaded::default();
     let mut runs = Vec::new();
     while wanted.recv_many(&mut runs, BATCH).await > 0 {
-        let batch = std::mem::take(&mut runs);
+        let mut batch = std::mem::take(&mut runs);
         // Without a schedule, the state asks again in a while.
         let Ok(schedule) = state.schedule() else {
             continue;
         };
-        match loaded.load(&schedule, batch).await {
-            Ok(shapes) => realtime.set_shapes(shapes),
-            Err(error) => tracing::warn!(%error, "could not load the shapes of live vehicles"),
+        if loaded.schedule != schedule.path() {
+            loaded = Loaded::from(&schedule);
+            batch.extend(realtime.runs_with_shapes());
+        }
+        for batch in batch.chunks(BATCH) {
+            match loaded.load(&schedule, batch).await {
+                Ok(shapes) => realtime.set_shapes(shapes),
+                Err(error) => tracing::warn!(%error, "could not load the shapes of live vehicles"),
+            }
         }
     }
 }
 
 impl Loaded {
+    fn from(schedule: &SqliteReader) -> Self {
+        Self {
+            schedule: schedule.path().to_owned(),
+            shapes: HashMap::new(),
+        }
+    }
+
     async fn load(
         &mut self,
         schedule: &SqliteReader,
-        runs: Vec<LiveRun>,
+        runs: &[LiveRun],
     ) -> Result<Vec<(LiveRun, Arc<Line>)>, StorageError> {
-        if self.schedule != schedule.path() {
-            schedule.path().clone_into(&mut self.schedule);
-            self.shapes.clear();
-        }
         self.shapes.retain(|_, shape| shape.strong_count() > 0);
 
         let running = service_day::dates_running_at(Timestamp::now(), schedule.timezone());
         let runs: Vec<_> = runs
-            .into_iter()
+            .iter()
             .map(|run| {
                 let keys = run.schedule_keys(running);
-                (run, keys)
+                (run.clone(), keys)
             })
             .collect();
         let keys: Vec<_> = runs.iter().flat_map(|(_, keys)| keys).cloned().collect();

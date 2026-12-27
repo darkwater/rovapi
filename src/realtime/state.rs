@@ -51,6 +51,11 @@ const ROAD_REACH_METRES: f64 = 20.0;
 /// The same for trains, whose shapes do not know which track they take
 /// through a station (measured: 95% are within 58 m).
 const RAIL_REACH_METRES: f64 = 75.0;
+/// How far a vehicle on the road may seem to go back along its shape.
+const ROAD_JITTER_METRES: f64 = 50.0;
+/// The same for trains, whose positions jump back up to some 200 metres now
+/// and then, mostly around stations.
+const RAIL_JITTER_METRES: f64 = 200.0;
 /// Reported positions remembered per vehicle, at least.
 const HISTORY_POINTS: usize = 1024;
 /// Runs remembered per vehicle.
@@ -83,6 +88,14 @@ impl LiveRun {
         match self {
             Self::Journey(_) => ROAD_REACH_METRES,
             Self::Train(_) => RAIL_REACH_METRES,
+        }
+    }
+
+    /// How far a vehicle on this run may seem to go back, in metres.
+    fn jitter(&self) -> f64 {
+        match self {
+            Self::Journey(_) => ROAD_JITTER_METRES,
+            Self::Train(_) => RAIL_JITTER_METRES,
         }
     }
 
@@ -445,7 +458,7 @@ impl History {
         }
         let previous = self.path.last().filter(|_| same_run);
         let followed = shape.zip(previous).and_then(|(shape, previous)| {
-            let stretch = shape.follow(previous.position(), position, reach)?;
+            let stretch = shape.follow(previous.position(), position, reach, run.jitter())?;
             Some((shape, previous, stretch))
         });
         let outcome = match (shape, previous, followed) {
@@ -483,6 +496,19 @@ impl History {
             .chain([end])
             .map(Point::waypoint)
             .collect()
+    }
+
+    /// Moves the vehicle onto the shape of the run it is on, which came
+    /// after its last position did. Returns whether that moved it.
+    fn settle(&mut self, run: &LiveRun, shape: &Line) -> bool {
+        let Some(place) = self.place() else {
+            return false;
+        };
+        let Some(along) = shape.nearest(place, run.reach()) else {
+            return false;
+        };
+        self.path.move_last(shape.position_at(along));
+        self.place() != Some(place)
     }
 
     /// The journey the vehicle was on before it started `run` at `at`,
@@ -573,10 +599,29 @@ impl RealtimeState {
         receiver
     }
 
-    /// Provides the shapes of runs, for vehicles' trails to follow.
+    /// Provides the shapes of runs, for vehicles' trails to follow, and
+    /// moves the vehicles already on them there.
     pub fn set_shapes(&self, shapes: impl IntoIterator<Item = (LiveRun, Arc<Line>)>) {
-        let shapes = shapes.into_iter().map(|(run, shape)| (run, Some(shape)));
-        self.write().shapes.extend(shapes);
+        let shapes: HashMap<LiveRun, Arc<Line>> = shapes.into_iter().collect();
+        let changes = {
+            let mut inner = self.write();
+            let changes = inner.settle(&shapes);
+            let shapes = shapes.into_iter().map(|(run, shape)| (run, Some(shape)));
+            inner.shapes.extend(shapes);
+            changes
+        };
+        self.publish(changes);
+    }
+
+    /// The runs shapes were provided for, to provide them anew from another
+    /// schedule.
+    pub fn runs_with_shapes(&self) -> Vec<LiveRun> {
+        let inner = self.read();
+        let shapes = inner.shapes.iter();
+        shapes
+            .filter(|(_, shape)| shape.is_some())
+            .map(|(run, _)| run.clone())
+            .collect()
     }
 
     fn publish(&self, changes: Vec<LiveChange>) {
@@ -1219,6 +1264,41 @@ impl Inner {
         })
     }
 
+    /// Moves vehicles onto the new shapes of the runs they are on; returns
+    /// the changes that makes.
+    fn settle(&mut self, shapes: &HashMap<LiveRun, Arc<Line>>) -> Vec<LiveChange> {
+        let vehicles = self.vehicles.iter().filter_map(|(key, vehicle)| {
+            let live = vehicle_position(key, vehicle, vehicle.position?);
+            Some((live, vehicle_run(vehicle)?))
+        });
+        let trains = self
+            .train_positions
+            .values()
+            .map(|train| (train_position(train), LiveRun::Train(train.train_number)));
+        let mut changes = Vec::new();
+        for (live, run) in vehicles.chain(trains) {
+            let Some(shape) = shapes.get(&run) else {
+                continue;
+            };
+            let Some(history) = self.history.get_mut(&live.id) else {
+                continue;
+            };
+            let previous = history.place();
+            if history.path_run.as_ref() == Some(&run)
+                && history.settle(&run, shape)
+                && let Some(position) = history.place()
+            {
+                let movement = Movement {
+                    previous,
+                    position,
+                    via: Vec::new(),
+                };
+                changes.push(movement.publish(live, Some(run)));
+            }
+        }
+        changes
+    }
+
     /// Lets go of the shapes of runs no vehicle is on any more, and of the
     /// runs without one, to ask again: the schedule may know them by now.
     fn prune_shapes(&mut self) {
@@ -1577,8 +1657,7 @@ mod tests {
     fn trails_follow_the_shape_of_the_trip() {
         let state = RealtimeState::new();
         let mut wanted = state.wanted_shapes();
-        let mut live = state.subscribe_live();
-        let mut report = |at: &str, journey: u32, position: (f64, f64)| {
+        let report = |at: &str, journey: u32, position: (f64, f64)| {
             let mut event = event(
                 Kv6Kind::OnRoute,
                 at,
@@ -1586,6 +1665,7 @@ mod tests {
                 Some(LatLon::new(position.0, position.1)),
             );
             event.journey.journey_number = journey;
+            let mut live = state.subscribe_live();
             state.apply_kv6([event]);
             let batch = live.try_recv().unwrap();
             let LiveChange::Moved { position, .. } = &batch[0] else {
@@ -1606,7 +1686,15 @@ mod tests {
         // North, then east.
         let corners = [(52.0, 5.0), (52.002, 5.0), (52.002, 5.01)];
         let shape = Line::new(&corners.map(|(lat, lon)| LatLon::new(lat, lon))).unwrap();
-        state.set_shapes([(run, Arc::new(shape))]);
+        let mut live = state.subscribe_live();
+        state.set_shapes([(run.clone(), Arc::new(shape))]);
+        assert_eq!(state.runs_with_shapes(), std::slice::from_ref(&run));
+        // The vehicle is moved onto it where it stands.
+        let batch = live.try_recv().unwrap();
+        let [LiveChange::Moved { position, .. }] = &batch[..] else {
+            panic!("expected a move, got {batch:?}");
+        };
+        assert_eq!((position.latitude, position.longitude), (52.0, 5.0));
 
         let corner = |at: &str| (52.002, 5.0, at.to_owned());
         assert_eq!(
@@ -1626,7 +1714,7 @@ mod tests {
         assert_eq!(
             path,
             [
-                (52.0, 5.0001),
+                (52.0, 5.0),
                 (52.002, 5.0),
                 (52.002, 5.00325),
                 (52.004, 5.004),

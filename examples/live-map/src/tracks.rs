@@ -216,6 +216,14 @@ impl Tracks {
             {
                 track.points.clear();
             }
+            // Another position for the same second corrects the last one.
+            if track
+                .points
+                .back()
+                .is_some_and(|last| last.at >= point.at.floor())
+            {
+                track.points.pop_back();
+            }
             extend(&mut track.points, point);
         }
         // These end at the vehicle's position, moved onto its route.
@@ -439,14 +447,18 @@ mod tests {
             },
             KEEP,
         );
-        tracks.apply(
-            LiveMessage::Snapshot {
-                vehicles: vec![at("A:1", 52.001, 5.0)],
-            },
-            KEEP,
-        );
+        let mut later = at("A:1", 52.001, 5.0);
+        later.observed_at = "2026-12-05T12:00:10Z".parse().unwrap();
+        let vehicles = vec![later.clone()];
+        tracks.apply(LiveMessage::Snapshot { vehicles }, KEEP);
         assert_eq!(tracks.len(), 1);
         assert_eq!(track(&tracks, "A:1"), [(52.0, 5.0), (52.001, 5.0)]);
+
+        // A position for the same time corrects the last one.
+        later.longitude = 5.0001;
+        let vehicles = vec![later];
+        tracks.apply(LiveMessage::Update { vehicles }, KEEP);
+        assert_eq!(track(&tracks, "A:1"), [(52.0, 5.0), (52.001, 5.0001)]);
         tracks.apply(
             LiveMessage::Remove {
                 ids: vec![VehicleId::from("A:1".to_owned())],

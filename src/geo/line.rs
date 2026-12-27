@@ -4,8 +4,6 @@ use super::{LatLon, Plane, Xy};
 
 /// Vertices of a [`Line`] closer than this to it without them are left out.
 const TOLERANCE_METRES: f64 = 1.0;
-/// How far a vehicle may seem to go back along its line, by GPS jitter.
-const MAX_BACKWARD_METRES: f64 = 50.0;
 /// The most a vehicle can drive along its line between two positions: this
 /// many times the distance between them, plus some for hairpins and loops.
 const MAX_DETOUR_FACTOR: f64 = 3.0;
@@ -37,8 +35,7 @@ struct Pass {
     gap: f64,
 }
 
-/// A movement along a line, in metres along it. `end` is slightly before
-/// `start` when the vehicle seemed to go back.
+/// A movement along a line, in metres along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stretch {
     pub start: f64,
@@ -93,8 +90,10 @@ impl Line {
 
     /// Which stretch a vehicle that went between two positions followed.
     /// `None` when either is more than `reach` metres from the line, or it
-    /// cannot have followed the line between them.
-    pub fn follow(&self, from: LatLon, to: LatLon, reach: f64) -> Option<Stretch> {
+    /// cannot have followed the line between them. Vehicles do not go back
+    /// along their line: one that seems to, by no more than `jitter` metres,
+    /// stayed where it was.
+    pub fn follow(&self, from: LatLon, to: LatLon, reach: f64, jitter: f64) -> Option<Stretch> {
         let distance = from.distance(to);
         let starts = self.passes(from, reach);
         if starts.is_empty() {
@@ -105,9 +104,7 @@ impl Line {
         for start in &starts {
             for end in &ends {
                 let driven = end.along - start.along;
-                if driven < -MAX_BACKWARD_METRES
-                    || driven > distance * MAX_DETOUR_FACTOR + MAX_DETOUR_METRES
-                {
+                if driven < -jitter || driven > distance * MAX_DETOUR_FACTOR + MAX_DETOUR_METRES {
                     continue;
                 }
                 let detour = if driven < 0.0 {
@@ -119,7 +116,7 @@ impl Line {
                 if best.is_none_or(|(least, _)| cost < least) {
                     let stretch = Stretch {
                         start: start.along,
-                        end: end.along,
+                        end: end.along.max(start.along),
                     };
                     best = Some((cost, stretch));
                 }
@@ -208,6 +205,7 @@ mod tests {
     use super::*;
 
     const REACH: f64 = 30.0;
+    const JITTER: f64 = 50.0;
 
     /// A position in metres east and north of a corner in Utrecht.
     fn at(east: f64, north: f64) -> LatLon {
@@ -233,7 +231,7 @@ mod tests {
     #[test]
     fn corners_between_positions_are_found() {
         let line = line(&[(0.0, 0.0), (500.0, 0.0), (500.0, 500.0)]);
-        let stretch = line.follow(at(400.0, 5.0), at(495.0, 300.0), REACH);
+        let stretch = line.follow(at(400.0, 5.0), at(495.0, 300.0), REACH, JITTER);
         assert_stretch(stretch, 400.0, 800.0);
         let vertices: Vec<_> = line.vertices_in(stretch.unwrap()).collect();
         assert_eq!(vertices.len(), 1);
@@ -245,28 +243,34 @@ mod tests {
     #[test]
     fn positions_away_from_the_line_do_not_follow_it() {
         let line = line(&[(0.0, 0.0), (1000.0, 0.0)]);
-        assert_eq!(line.follow(at(100.0, 0.0), at(200.0, 40.0), REACH), None);
+        assert_eq!(
+            line.follow(at(100.0, 0.0), at(200.0, 40.0), REACH, JITTER),
+            None
+        );
         assert_eq!(line.nearest(at(200.0, 40.0), REACH), None);
         // Nor does driving it the wrong way, beyond some jitter.
-        assert_eq!(line.follow(at(500.0, 0.0), at(300.0, 0.0), REACH), None);
-        let jitter = line.follow(at(500.0, 0.0), at(490.0, 0.0), REACH);
-        assert_stretch(jitter, 500.0, 490.0);
+        assert_eq!(
+            line.follow(at(500.0, 0.0), at(300.0, 0.0), REACH, JITTER),
+            None
+        );
+        let jitter = line.follow(at(500.0, 0.0), at(490.0, 0.0), REACH, JITTER);
+        assert_stretch(jitter, 500.0, 500.0);
         assert_eq!(line.vertices_in(jitter.unwrap()).count(), 0);
     }
 
     #[test]
     fn lines_that_go_back_the_way_they_came_match_the_right_leg() {
         let line = line(&[(0.0, 0.0), (1000.0, 0.0), (1000.0, 4.0), (0.0, 4.0)]);
-        let out = line.follow(at(300.0, 2.0), at(400.0, 2.0), REACH);
+        let out = line.follow(at(300.0, 2.0), at(400.0, 2.0), REACH, JITTER);
         assert_stretch(out, 300.0, 400.0);
-        let back = line.follow(at(400.0, 2.0), at(300.0, 2.0), REACH);
+        let back = line.follow(at(400.0, 2.0), at(300.0, 2.0), REACH, JITTER);
         assert_stretch(back, 1604.0, 1704.0);
     }
 
     #[test]
     fn hairpins_are_driven_around() {
         let line = line(&[(0.0, 0.0), (1000.0, 0.0), (1000.0, 40.0), (0.0, 40.0)]);
-        let around = line.follow(at(950.0, 0.0), at(900.0, 40.0), REACH);
+        let around = line.follow(at(950.0, 0.0), at(900.0, 40.0), REACH, JITTER);
         assert_stretch(around, 950.0, 1140.0);
         assert_eq!(line.vertices_in(around.unwrap()).count(), 2);
     }
@@ -274,7 +278,10 @@ mod tests {
     #[test]
     fn shortcuts_off_a_long_way_round_are_not_filled_in() {
         let line = line(&[(0.0, 0.0), (0.0, 2000.0), (100.0, 2000.0), (100.0, 0.0)]);
-        assert_eq!(line.follow(at(0.0, 0.0), at(100.0, 0.0), REACH), None);
+        assert_eq!(
+            line.follow(at(0.0, 0.0), at(100.0, 0.0), REACH, JITTER),
+            None
+        );
     }
 
     #[test]

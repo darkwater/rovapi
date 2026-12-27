@@ -59,6 +59,10 @@ impl Point {
 pub(super) struct Path {
     blocks: VecDeque<Block>,
     last: Point,
+    /// The point before the last one, which that is relative to.
+    before_last: Point,
+    /// Where the last point starts in the last block.
+    last_start: usize,
 }
 
 #[derive(Debug)]
@@ -111,6 +115,8 @@ impl Path {
             pack(&mut block.packed, self.last, corner, false);
             self.last = corner;
         }
+        self.before_last = self.last;
+        self.last_start = block.packed.len();
         pack(&mut block.packed, self.last, position, true);
         self.last = position;
         block.until = position.at;
@@ -118,6 +124,15 @@ impl Path {
         block.corners = block
             .corners
             .saturating_add(u16::try_from(corners.len()).unwrap_or(u16::MAX));
+    }
+
+    /// Moves the last reported position, now that it is known better.
+    pub(super) fn move_last(&mut self, position: LatLon) {
+        if let Some(block) = self.blocks.back_mut() {
+            self.last = Point::new(position, self.last.at);
+            block.packed.truncate(self.last_start);
+            pack(&mut block.packed, self.before_last, self.last, true);
+        }
     }
 
     /// Forgets blocks that ended before `oldest`, in Unix seconds.
@@ -330,5 +345,27 @@ mod tests {
             path.push(&[], Point::new(position, START + step * 15), 1024);
         }
         assert!(path.size().bytes < 1024 * 8, "{:?}", path.size());
+    }
+
+    #[test]
+    fn the_last_position_can_be_moved() {
+        let at = |lat: f64, at| Point::new(LatLon::new(lat, 5.0), at);
+        let mut path = Path::default();
+        path.move_last(LatLon::new(52.0, 5.0));
+        assert!(path.is_empty());
+        // Also when it is the first of a block.
+        for count in 0..=BLOCK_POSITIONS as i64 {
+            path.push(&[], at(52.0 + count as f64 * 0.001, count), 1000);
+            path.move_last(LatLon::new(52.0 + count as f64 * 0.002, 5.0));
+        }
+        path.push(&[at(52.2, 100)], at(52.201, 101), 1000);
+        path.move_last(LatLon::new(52.202, 5.0));
+        let points = path.since(-1);
+        assert_eq!(points.len(), BLOCK_POSITIONS + 3);
+        assert!((points[1].0 - 52.002).abs() < 1e-9);
+        assert!((points[BLOCK_POSITIONS].0 - 52.128).abs() < 1e-9);
+        assert_eq!(path.last(), Some(at(52.202, 101)));
+        assert!((points.last().unwrap().0 - 52.202).abs() < 1e-9);
+        assert!((points[BLOCK_POSITIONS + 1].0 - 52.2).abs() < 1e-9);
     }
 }

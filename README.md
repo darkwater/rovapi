@@ -306,7 +306,8 @@ map can draw paths straight away. Where a vehicle follows its trip's shape, the
 trail does too: positions are moved onto the shape and its corners between them
 are added, with times in proportion to the distance. That takes two positions
 in a row on the same trip, both near the shape (20 m, or 75 m for trains), that
-it can have driven along it between; elsewhere, as on a detour, trails connect
+it can have driven along it between; one that seems to go back a little (up to
+50 m, or 200 m for trains) stays where it was. Elsewhere, as on a detour, trails connect
 the positions as reported. Detail too small to see on a map of the bounds is
 left out of snapshots, so subscribe again after zooming in: at the latest when
 showing a quarter of the width and height subscribed to.

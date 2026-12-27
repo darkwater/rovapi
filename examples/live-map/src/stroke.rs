@@ -1,12 +1,18 @@
 //! Polylines as triangle strips, each point with its own colour and width:
 //! vehicle paths fading out, and routes.
 
-use eframe::egui::{Color32, Context, Mesh, Pos2};
+use std::f32::consts::FRAC_PI_4;
+
+use eframe::egui::{Color32, Context, Mesh, Pos2, Vec2, emath::Rot2};
 
 /// Path points closer than this many physical pixels to the previous one
 /// are skipped: tiny segments (roundabouts, seen from afar) overlap at
 /// their joins and show as bright specks.
 const MIN_SPACING_PIXELS: f32 = 2.0;
+
+/// Turns with a smaller cosine than this, those over 90 degrees, are rounded
+/// off: a mitre there would spike out, or leave nothing of the width.
+const SHARP_TURN: f32 = 0.0;
 
 /// A point of a path as drawn: where, in which colour, and how wide.
 pub type PathPoint = (Pos2, Color32, f32);
@@ -47,39 +53,84 @@ impl Pen {
         if points.len() < 2 {
             return;
         }
-        let normal = |from: Pos2, to: Pos2| (to - from).normalized().rot90();
-        let first = mesh.vertices.len() as u32;
         mesh.reserve_vertices(points.len() * 4);
         mesh.reserve_triangles((points.len() - 1) * 6);
-        for (index, &(position, colour, width)) in points.iter().enumerate() {
-            let inner = (width - self.feather).max(0.0) / 2.0;
-            let outer = (width + self.feather) / 2.0;
-            let before = index.checked_sub(1).map(|i| normal(points[i].0, position));
+        let normal = |from: Pos2, to: Pos2| (to - from).normalized().rot90();
+        let mut before = normal(points[0].0, points[1].0);
+        let mut last = self.add_section(mesh, points[0], before);
+        for (index, &point) in points.iter().enumerate().skip(1) {
             let after = points
                 .get(index + 1)
-                .map(|&(next, _, _)| normal(position, next));
-            // Mitred joins, limited so sharp turns do not spike out.
-            let offset = match (before, after) {
-                (Some(before), Some(after)) => {
-                    let mitre = (before + after).normalized();
-                    mitre / mitre.dot(before).max(0.5)
-                }
-                (Some(normal), None) | (None, Some(normal)) => normal,
-                (None, None) => unreachable!("paths have two points or more"),
-            };
-            mesh.colored_vertex(position - offset * outer, Color32::TRANSPARENT);
-            mesh.colored_vertex(position - offset * inner, colour);
-            mesh.colored_vertex(position + offset * inner, colour);
-            mesh.colored_vertex(position + offset * outer, Color32::TRANSPARENT);
-        }
-        for segment in 0..points.len() as u32 - 1 {
-            let a = first + segment * 4;
-            let b = a + 4;
-            for side in 0..3 {
-                mesh.add_triangle(a + side, a + side + 1, b + side);
-                mesh.add_triangle(a + side + 1, b + side + 1, b + side);
+                .map_or(before, |&(next, _, _)| normal(point.0, next));
+            if before.dot(after) < SHARP_TURN {
+                let end = self.add_section(mesh, point, before);
+                add_strip(mesh, last, end);
+                self.add_round_join(mesh, point, before, after);
+                last = self.add_section(mesh, point, after);
+            } else {
+                let mitre = (before + after).normalized();
+                let section = self.add_section(mesh, point, mitre / mitre.dot(before));
+                add_strip(mesh, last, section);
+                last = section;
             }
+            before = after;
         }
+    }
+
+    /// Half the width of a stroke in full colour, and with its faded edge.
+    fn radii(self, width: f32) -> (f32, f32) {
+        let inner = (width - self.feather).max(0.0) / 2.0;
+        (inner, (width + self.feather) / 2.0)
+    }
+
+    /// Adds the vertices across a path at one of its points; returns the
+    /// index of the first.
+    fn add_section(self, mesh: &mut Mesh, (at, colour, width): PathPoint, offset: Vec2) -> u32 {
+        let first = mesh.vertices.len() as u32;
+        let (inner, outer) = self.radii(width);
+        mesh.colored_vertex(at - offset * outer, Color32::TRANSPARENT);
+        mesh.colored_vertex(at - offset * inner, colour);
+        mesh.colored_vertex(at + offset * inner, colour);
+        mesh.colored_vertex(at + offset * outer, Color32::TRANSPARENT);
+        first
+    }
+
+    /// Fills the outside of a turn between two segments, by their normals,
+    /// with a slice of a circle.
+    fn add_round_join(
+        self,
+        mesh: &mut Mesh,
+        (at, colour, width): PathPoint,
+        before: Vec2,
+        after: Vec2,
+    ) {
+        let turn = (before.x * after.y - before.y * after.x).atan2(before.dot(after));
+        // The outside is on the left when turning right, and vice versa.
+        let start = if turn < 0.0 { -before } else { before };
+        let steps = (turn.abs() / FRAC_PI_4).ceil().max(1.0) as u32;
+        let (inner, outer) = self.radii(width);
+        let centre = mesh.vertices.len() as u32;
+        mesh.colored_vertex(at, colour);
+        for step in 0..=steps {
+            let offset = Rot2::from_angle(turn * step as f32 / steps as f32) * start;
+            mesh.colored_vertex(at + offset * inner, colour);
+            mesh.colored_vertex(at + offset * outer, Color32::TRANSPARENT);
+        }
+        for step in 0..steps {
+            let from = centre + 1 + step * 2;
+            let to = from + 2;
+            mesh.add_triangle(centre, from, to);
+            mesh.add_triangle(from, from + 1, to);
+            mesh.add_triangle(from + 1, to + 1, to);
+        }
+    }
+}
+
+/// Fills a path between two sections across it.
+fn add_strip(mesh: &mut Mesh, from: u32, to: u32) {
+    for side in 0..3 {
+        mesh.add_triangle(from + side, from + side + 1, to + side);
+        mesh.add_triangle(from + side + 1, to + side + 1, to + side);
     }
 }
 
@@ -119,5 +170,30 @@ mod tests {
         pen.add_path(&mut mesh, &path);
         // Kept: x = 0, 2, 4.
         assert_eq!(mesh.vertices.len(), 3 * 4);
+    }
+
+    #[test]
+    fn sharp_turns_keep_their_width() {
+        let pen = Pen {
+            feather: 1.0,
+            spacing: 0.1,
+        };
+        let corner = Pos2::new(50.0, 0.0);
+        // Turning back entirely, nearly so to either side, and squarely.
+        for end in [(0.0, 0.0), (0.0, 5.0), (0.0, -5.0), (40.0, 30.0)] {
+            let path = [Pos2::ZERO, corner, Pos2::from(end)].map(|at| (at, Color32::WHITE, 5.0));
+            let mut mesh = Mesh::default();
+            pen.add_path(&mut mesh, &path);
+            let opaque: Vec<Pos2> = mesh
+                .vertices
+                .iter()
+                .filter(|vertex| vertex.color == Color32::WHITE)
+                .map(|vertex| vertex.pos)
+                .collect();
+            let near = opaque.iter().filter(|at| at.distance(corner) < 10.0);
+            // Rounded: as wide as the path all around, without spikes.
+            assert!(near.clone().all(|at| at.distance(corner) < 2.01), "{end:?}");
+            assert!(near.map(|at| at.x).fold(0.0, f32::max) > 51.8, "{end:?}");
+        }
     }
 }
