@@ -8,12 +8,15 @@ use super::{
     rows::{Coordinate, Metres, ShapePointRow, Table, UniqueIds},
 };
 use crate::{
-    geo::{LatLon, PathPoint},
+    geo::{LatLon, PathPoint, Plane, line::needed},
     sources::{
         iff,
-        rail_shapes::{LegCache, RailNetwork},
+        rail_shapes::{LegCache, RailNetwork, Waypoint},
     },
 };
+
+/// How far train lines may be from the tracks they were routed over.
+const RAIL_TOLERANCE_METRES: f64 = 1.0;
 
 /// Writes `shapes.txt`.
 pub(super) struct ShapeWriter {
@@ -44,11 +47,27 @@ impl ShapeWriter {
         Ok(id)
     }
 
-    /// Writes a train's route line under the next `rail:{n}` id.
+    /// Writes a train's route line under the next `rail:{n}` id. There is one
+    /// for every combination of platforms, so points that hardly matter are
+    /// left out.
     pub fn rail(&mut self, points: &[PathPoint]) -> Result<String, BuildError> {
         self.rail_shapes += 1;
         let id = self.ids.unique(&format!("rail:{}", self.rail_shapes), 0);
-        self.write(&id, points)?;
+        let plane = Plane::at(
+            points
+                .first()
+                .map_or_else(LatLon::default, |at| at.position),
+        );
+        let projected: Vec<_> = points
+            .iter()
+            .map(|point| plane.project(point.position))
+            .collect();
+        let points: Vec<PathPoint> = points
+            .iter()
+            .zip(needed(&projected, RAIL_TOLERANCE_METRES))
+            .filter_map(|(&point, needed)| needed.then_some(point))
+            .collect();
+        self.write(&id, &points)?;
         Ok(id)
     }
 
@@ -73,20 +92,25 @@ impl ShapeWriter {
 /// A train's route line and how far along it each call lies.
 pub(super) struct RailShape {
     pub id: String,
-    /// Per call (passing points included); `None` for stations without a
-    /// position.
+    /// Per call; `None` for passing points and stations without a position.
     pub call_distances: Vec<Option<f64>>,
 }
 
-/// Train route lines, routed once per pattern of stations.
+/// A station on a train's way, and the track it stops at there; without one
+/// when it passes.
+type PatternCall = (String, bool, Option<String>);
+
+/// Train route lines, routed once per pattern of stations and tracks.
 pub(super) struct RailShapes<'a> {
     network: &'a RailNetwork,
     legs: LegCache,
-    /// Per pattern of station codes (passing points included): its line, or
-    /// `None` when it could not be drawn.
-    patterns: HashMap<Vec<String>, Option<Rc<RailShape>>>,
+    /// Per pattern (passing points included): its line, or `None` when it
+    /// could not be drawn.
+    patterns: HashMap<Vec<PatternCall>, Option<Rc<RailShape>>>,
     /// Legs drawn as straight lines for want of a track between them.
     pub straight_legs: usize,
+    /// Legs that turn back at a switch for want of another way.
+    pub turning_legs: usize,
 }
 
 impl<'a> RailShapes<'a> {
@@ -96,6 +120,7 @@ impl<'a> RailShapes<'a> {
             legs: LegCache::default(),
             patterns: HashMap::new(),
             straight_legs: 0,
+            turning_legs: 0,
         }
     }
 
@@ -107,28 +132,43 @@ impl<'a> RailShapes<'a> {
         position: impl Fn(&str) -> Option<LatLon>,
         writer: &mut ShapeWriter,
     ) -> Result<Option<Rc<RailShape>>, BuildError> {
-        let pattern: Vec<String> = service
+        let pattern: Vec<PatternCall> = service
             .calls
             .iter()
-            .map(|call| call.station.clone())
+            .map(|call| {
+                let track = call.track().map(str::to_owned);
+                (call.station.clone(), call.passing, track)
+            })
             .collect();
         if let Some(shape) = self.patterns.get(&pattern) {
             return Ok(shape.clone());
         }
-        let positioned: Vec<(usize, LatLon)> = pattern
+        let (indices, waypoints): (Vec<usize>, Vec<Waypoint>) = pattern
             .iter()
             .enumerate()
-            .filter_map(|(index, code)| Some((index, position(code)?)))
-            .collect();
-        let waypoints: Vec<LatLon> = positioned.iter().map(|(_, position)| *position).collect();
+            .filter_map(|(index, (code, passing, track))| {
+                let station = position(code)?;
+                let waypoint = if *passing {
+                    Waypoint::Passing(station)
+                } else {
+                    let track = track.as_deref();
+                    Waypoint::Stop {
+                        station,
+                        track: track.and_then(|track| self.network.platform(station, track)),
+                    }
+                };
+                Some((index, waypoint))
+            })
+            .unzip();
         let line = self.network.route(&waypoints, &mut self.legs);
         self.straight_legs += line.straight_legs;
+        self.turning_legs += line.turning_legs;
         let shape = if line.points.len() < 2 {
             None
         } else {
             let mut call_distances = vec![None; pattern.len()];
-            for ((index, _), distance) in positioned.iter().zip(&line.waypoint_distances) {
-                call_distances[*index] = Some(*distance);
+            for (index, distance) in indices.into_iter().zip(&line.waypoint_distances) {
+                call_distances[index] = *distance;
             }
             Some(Rc::new(RailShape {
                 id: writer.rail(&line.points)?,

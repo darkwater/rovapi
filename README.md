@@ -33,14 +33,16 @@ At startup and then every `ROVAPI_REFRESH_INTERVAL_MINUTES` (default 120,
 | `haltes/` (CHB) | The national stop register: stop places and quays with national IDs (`NL:S:…`, `NL:Q:…`), positions, accessibility, and which operator stop codes belong to which quay |
 | `netex/{operator}/` | Bus, tram, metro and ferry timetables per operator and concession (NeTEx): ARR, CXX, EBS, GVB, HTM, Keolis, Qbuzz, RET, the ferries and a few small operators |
 | `ns/` (IFF) | The rail timetable of NS and the regional train operators, with platforms |
-| OpenStreetMap | Railway tracks (via Overpass, refreshed weekly) to draw train route lines |
+| OpenStreetMap | Railway tracks and platforms (via Overpass, refreshed weekly) to draw train route lines and place platforms |
 
 When anything changed, it builds one GTFS feed from them, imports it into a new
 schedule database and activates it; a full build and import takes about three
 minutes. Operators publish several overlapping NeTEx files per concession; for
 each day the newest publication covering it is used. Train route lines are
-routed over the OpenStreetMap railway network through each train's stations and
-passing points (© OpenStreetMap contributors, ODbL). Readiness returns HTTP 503
+routed over the OpenStreetMap railway network (© OpenStreetMap contributors,
+ODbL): from planned platform to planned platform, past each train's passing
+points, and without turning back at switches. Which of two parallel tracks a
+train takes between stations is a guess. Readiness returns HTTP 503
 until the first schedule is active.
 
 Cross-border services (De Lijn, TEC, foreign trains beyond the border) and

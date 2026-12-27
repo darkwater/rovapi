@@ -169,7 +169,7 @@ pub async fn update_mirror(mirror: &Mirror, root: &Path) -> Result<Inputs, Pipel
 
 /// Downloads the OpenStreetMap railway network when the cached copy is old.
 async fn update_rail_network(root: &Path) -> Result<PathBuf, PipelineError> {
-    let path = root.join("osm-rail.json");
+    let path = root.join("osm-railways.json");
     let fresh = std::fs::metadata(&path)
         .and_then(|metadata| metadata.modified())
         .ok()

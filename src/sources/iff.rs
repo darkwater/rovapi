@@ -75,6 +75,15 @@ pub struct Call {
     pub passing: bool,
 }
 
+impl Call {
+    /// The track the train stops at, if known.
+    pub fn track(&self) -> Option<&str> {
+        self.departure_track
+            .as_deref()
+            .or(self.arrival_track.as_deref())
+    }
+}
+
 /// Stops `first` to `last` of a service, counting stops only (not passing
 /// points) from 1, both inclusive: the GTFS stop sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

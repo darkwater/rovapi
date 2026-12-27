@@ -81,6 +81,8 @@ pub struct BuildSummary {
     pub stops_outside_register: usize,
     pub rail_services: usize,
     pub rail_straight_legs: usize,
+    /// Train legs that turn back at a switch, for want of another way.
+    pub rail_turning_legs: usize,
 }
 
 /// A NeTEx file and the operating days it is authoritative for.
@@ -461,19 +463,17 @@ impl FeedBuilder {
             let mut stop_times = Vec::with_capacity(service.stops.len());
             for (&index, sequence) in service.stops.iter().zip(1..) {
                 let call = &service.calls[index];
-                let track = call
-                    .departure_track
-                    .as_deref()
-                    .or(call.arrival_track.as_deref());
+                let track = call.track();
+                let station = stations.get(call.station.as_str()).copied();
+                let platform = network.filter(|_| route_type == 2).and_then(|network| {
+                    let track = network.platform(station?.position?, track?)?;
+                    Some(network.track_position(track))
+                });
                 stop_times.push(StopTimeRow {
                     trip_id: trip_id.clone(),
                     arrival_time: time(call.arrival.or(call.departure)),
                     departure_time: time(call.departure.or(call.arrival)),
-                    stop_id: self.stops.platform(
-                        &call.station,
-                        track,
-                        stations.get(call.station.as_str()).copied(),
-                    ),
+                    stop_id: self.stops.platform(&call.station, track, station, platform),
                     stop_sequence: sequence,
                     // Riders board everywhere but at the last stop, and
                     // alight everywhere but at the first.
@@ -489,6 +489,7 @@ impl FeedBuilder {
         }
         if let Some(rail_shapes) = rail_shapes {
             self.summary.rail_straight_legs += rail_shapes.straight_legs;
+            self.summary.rail_turning_legs += rail_shapes.turning_legs;
         }
         Ok(())
     }
@@ -640,7 +641,7 @@ fn pack(directory: &Path, names: &[&str], output: &Path) -> Result<(), BuildErro
 
 /// Bumped whenever the converter's output changes, so installed schedules
 /// are rebuilt even when the sources have not changed.
-pub const CONVERTER_VERSION: u32 = 3;
+pub const CONVERTER_VERSION: u32 = 4;
 
 fn netex_route_type(mode: super::netex::Mode) -> u16 {
     use super::netex::Mode;

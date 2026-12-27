@@ -218,12 +218,14 @@ impl StopCatalogue {
     }
 
     /// The platform of a rail station, adding it and its station: the
-    /// station's register stop place where it has one.
+    /// station's register stop place where it has one. Without a `position`
+    /// of its own the platform is where the station is.
     pub fn platform(
         &mut self,
         station_code: &str,
         track: Option<&str>,
         station: Option<&iff::Station>,
+        position: Option<LatLon>,
     ) -> String {
         let register = format!("NL:S:{station_code}");
         let station_id = if self.use_stop_place(&register) {
@@ -249,9 +251,10 @@ impl StopCatalogue {
         }
         let name = parent.name.clone();
         let id = format!("{station_id}:{}", track.unwrap_or(""));
+        let position = position.or(station_position);
         self.stops
             .entry(id.clone())
-            .or_insert_with(|| Stop::platform(station_id, name, station_position, track));
+            .or_insert_with(|| Stop::platform(station_id, name, position, track));
         id
     }
 
