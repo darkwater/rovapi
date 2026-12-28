@@ -291,7 +291,8 @@ it shows, and again whenever the viewport changes:
 The server answers each subscribe with a `snapshot` of all vehicles inside,
 then pushes an `update` for vehicles that move inside or into the bounds the
 moment their report is processed, and a `remove` for vehicles that leave or are
-no longer tracked. A client that falls behind gets a fresh `snapshot`. A
+no longer tracked. With trails (see below), vehicles count as inside for as
+long as their trail comes through the bounds, wherever they are themselves. A client that falls behind gets a fresh `snapshot`. A
 position is `{id, latitude, longitude, bearing, observed_at, mode, line,
 operator, color}`, with the same `id` as `/vehicles/{id}`; `mode`, `line` (the route's
 short name, such as `RS7` or `IC27` for trains), `operator` and `color` come from the

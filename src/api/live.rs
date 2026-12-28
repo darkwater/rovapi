@@ -3,9 +3,10 @@
 //!
 //! The client sends [`LiveRequest::Subscribe`] with the bounds it shows, and
 //! again whenever they change. Each subscribe is answered with a snapshot of
-//! the vehicles inside; after that the server sends updates for vehicles
-//! that move inside or into the bounds, and removals for those that leave or
-//! are forgotten. All messages are JSON text frames.
+//! the vehicles inside, or with a trail that comes through the bounds; after
+//! that the server sends updates when those or new ones move, and removals
+//! for those that leave, trail included, or are forgotten. All messages are
+//! JSON text frames.
 //!
 //! Positions carry their route's mode, line and colour, looked up once per
 //! run and cached for every connection.
@@ -38,7 +39,10 @@ use crate::{
     geo::{LatLon, Plane, line::needed},
     gtfs::service_day,
     metrics,
-    realtime::state::{LiveBatch, LiveChange, LiveRun, RealtimeState},
+    realtime::{
+        path::{MAX_STEP_METRES, last_inside},
+        state::{LiveBatch, LiveChange, LiveRun, RealtimeState},
+    },
 };
 
 /// Keeps idle connections alive through proxies, and notices dead peers.
@@ -83,8 +87,7 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeSt
 
 async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<RealtimeState>) {
     let mut changes = realtime.subscribe_live();
-    let mut bounds: Option<Bounds> = None;
-    let mut trail_seconds = 0;
+    let mut view: Option<View> = None;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
     // Route lookups a snapshot went out without; another follows when done.
@@ -93,11 +96,10 @@ async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realt
         let step = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => match parse(&text) {
-                    Ok(LiveRequest::Subscribe { bounds: new, trail_seconds: seconds }) => {
+                    Ok(LiveRequest::Subscribe { bounds, trail_seconds }) => {
                         // Changes from before the snapshot are in it already.
                         changes = changes.resubscribe();
-                        bounds = Some(new);
-                        trail_seconds = seconds;
+                        view = Some(View::new(bounds, trail_seconds));
                         Step::Snapshot
                     }
                     Err(message) => Step::Error(message),
@@ -105,14 +107,9 @@ async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realt
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => Step::Idle,
             },
-            batch = changes.recv() => match (batch, bounds) {
-                (Ok(batch), Some(bounds)) => {
-                    let (mut updates, removals) = filter(&batch, &bounds);
-                    if trail_seconds == 0 {
-                        for (vehicle, _) in &mut updates {
-                            vehicle.via.clear();
-                        }
-                    }
+            batch = changes.recv() => match (batch, &mut view) {
+                (Ok(batch), Some(view)) => {
+                    let (updates, removals) = view.filter(&batch);
                     Step::Changes(updates, removals)
                 }
                 (Ok(_), None) => Step::Idle,
@@ -137,9 +134,10 @@ async fn follow(mut socket: WebSocket, state: Arc<AppState>, realtime: Arc<Realt
         let mut replies = Vec::new();
         match step {
             Step::Snapshot => {
-                if let Some(bounds) = bounds {
+                if let Some(view) = &mut view {
                     let (vehicles, lookup) =
-                        snapshot(&state, &realtime, &bounds, trail_seconds).await;
+                        snapshot(&state, &realtime, &view.bounds, view.trail_seconds).await;
+                    view.show(&vehicles);
                     pending = lookup;
                     replies.push(LiveMessage::Snapshot { vehicles });
                 }
@@ -188,33 +186,102 @@ fn parse(text: &str) -> Result<LiveRequest, String> {
     Ok(request)
 }
 
-/// What a subscriber with `bounds` should hear about a batch: the vehicles
-/// now inside, and those that left.
-fn filter(batch: &LiveBatch, bounds: &Bounds) -> (Vec<Located>, Vec<VehicleId>) {
-    let inside = |position: LatLon| bounds.contains(position.lat, position.lon);
-    let mut updates = Vec::new();
-    let mut removals = Vec::new();
-    for change in batch.iter() {
-        match change {
-            LiveChange::Moved {
-                previous,
-                position,
-                run,
-            } => {
-                if bounds.contains(position.latitude, position.longitude) {
-                    updates.push(((**position).clone(), run.clone()));
-                } else if previous.is_some_and(inside) {
-                    removals.push(position.id.clone());
+/// What a client is subscribed to, and which vehicles it has.
+struct View {
+    bounds: Bounds,
+    trail_seconds: u32,
+    /// When each vehicle was last inside the bounds, in Unix seconds. Its
+    /// trail comes through them for `trail_seconds` after that.
+    shown: HashMap<VehicleId, i64>,
+}
+
+impl View {
+    fn new(bounds: Bounds, trail_seconds: u32) -> Self {
+        Self {
+            bounds,
+            trail_seconds,
+            shown: HashMap::new(),
+        }
+    }
+
+    /// Notes which vehicles the client has from now on.
+    fn show(&mut self, vehicles: &[LivePosition]) {
+        self.shown = vehicles
+            .iter()
+            .filter_map(|vehicle| {
+                let at = if self.bounds.contains(vehicle.latitude, vehicle.longitude) {
+                    vehicle.observed_at.as_second()
+                } else {
+                    last_inside(&vehicle.trail, &self.bounds)?
+                };
+                Some((vehicle.id.clone(), at))
+            })
+            .collect();
+    }
+
+    /// What the client should hear about a batch: the vehicles that moved
+    /// and are inside or have a trail there, and those that no longer do.
+    fn filter(&mut self, batch: &LiveBatch) -> (Vec<Located>, Vec<VehicleId>) {
+        let mut updates = Vec::new();
+        let mut removals = Vec::new();
+        for change in batch.iter() {
+            match change {
+                LiveChange::Moved {
+                    previous,
+                    position,
+                    run,
+                } => {
+                    if self.follow(*previous, position) {
+                        let mut position = (**position).clone();
+                        if self.trail_seconds == 0 {
+                            position.via.clear();
+                        }
+                        updates.push((position, run.clone()));
+                    } else if self.shown.remove(&position.id).is_some() {
+                        removals.push(position.id.clone());
+                    }
                 }
-            }
-            LiveChange::Forgotten { id, last } => {
-                if inside(*last) {
-                    removals.push(id.clone());
+                LiveChange::Forgotten { id, .. } => {
+                    if self.shown.remove(id).is_some() {
+                        removals.push(id.clone());
+                    }
                 }
             }
         }
+        (updates, removals)
     }
-    (updates, removals)
+
+    /// Whether a vehicle that moved is to be seen, itself or its trail.
+    fn follow(&mut self, previous: Option<LatLon>, position: &LivePosition) -> bool {
+        let at = position.observed_at.as_second();
+        if self.bounds.contains(position.latitude, position.longitude) {
+            self.shown.insert(position.id.clone(), at);
+            return true;
+        }
+        let now = LatLon::new(position.latitude, position.longitude);
+        // After a jump its trail starts over.
+        let jumped = position.via.is_empty()
+            && previous.is_none_or(|previous| previous.distance(now) > MAX_STEP_METRES);
+        if self.trail_seconds == 0 || jumped {
+            return false;
+        }
+        let start = previous.map(|start| (start.lat, start.lon));
+        let steps = start
+            .into_iter()
+            .chain(position.via.iter().map(|point| (point.0, point.1)))
+            .chain([(now.lat, now.lon)])
+            .collect::<Vec<_>>();
+        let came_through = steps
+            .array_windows()
+            .any(|&[from, to]| Bounds::spanning(from, to).overlaps(&self.bounds));
+        if came_through {
+            self.shown.insert(position.id.clone(), at);
+            return true;
+        }
+        self.shown
+            .get(&position.id)
+            .is_some_and(|last| at - last < i64::from(self.trail_seconds))
+    }
 }
 
 /// Fills in each position's route details, looking up unknown routes.
@@ -226,7 +293,7 @@ async fn enrich(state: &AppState, positions: Vec<Located>) -> Vec<LivePosition> 
     with_routes(positions, &routes)
 }
 
-/// A snapshot of the vehicles in `bounds`. Looking up the routes of a whole
+/// A snapshot of the vehicles in `bounds`, or with a trail there. Looking up the routes of a whole
 /// viewport can be slow when the schedule's pages are out of memory, so the
 /// snapshot waits for that only briefly: past [`SNAPSHOT_ROUTE_WAIT`] it goes
 /// out with the routes known, and the returned task finishes the lookup, after
@@ -237,7 +304,7 @@ async fn snapshot(
     bounds: &Bounds,
     trail_seconds: u32,
 ) -> (Vec<LivePosition>, Option<JoinHandle<()>>) {
-    let mut positions = realtime.live_positions(bounds, trail_seconds);
+    let mut positions = realtime.live_positions(bounds, trail_seconds, Timestamp::now());
     let tolerance = visible_metres(bounds);
     for (vehicle, _) in &mut positions {
         thin(&mut vehicle.trail, tolerance);
@@ -495,12 +562,7 @@ mod tests {
 
     #[test]
     fn subscribers_hear_about_vehicles_inside_and_leaving_their_bounds() {
-        let bounds = Bounds {
-            min_lat: 52.0,
-            min_lon: 5.0,
-            max_lat: 52.2,
-            max_lon: 5.2,
-        };
+        let mut view = view(0);
         let batch: LiveBatch = vec![
             moved("A:1", None, (52.1, 5.1)),
             moved("A:2", Some((52.1, 5.1)), (52.3, 5.1)),
@@ -516,15 +578,48 @@ mod tests {
             },
         ]
         .into();
-        let (updates, removals) = filter(&batch, &bounds);
+        for id in ["A:2", "A:5"] {
+            view.shown.insert(VehicleId::from(id.to_owned()), 0);
+        }
+        let (updates, removals) = view.filter(&batch);
         let updated: Vec<_> = updates
             .iter()
             .map(|(vehicle, _)| vehicle.id.as_str())
             .collect();
         assert_eq!(updated, ["A:1", "A:4"]);
         assert_eq!(removals, ["A:2", "A:5"]);
-        let (updates, removals) = filter(&vec![moved("A:3", None, (40.0, 5.0))].into(), &bounds);
+        let (updates, removals) = view.filter(&vec![moved("A:3", None, (40.0, 5.0))].into());
         assert!(updates.is_empty() && removals.is_empty());
+    }
+
+    /// Of 52 to 52.2 degrees north and 5 to 5.2 east.
+    fn view(trail_seconds: u32) -> View {
+        View::new(Bounds::spanning((52.0, 5.0), (52.2, 5.2)), trail_seconds)
+    }
+
+    #[test]
+    fn vehicles_stay_until_their_trail_has_left() {
+        let mut view = view(60);
+        // Whether an update, a removal or nothing follows from a step.
+        let mut step = |second: i64, previous: (f64, f64), now: (f64, f64)| {
+            let mut change = moved("A:1", Some(previous), now);
+            if let LiveChange::Moved { position, .. } = &mut change {
+                position.observed_at = Timestamp::from_second(1_796_378_400 + second).unwrap();
+            }
+            let (updates, removals) = view.filter(&vec![change].into());
+            (updates.len(), removals.len())
+        };
+        // Passing by.
+        assert_eq!(step(0, (52.21, 4.99), (52.205, 4.99)), (0, 0));
+        // Through a corner, from outside to outside.
+        assert_eq!(step(10, (52.205, 5.195), (52.195, 5.205)), (1, 0));
+        assert_eq!(step(40, (52.195, 5.205), (52.195, 5.21)), (1, 0));
+        assert_eq!(step(69, (52.195, 5.21), (52.195, 5.22)), (1, 0));
+        assert_eq!(step(70, (52.195, 5.22), (52.195, 5.23)), (0, 1));
+        assert_eq!(step(80, (52.195, 5.23), (52.195, 5.24)), (0, 0));
+        // A jump leaves no trail.
+        assert_eq!(step(90, (52.1, 5.1), (52.1, 5.1)), (1, 0));
+        assert_eq!(step(95, (52.1, 5.1), (52.1, 5.3)), (0, 1));
     }
 
     #[test]

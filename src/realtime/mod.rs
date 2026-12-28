@@ -15,7 +15,7 @@ pub mod kv17;
 pub mod kv6;
 pub mod kv8;
 pub mod lines;
-mod path;
+pub(crate) mod path;
 pub mod progress;
 pub mod shapes;
 pub mod state;

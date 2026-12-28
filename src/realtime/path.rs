@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use jiff::Timestamp;
-use rovapi_models::Waypoint;
+use rovapi_models::{Bounds, Waypoint};
 
 use crate::geo::LatLon;
 
@@ -16,7 +16,7 @@ use crate::geo::LatLon;
 const BLOCK_POSITIONS: usize = 64;
 /// Positions farther apart than this, without corners between them, are not
 /// joined up.
-const MAX_STEP_METRES: f64 = 2_000.0;
+pub(crate) const MAX_STEP_METRES: f64 = 2_000.0;
 
 /// A place and time, in microdegrees and Unix seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -74,6 +74,17 @@ struct Block {
     positions: u16,
     corners: u16,
     packed: Vec<u8>,
+}
+
+/// When a trail was last inside `bounds`, in Unix seconds: the end of the last
+/// step through them, a step's surroundings counting as inside too.
+pub(crate) fn last_inside(trail: &[Waypoint], bounds: &Bounds) -> Option<i64> {
+    let place = |point: &Waypoint| (point.0, point.1);
+    trail
+        .array_windows()
+        .rev()
+        .find(|[from, to]| Bounds::spanning(place(from), place(to)).overlaps(bounds))
+        .map(|[_, to]| to.2.as_second())
 }
 
 /// How much a [`Path`] holds.
@@ -178,6 +189,12 @@ impl Path {
             points.push(point);
         }
         points.into_iter().map(Point::waypoint).collect()
+    }
+
+    /// Whether the path since `start`, in Unix seconds, comes through
+    /// `bounds`.
+    pub(super) fn crosses(&self, bounds: &Bounds, start: i64) -> bool {
+        last_inside(&self.since(start), bounds).is_some()
     }
 
     pub(super) fn size(&self) -> PathSize {
@@ -316,6 +333,33 @@ mod tests {
         // Going far around a corner is not one.
         path.push(&[at(52.06, 40)], at(52.09, 60), 100);
         assert_eq!(path.since(0).len(), 4);
+    }
+
+    #[test]
+    fn paths_cross_bounds_they_have_left() {
+        // North for 300 steps, then east.
+        let mut path = Path::default();
+        for step in 0..600 {
+            let north = f64::from(step.min(300)) * 0.001;
+            let east = f64::from((step - 300).max(0)) * 0.001;
+            let position = LatLon::new(52.0 + north, 5.0 + east);
+            path.push(&[], Point::new(position, START + i64::from(step)), 1000);
+        }
+        let around = |lat: f64, lon: f64| {
+            Bounds::spanning((lat - 0.0052, lon - 0.0052), (lat + 0.0052, lon + 0.0052))
+        };
+        let crosses = |lat, lon, step| path.crosses(&around(lat, lon), START + step);
+        assert!(crosses(52.1, 5.0, 0));
+        assert!(crosses(52.1, 5.0, 100));
+        // Not since.
+        assert!(!crosses(52.1, 5.0, 110));
+        assert!(crosses(52.3, 5.2, 450));
+        // Within the rectangle around all of it, but not on the way.
+        assert!(!crosses(52.1, 5.2, 0));
+        // Between two positions.
+        let between = Bounds::spanning((52.1002, 4.9), (52.1008, 5.1));
+        assert!(path.crosses(&between, START));
+        assert!(!Path::default().crosses(&around(0.0, 0.0), 0));
     }
 
     #[test]

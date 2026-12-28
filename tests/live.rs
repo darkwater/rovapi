@@ -188,6 +188,33 @@ async fn snapshots_carry_the_trail_asked_for() {
 }
 
 #[tokio::test]
+async fn vehicles_are_sent_while_their_trail_is_in_the_bounds() {
+    let realtime = Arc::new(RealtimeState::new());
+    let now = jiff::Timestamp::now();
+    let ago = |seconds: i64| (now - jiff::SignedDuration::from_secs(seconds)).to_string();
+    // North, out of the bounds, a minute ago.
+    realtime.apply_kv6([report(1, &ago(90), (52.120, 5.11))]);
+    realtime.apply_kv6([report(1, &ago(60), (52.128, 5.11))]);
+    realtime.apply_kv6([report(1, &ago(30), (52.136, 5.11))]);
+    realtime.apply_kv6([report(1, &ago(20), (52.140, 5.11))]);
+    let (mut client, _) = connect_async(serve(Arc::clone(&realtime)).await)
+        .await
+        .unwrap();
+    for (trail_seconds, seen) in [(0, 0), (25, 0), (120, 1)] {
+        subscribe_with_trail(&mut client, UTRECHT, trail_seconds).await;
+        let LiveMessage::Snapshot { vehicles } = receive(&mut client).await else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(vehicles.len(), seen, "{trail_seconds}");
+    }
+    realtime.apply_kv6([report(1, &ago(10), (52.145, 5.11))]);
+    let LiveMessage::Update { vehicles } = receive(&mut client).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(vehicles[0].latitude, 52.145);
+}
+
+#[tokio::test]
 async fn updates_carry_the_way_along_the_shape_when_a_trail_is_asked_for() {
     let realtime = Arc::new(RealtimeState::new());
     let mut wanted = realtime.wanted_shapes();

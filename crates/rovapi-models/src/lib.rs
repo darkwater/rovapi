@@ -988,6 +988,24 @@ impl Bounds {
             && self.min_lon <= self.max_lon
     }
 
+    /// The least bounds with both of these `(latitude, longitude)` places.
+    pub fn spanning(one: (f64, f64), other: (f64, f64)) -> Self {
+        Self {
+            min_lat: one.0.min(other.0),
+            min_lon: one.1.min(other.1),
+            max_lat: one.0.max(other.0),
+            max_lon: one.1.max(other.1),
+        }
+    }
+
+    /// Whether these bounds and `other` have any place in common.
+    pub fn overlaps(&self, other: &Bounds) -> bool {
+        self.min_lat <= other.max_lat
+            && self.max_lat >= other.min_lat
+            && self.min_lon <= other.max_lon
+            && self.max_lon >= other.min_lon
+    }
+
     /// Whether `inner` lies wholly within these bounds.
     pub fn covers(&self, inner: &Bounds) -> bool {
         self.min_lat <= inner.min_lat
@@ -1042,13 +1060,15 @@ pub struct Waypoint(pub f64, pub f64, pub Timestamp);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveMessage {
-    /// Every vehicle currently inside the bounds. Replaces what the client
-    /// had; sent after each subscribe, and again if the client fell behind.
+    /// Every vehicle currently inside the bounds, or whose trail (as long as
+    /// asked for) comes through them. Replaces what the client had; sent
+    /// after each subscribe, and again if the client fell behind.
     Snapshot { vehicles: Vec<LivePosition> },
-    /// Vehicles that moved inside, or into, the bounds. Sent as soon as the
-    /// position report is received.
+    /// Vehicles that moved, and are inside the bounds or have a trail that
+    /// comes through them. Sent as soon as the position report is received.
     Update { vehicles: Vec<LivePosition> },
-    /// Vehicles that left the bounds or are no longer tracked.
+    /// Vehicles that left the bounds, trail included, or are no longer
+    /// tracked.
     Remove { ids: Vec<VehicleId> },
     /// The last request could not be handled; the connection stays open.
     Error { message: String },

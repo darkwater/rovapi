@@ -645,14 +645,16 @@ impl RealtimeState {
         }
     }
 
-    /// Every tracked vehicle and train with a position inside the bounds,
-    /// with the run it is on and, when not zero, its path in the
-    /// `trail_seconds` before it got there.
+    /// Every tracked vehicle and train that is inside the bounds, or was in
+    /// the `trail_seconds` before `now`, with the run it is on and, when not
+    /// zero, its path in the `trail_seconds` before its position.
     pub fn live_positions(
         &self,
         bounds: &rovapi_models::Bounds,
         trail_seconds: u32,
+        now: Timestamp,
     ) -> Vec<(LivePosition, Option<LiveRun>)> {
+        let visible_since = now.as_second() - i64::from(trail_seconds);
         let inner = self.read();
         let vehicles = inner.vehicles.iter().filter_map(|(key, vehicle)| {
             let position = vehicle.position?;
@@ -678,7 +680,11 @@ impl RealtimeState {
                 if let Some(at) = history.and_then(History::place) {
                     (live.latitude, live.longitude) = (at.lat, at.lon);
                 }
-                if !bounds.contains(live.latitude, live.longitude) {
+                if !bounds.contains(live.latitude, live.longitude)
+                    && !(trail_seconds > 0
+                        && history
+                            .is_some_and(|history| history.path.crosses(bounds, visible_since)))
+                {
                     return None;
                 }
                 if trail_seconds > 0
@@ -1945,7 +1951,7 @@ mod tests {
             max_lat: 52.1,
             max_lon: 5.1,
         };
-        assert_eq!(state.live_positions(&bounds, 0).len(), 1);
+        assert_eq!(state.live_positions(&bounds, 0, Timestamp::now()).len(), 1);
 
         state.prune("2026-12-04T11:00:00Z".parse().unwrap());
         let batch = live.try_recv().unwrap();
@@ -1956,7 +1962,11 @@ mod tests {
                 last: LatLon::new(52.001, 5.0)
             }]
         );
-        assert!(state.live_positions(&bounds, 0).is_empty());
+        assert!(
+            state
+                .live_positions(&bounds, 0, Timestamp::now())
+                .is_empty()
+        );
     }
 
     #[test]
