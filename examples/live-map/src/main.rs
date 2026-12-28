@@ -465,7 +465,9 @@ impl LiveMap {
         egui::Area::new(egui::Id::unique("status"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 10.0))
             .show(context, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(status));
+                // On one line: the area is as wide as its last text was.
+                egui::Frame::popup(ui.style())
+                    .show(ui, |ui| ui.add(egui::Label::new(status).extend()));
             });
         // In the map's own corners, clear of the details panel.
         egui::Area::new(egui::Id::unique("shown"))
