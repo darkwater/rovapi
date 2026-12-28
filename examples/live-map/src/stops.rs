@@ -353,25 +353,30 @@ fn ring(at: Pos2, half: f32, width: f32, colour: Color32) -> Shape {
     )
 }
 
-/// Marks the stop the pointer is on, with an arrow the way its vehicles
-/// leave, if they all leave the same way.
-pub fn hover(marker: &Marker<'_>, half: f32, colour: Color32) -> Vec<Shape> {
-    let ring_half = half + 3.0;
-    let mut shapes = vec![ring(marker.at, ring_half, 2.0, colour)];
-    if let Some(bearing) = marker.stop.bearing {
-        let (east, north) = (bearing as f32).to_radians().sin_cos();
-        let ahead = Vec2::new(east, -north);
-        // From just outside the ring, also over its corners.
-        let edge = ring_half / ahead.x.abs().max(ahead.y.abs());
-        let base = marker.at + ahead * (edge + 2.0);
-        let side = ahead.rot90() * 3.5;
-        shapes.push(Shape::convex_polygon(
-            vec![base + ahead * 11.0, base + side, base - side],
-            colour.gamma_multiply(0.7),
-            Stroke::NONE,
-        ));
-    }
-    shapes
+/// The ring around the stop the pointer is on.
+pub fn hover_ring(marker: &Marker<'_>, half: f32, colour: Color32) -> Shape {
+    ring(marker.at, half + 3.0, 2.0, colour)
+}
+
+/// How far the arrow reaches from a stop's square, over its side.
+pub const ARROW_REACH: f32 = ARROW_GAP + ARROW_LENGTH;
+/// Clear of the rings around the square.
+const ARROW_GAP: f32 = 10.0;
+const ARROW_LENGTH: f32 = 11.0;
+
+/// An arrow the way a stop's vehicles leave, if they all leave the same way.
+pub fn arrow(marker: &Marker<'_>, half: f32) -> Option<Shape> {
+    let (east, north) = (marker.stop.bearing? as f32).to_radians().sin_cos();
+    let ahead = Vec2::new(east, -north);
+    // As far from the square's corners as from its sides.
+    let edge = half / ahead.x.abs().max(ahead.y.abs());
+    let base = marker.at + ahead * (edge + ARROW_GAP);
+    let side = ahead.rot90() * 3.5;
+    Some(Shape::convex_polygon(
+        vec![base + ahead * ARROW_LENGTH, base + side, base - side],
+        Color32::WHITE,
+        Stroke::NONE,
+    ))
 }
 
 #[cfg(test)]

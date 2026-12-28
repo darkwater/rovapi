@@ -355,7 +355,7 @@ impl LiveMap {
             let hovered = response
                 .hover_pos()
                 .and_then(|at| nearest(at, projected.dots(), &markers));
-            let marks = match hovered {
+            let mut marks = match hovered {
                 Some(Near::Vehicle(dot)) if Some(&dot.vehicle.id) != selected => {
                     tooltip(dot.at, settings.dot_radius + 6.0, &|ui| {
                         look::describe(ui, dot.vehicle);
@@ -366,13 +366,21 @@ impl LiveMap {
                     if Some(&marker.stop.id) != selected_stop.map(|stop| &stop.id) =>
                 {
                     // Clear of the arrow.
-                    tooltip(marker.at, half + 19.0, &|ui| {
+                    tooltip(marker.at, half + stops::ARROW_REACH + 3.0, &|ui| {
                         look::describe_stop(ui, marker.stop);
                     });
-                    stops::hover(marker, half, highlight)
+                    let ring = stops::hover_ring(marker, half, highlight);
+                    std::iter::once(ring)
+                        .chain(stops::arrow(marker, half))
+                        .collect()
                 }
                 _ => Vec::new(),
             };
+            // The selected stop keeps its arrow.
+            let selected_marker = markers
+                .iter()
+                .find(|marker| Some(&marker.stop.id) == selected_stop.map(|stop| &stop.id));
+            marks.extend(selected_marker.and_then(|marker| stops::arrow(marker, half)));
             let stats = projected.stats;
             let layers = projected.layers(selected, ui.pixels_per_point());
             // Within the map, not over panels beside it. From the bottom up:
