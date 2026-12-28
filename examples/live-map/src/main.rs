@@ -343,26 +343,32 @@ impl LiveMap {
                 });
             // What the pointer is on is marked, unless it is selected.
             let highlight = ui.visuals().strong_text_color();
-            let tooltip = |at| {
+            let tooltip = |at, gap, describe: &dyn Fn(&mut egui::Ui)| {
                 egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, at)
+                    .gap(gap)
+                    .show(|ui| {
+                        // As wide as its text, not as the last tooltip was.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        describe(ui);
+                    });
             };
             let hovered = response
                 .hover_pos()
                 .and_then(|at| nearest(at, projected.dots(), &markers));
             let marks = match hovered {
                 Some(Near::Vehicle(dot)) if Some(&dot.vehicle.id) != selected => {
-                    tooltip(dot.at)
-                        .gap(settings.dot_radius + 6.0)
-                        .show(|ui| look::describe(ui, dot.vehicle));
+                    tooltip(dot.at, settings.dot_radius + 6.0, &|ui| {
+                        look::describe(ui, dot.vehicle);
+                    });
                     vec![settings.hover_ring(dot.at, highlight)]
                 }
                 Some(Near::Stop(marker))
                     if Some(&marker.stop.id) != selected_stop.map(|stop| &stop.id) =>
                 {
-                    tooltip(marker.at)
-                        // Clear of the arrow.
-                        .gap(half + 19.0)
-                        .show(|ui| look::describe_stop(ui, marker.stop));
+                    // Clear of the arrow.
+                    tooltip(marker.at, half + 19.0, &|ui| {
+                        look::describe_stop(ui, marker.stop);
+                    });
                     stops::hover(marker, half, highlight)
                 }
                 _ => Vec::new(),
