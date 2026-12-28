@@ -271,7 +271,7 @@ impl LiveMap {
                 .filter(|dot| Some(&dot.vehicle.id) != selected)
                 .map(|dot| (dot.vehicle, dot.at));
             let stats = projected.stats;
-            let layers = projected.layers(selected);
+            let layers = projected.layers(selected, ui.pixels_per_point());
             // Within the map, not over panels beside it. Other vehicles go
             // lowest; then the selected vehicle's route and stops (no paths
             // are drawn while one is selected), its dot, and the ring of the

@@ -21,9 +21,10 @@ const TAP_RADIUS: f32 = 64.0;
 
 /// The ring of an estimated vehicle's dot, as a share of the dot's radius.
 const RING_SHARE: f32 = 0.45;
-/// Rings with less than this many points of black in them are not told from
-/// dots, only murkier: estimated vehicles get a dot too then.
-const MIN_HOLE_RADIUS: f32 = 1.25;
+/// Rings smaller than this, in pixels of the screen, cannot be told from
+/// dots, they only look murkier: estimated vehicles get a dot too then. It is
+/// not in points, as dense screens show smaller rings well.
+const MIN_RING_PIXELS: f32 = 2.25;
 
 /// How paths and vehicles are drawn; adjustable in the debug window.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -101,12 +102,13 @@ pub struct Dot<'a> {
 
 impl Dot<'_> {
     /// A dot for a reported position; a ring of the same size, black inside,
-    /// for an estimated one, unless it is too small to tell.
-    fn shape(&self, radius: f32) -> Shape {
-        let ring = radius * RING_SHARE;
-        if self.vehicle.estimated.is_none() || radius - ring < MIN_HOLE_RADIUS {
+    /// for an estimated one, unless it is too small to tell. `radius` is in
+    /// points.
+    fn shape(&self, radius: f32, pixels_per_point: f32) -> Shape {
+        if self.vehicle.estimated.is_none() || radius * pixels_per_point < MIN_RING_PIXELS {
             return Shape::circle_filled(self.at, radius, self.colour);
         }
+        let ring = radius * RING_SHARE;
         Shape::Circle(CircleShape {
             center: self.at,
             // Strokes are centred on the circle.
@@ -335,13 +337,13 @@ impl<'a> Projected<'a> {
     }
 
     /// The paths and dots, the `selected` vehicle's dot ringed and apart.
-    pub fn layers(self, selected: Option<&VehicleId>) -> Layers {
+    pub fn layers(self, selected: Option<&VehicleId>, pixels_per_point: f32) -> Layers {
         let radius = self.dot_radius;
         // Paths below dots.
         let mut others = vec![Shape::mesh(self.paths)];
         let mut chosen = Vec::new();
         for dot in self.dots {
-            let shape = dot.shape(radius);
+            let shape = dot.shape(radius, pixels_per_point);
             if Some(&dot.vehicle.id) == selected {
                 chosen.push(shape);
                 chosen.push(Shape::circle_stroke(
@@ -554,7 +556,7 @@ mod tests {
         assert_eq!(found(45.0), Some(&far));
         assert_eq!(found(50.0 + TAP_RADIUS + 1.0), None);
 
-        let layers = projected.layers(Some(&near.id));
+        let layers = projected.layers(Some(&near.id), 1.0);
         // The paths, and the other vehicle's dot; the selected one's dot and ring.
         assert_eq!((layers.others.len(), layers.selected.len()), (2, 2));
     }
@@ -614,18 +616,18 @@ mod tests {
     #[test]
     fn estimated_vehicles_are_rings_until_too_small() {
         let mut vehicle = at("A:1", 52.0, 5.0);
-        let shape = |vehicle: &LivePosition, radius| {
+        let shape = |vehicle: &LivePosition, radius, pixels_per_point| {
             let dot = Dot {
                 vehicle,
                 at: Pos2::ZERO,
                 colour: Color32::RED,
             };
-            match dot.shape(radius) {
+            match dot.shape(radius, pixels_per_point) {
                 Shape::Circle(circle) => circle,
                 other => panic!("not a circle: {other:?}"),
             }
         };
-        assert_eq!(shape(&vehicle, 3.5).fill, Color32::RED);
+        assert_eq!(shape(&vehicle, 3.5, 1.0).fill, Color32::RED);
         vehicle.estimated = Some(rovapi_models::Estimated {
             basis: rovapi_models::EstimateBasis::Live,
             monitored: None,
@@ -634,10 +636,12 @@ mod tests {
             previous: None,
             next: None,
         });
-        let ring = shape(&vehicle, 3.5);
+        let ring = shape(&vehicle, 3.5, 1.0);
         assert_eq!(ring.fill, Color32::BLACK);
         assert_eq!(ring.stroke.color, Color32::RED);
         assert!((ring.radius + ring.stroke.width / 2.0 - 3.5).abs() < 1e-6);
-        assert_eq!(shape(&vehicle, 1.5).fill, Color32::RED);
+        assert_eq!(shape(&vehicle, 1.5, 1.0).fill, Color32::RED);
+        // The same size in points has twice the pixels on a dense screen.
+        assert_eq!(shape(&vehicle, 1.5, 2.0).fill, Color32::BLACK);
     }
 }
