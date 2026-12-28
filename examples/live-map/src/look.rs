@@ -2,9 +2,9 @@
 //! the short description shown when pointing at it.
 
 use eframe::egui::{Color32, RichText, Ui};
-use rovapi_models::{EstimateBasis, LivePosition, Mode, RouteSummary, Stop};
+use rovapi_models::{EstimateBasis, LivePosition, Mode, RouteSummary, Stop, StopDetails};
 
-use crate::{table::place_name, times};
+use crate::{stop_panel::distinct_lines, table::place_name, times};
 
 /// The least intensity (0 black, 1 white) a vehicle is drawn with. Some
 /// line colours, night buses' especially, are black or navy and vanish on
@@ -141,13 +141,24 @@ pub fn about_stop(stop: &Stop) -> String {
         .join(" · ")
 }
 
-/// A stop's name and what stops there, for a tooltip.
-pub fn describe_stop(ui: &mut Ui, stop: &Stop) {
+/// How many lines a tooltip has on a row.
+const LINES_PER_ROW: usize = 8;
+
+/// A stop's name and what stops there, for a tooltip; its lines once known.
+pub fn describe_stop(ui: &mut Ui, stop: &Stop, details: Option<&StopDetails>) {
     let name = place_name(ui, &stop.name, stop.town.as_deref(), RichText::strong);
     ui.label(name);
     let about = about_stop(stop);
     if !about.is_empty() {
         ui.label(about);
+    }
+    let lines = details.map_or_else(Vec::new, |details| distinct_lines(&details.lines));
+    for row in lines.chunks(LINES_PER_ROW) {
+        ui.horizontal(|ui| {
+            for line in row {
+                ui.label(line_badge(&line.route));
+            }
+        });
     }
 }
 

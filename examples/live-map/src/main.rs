@@ -32,7 +32,7 @@ mod times;
 mod tracks;
 
 use eframe::egui::{self, Pos2};
-use rovapi_models::{Bounds, TripShape};
+use rovapi_models::{Bounds, StopDetails, TripShape};
 use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
 use debug::Debug;
@@ -57,6 +57,8 @@ const BOTTOM_PANEL_SHARE: f32 = 0.55;
 
 /// Trip shapes kept; a shape never changes for a trip.
 const CACHED_SHAPES: usize = 64;
+/// Stops pointed at whose lines are kept.
+const CACHED_STOPS: usize = 256;
 
 /// What the map shows; chosen on the map.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -125,6 +127,8 @@ struct LiveMap {
     stops: stops::StopLayer,
     selection: Option<Selected>,
     shapes: api::Cache<TripShape>,
+    /// The stops pointed at, for their lines.
+    stop_details: api::Cache<StopDetails>,
 }
 
 impl LiveMap {
@@ -152,6 +156,7 @@ impl LiveMap {
             stops: stops::StopLayer::default(),
             selection: None,
             shapes: api::Cache::new(CACHED_SHAPES),
+            stop_details: api::Cache::new(CACHED_STOPS),
         }
     }
 
@@ -303,6 +308,7 @@ impl LiveMap {
         let overlay = vehicle.map(|vehicle| vehicle.overlay());
         let selected = vehicle.map(|vehicle| &vehicle.id);
         let selected_stop = self.selection.as_ref().and_then(Selected::stop);
+        let (api, stop_details) = (&self.api, &self.stop_details);
         let tracks = &self.tracks;
         let full_size = &self.preferences.trails;
         let stop_settings = &self.preferences.stops;
@@ -365,9 +371,10 @@ impl LiveMap {
                 Some(Near::Stop(marker))
                     if Some(&marker.stop.id) != selected_stop.map(|stop| &stop.id) =>
                 {
+                    let details = stop_details.get(ui.ctx(), &api.stop(&marker.stop.id), now);
                     // Clear of the arrow.
                     tooltip(marker.at, half + stops::ARROW_REACH + 3.0, &|ui| {
-                        look::describe_stop(ui, marker.stop);
+                        look::describe_stop(ui, marker.stop, details.as_deref());
                     });
                     let ring = stops::hover_ring(marker, half, highlight);
                     std::iter::once(ring)

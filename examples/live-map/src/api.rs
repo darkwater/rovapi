@@ -74,14 +74,18 @@ impl Client {
         )
     }
 
-    /// The stop with the lines calling there.
+    /// The stop with the lines leaving there in the next day.
     pub fn stop(&self, id: &StopId) -> String {
+        format!("{}?hours=24", self.stop_path(id))
+    }
+
+    fn stop_path(&self, id: &StopId) -> String {
         format!("{}/stops/{}", self.base, encode_path_segment(id.as_str()))
     }
 
     /// What departs from the stop, or from any of a station's platforms.
     pub fn departures(&self, id: &StopId) -> String {
-        format!("{}/departures", self.stop(id))
+        format!("{}/departures", self.stop_path(id))
     }
 
     pub fn shape(&self, id: &TripId) -> String {

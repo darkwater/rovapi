@@ -98,7 +98,7 @@ fn departures_url(api: &api::Client, stop: &StopId) -> impl Fn() -> String + 'st
 }
 
 /// Each line once: the API lists them per direction and destination.
-fn distinct_lines(lines: &[StopLine]) -> Vec<&StopLine> {
+pub fn distinct_lines(lines: &[StopLine]) -> Vec<&StopLine> {
     let mut seen = HashSet::new();
     lines
         .iter()
