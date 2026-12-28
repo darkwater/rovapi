@@ -221,7 +221,7 @@ impl LocationType {
 }
 
 /// Vehicle mode, derived from the GTFS (extended) route type.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Tram,
@@ -340,6 +340,45 @@ pub struct Stop {
     /// The town, for stops whose name does not already say where they are
     /// (`Hoofdstation` in `Groningen`); absent for stations, known by name.
     pub town: Option<String>,
+    /// What calls here, or at any of a station's platforms. Empty when
+    /// nothing does.
+    pub modes: Vec<Mode>,
+    /// Whether at least two lines start here or wait here when they are
+    /// early. Only for stations and stops without one.
+    pub major: bool,
+    /// The colour (`RRGGBB`) of the only line with one that calls here;
+    /// absent when there are none or several.
+    pub line_color: Option<String>,
+}
+
+/// How many stops a map shows, each step adding to the one before, until
+/// the last replaces stations by their platforms and stops.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopDetail {
+    /// Train stations.
+    Train,
+    /// And metro stations.
+    Metro,
+    /// And major stops; see [`Stop::major`].
+    Major,
+    /// Every station, and every stop without one.
+    Places,
+    /// Every platform and stop where vehicles call, instead of stations.
+    Platforms,
+}
+
+impl StopDetail {
+    /// As it is written in a query.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Train => "train",
+            Self::Metro => "metro",
+            Self::Major => "major",
+            Self::Places => "places",
+            Self::Platforms => "platforms",
+        }
+    }
 }
 
 impl Stop {
@@ -535,6 +574,9 @@ pub struct Departure {
     pub stop_sequence: u32,
     pub arrival: Option<Timestamp>,
     pub departure: Option<Timestamp>,
+    /// Seconds since the start of the service day (noon minus 12 hours). May exceed 86400.
+    pub arrival_seconds: Option<u32>,
+    pub departure_seconds: Option<u32>,
     /// Headsign shown at this stop.
     pub headsign: Option<String>,
     /// The trip's final stop.
@@ -579,7 +621,9 @@ pub struct StopCall {
     pub headsign: Option<String>,
     pub pickup: BoardingRule,
     pub drop_off: BoardingRule,
-    pub timepoint: bool,
+    /// Whether a vehicle that is early waits here for its departure time.
+    /// Absent for operators that do not say, and for trains.
+    pub timepoint: Option<bool>,
     /// Distance along the trip shape, in the feed's shape units (metres for OVapi).
     pub shape_distance: Option<f64>,
     /// Present when `date` was given and the trip run has been reported.
@@ -850,6 +894,8 @@ pub struct RectQuery {
     /// Include departing lines; limits the result to [`MAX_RECT_LIMIT_WITH_LINES`].
     #[serde(default)]
     pub lines: bool,
+    /// Only the stops for a map with this much detail; all by default.
+    pub detail: Option<StopDetail>,
     pub from: Option<Timestamp>,
     pub hours: Option<u32>,
 }
@@ -872,6 +918,7 @@ impl RectQuery {
             max_lon: rect.max().x,
             limit,
             lines: false,
+            detail: None,
             from: None,
             hours: None,
         }

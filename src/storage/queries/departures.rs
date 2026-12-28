@@ -209,6 +209,7 @@ fn departure_sql(ids: &DepartureIds) -> String {
 struct DepartureRow {
     stop_sequence: u32,
     arrival_seconds: Option<u32>,
+    departure_seconds: u32,
     departure_at: Timestamp,
     stop_headsign: Option<String>,
     pickup: BoardingRule,
@@ -224,10 +225,14 @@ impl DepartureRow {
     /// query has one.
     fn read(row: &Row<'_>, service_day: ServiceDay, with_to: bool) -> rusqlite::Result<Self> {
         let mut cols = Cols::new(row);
+        let stop_sequence = cols.get()?;
+        let arrival_seconds = cols.get()?;
+        let departure_seconds = cols.get()?;
         Ok(Self {
-            stop_sequence: cols.get()?,
-            arrival_seconds: cols.get()?,
-            departure_at: service_day.at(cols.get()?),
+            stop_sequence,
+            arrival_seconds,
+            departure_seconds,
+            departure_at: service_day.at(departure_seconds),
             stop_headsign: cols.get()?,
             pickup: BoardingRule::from_gtfs(cols.get()?),
             drop_off: BoardingRule::from_gtfs(cols.get()?),
@@ -258,6 +263,8 @@ impl DepartureRow {
             stop_sequence: self.stop_sequence,
             arrival: self.arrival_seconds.map(|seconds| day.at(seconds)),
             departure: Some(self.departure_at),
+            arrival_seconds: self.arrival_seconds,
+            departure_seconds: Some(self.departure_seconds),
             headsign: self
                 .stop_headsign
                 .or_else(|| self.run.trip.headsign.clone()),

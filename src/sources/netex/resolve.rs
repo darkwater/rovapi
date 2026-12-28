@@ -19,6 +19,7 @@ struct RelativeCall {
     departure: Option<f64>,
     boarding: bool,
     alighting: bool,
+    waits: bool,
     distance: Option<f64>,
 }
 
@@ -55,6 +56,11 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
         .iter()
         .map(|line| (line.id.as_str(), line.wheelchair_accessible))
         .collect();
+    // Some operators never mark where vehicles wait: nothing is known then.
+    let marks_waits = raw
+        .patterns
+        .values()
+        .any(|pattern| pattern.points.iter().any(|point| point.waits));
     let mut journeys = Vec::with_capacity(raw.journeys.len());
 
     for j in &raw.journeys {
@@ -113,11 +119,12 @@ pub(super) fn resolve(mut raw: Collected) -> Result<NetexTimetable, ParseError> 
                     departure: c.departure.map(|t| (base + t).round() as u32),
                     boarding: c.boarding,
                     alighting: c.alighting,
+                    waits: marks_waits.then_some(c.waits),
                     distance: c.distance,
                 })
                 .collect()
         } else {
-            passing_calls(&raw, pattern, j, shape_info)
+            passing_calls(&raw, pattern, j, shape_info, marks_waits)
         };
         if calls.len() < 2 {
             tracing::debug!(id = j.id, "journey with fewer than two stops");
@@ -262,6 +269,7 @@ fn relative_calls(
                 departure: (k < last).then_some(departure),
                 boarding,
                 alighting,
+                waits: p.waits,
                 distance: distances.as_ref().map(|d| d[k]),
             });
         }
@@ -298,6 +306,7 @@ fn passing_calls(
     pattern: &Pattern,
     j: &RawJourney,
     shape: Option<&ShapeInfo>,
+    marks_waits: bool,
 ) -> Vec<Call> {
     let distances = point_distances(pattern, shape);
     let last = pattern.points.len().saturating_sub(1);
@@ -328,6 +337,7 @@ fn passing_calls(
             },
             boarding,
             alighting,
+            waits: marks_waits.then_some(p.waits),
             distance: distances.as_ref().map(|d| d[k]),
         });
     }

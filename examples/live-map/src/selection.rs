@@ -5,13 +5,14 @@ use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{self, Color32, RichText};
 use rovapi_models::{
-    CallStatus, Date, EstimateBasis, Estimated, LivePosition, Mode, StopCall, TripDetails, TripId,
-    TripShape, Vehicle, VehicleActivity, VehicleDay, VehicleDayTrip, VehicleId,
+    CallStatus, Date, EstimateBasis, Estimated, LivePosition, Mode, Stop, StopCall, TripDetails,
+    TripId, TripShape, Vehicle, VehicleActivity, VehicleDay, VehicleDayTrip, VehicleId,
 };
 
 use crate::{
     api::{self, Remote},
     look::{self, VehicleLook},
+    stop_panel::StopSelection,
     table::{Columns, Emphasis, place_name},
     times,
 };
@@ -64,22 +65,68 @@ pub struct Overlay {
     pub colour: Color32,
 }
 
-/// A tap on the map: near a vehicle, or away from all of them.
+/// What is selected on the map, its details in the panel.
+pub enum Selected {
+    Vehicle(Box<Selection>),
+    Stop(Box<StopSelection>),
+}
+
+impl Selected {
+    pub fn vehicle(&self) -> Option<&Selection> {
+        match self {
+            Self::Vehicle(vehicle) => Some(vehicle),
+            Self::Stop(_) => None,
+        }
+    }
+
+    pub fn stop(&self) -> Option<&Stop> {
+        match self {
+            Self::Vehicle(_) => None,
+            Self::Stop(selected) => Some(&selected.stop),
+        }
+    }
+}
+
+/// A tap on the map: near a vehicle or a stop, or away from all of them.
 pub enum Tap {
     Vehicle(VehicleId),
+    Stop(Box<Stop>),
     Empty,
 }
 
-/// Selects a tapped vehicle, or follows it again when it was selected
-/// already; a tap away from vehicles clears the selection.
-pub fn apply_tap(selection: &mut Option<Selection>, tap: Tap, api: &api::Client) {
-    match tap {
-        Tap::Vehicle(id) => match selection {
-            Some(selected) if selected.id == id => selected.following = true,
-            _ => *selection = Some(Selection::new(id, api)),
-        },
-        Tap::Empty => *selection = None,
+/// Selects a tapped vehicle or stop, or follows the vehicle again when it
+/// was selected already; a tap away from all clears the selection.
+pub fn apply_tap(selection: &mut Option<Selected>, tap: Tap, api: &api::Client) {
+    match (tap, &mut *selection) {
+        (Tap::Vehicle(id), Some(Selected::Vehicle(selected))) if selected.id == id => {
+            selected.following = true;
+        }
+        (Tap::Stop(stop), Some(Selected::Stop(selected))) if selected.stop.id == stop.id => {}
+        (Tap::Vehicle(id), _) => {
+            *selection = Some(Selected::Vehicle(Box::new(Selection::new(id, api))));
+        }
+        (Tap::Stop(stop), _) => {
+            *selection = Some(Selected::Stop(Box::new(StopSelection::new(*stop, api))));
+        }
+        (Tap::Empty, _) => *selection = None,
     }
+}
+
+/// The top of the panel: what `title` adds, on one line with a button to
+/// close it. Returns false when that was clicked.
+pub fn title_bar(ui: &mut egui::Ui, title: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut open = true;
+    // The close button on the right, placed first, so a long title truncates
+    // instead of pushing it away.
+    egui::Sides::new()
+        .shrink_left()
+        .truncate()
+        .show(ui, title, |ui| {
+            if ui.button("✕").on_hover_text("Close").clicked() {
+                open = false;
+            }
+        });
+    open
 }
 
 impl Selection {
@@ -152,36 +199,25 @@ impl Selection {
     /// The panel's contents, times with seconds or not. Returns false when
     /// it was closed.
     pub fn show(&mut self, ui: &mut egui::Ui, times: times::Format) -> bool {
-        let mut open = true;
         let live = self.live.as_ref();
-        // One line: the close button on the right, placed first, so a long
-        // title truncates instead of pushing it away.
-        egui::Sides::new().shrink_left().truncate().show(
-            ui,
-            |ui| {
-                let title = match live {
-                    Some(live) => {
-                        let look = VehicleLook::of(live);
-                        let label = live.line.as_deref().unwrap_or("?");
-                        egui::Frame::new()
-                            .fill(look.colour)
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(label).strong().color(look.text))
-                            });
-                        look.title
-                    }
-                    None => self.id.to_string(),
-                };
-                ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
-            },
-            |ui| {
-                if ui.button("✕").on_hover_text("Close").clicked() {
-                    open = false;
+        let open = title_bar(ui, |ui| {
+            let title = match live {
+                Some(live) => {
+                    let look = VehicleLook::of(live);
+                    let label = live.line.as_deref().unwrap_or("?");
+                    egui::Frame::new()
+                        .fill(look.colour)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(label).strong().color(look.text))
+                        });
+                    look.title
                 }
-            },
-        );
+                None => self.id.to_string(),
+            };
+            ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
+        });
 
         // A failed refresh keeps what was already shown.
         match (self.details.value(), self.details.error()) {
@@ -526,13 +562,30 @@ mod tests {
         let (a, b) = (VehicleId::new("A:1"), VehicleId::new("A:2"));
         let mut selection = None;
         apply_tap(&mut selection, Tap::Vehicle(a.clone()), &api);
-        let selected = selection.as_mut().unwrap();
+        let Some(Selected::Vehicle(selected)) = &mut selection else {
+            panic!("a vehicle is selected");
+        };
         assert!(selected.id == a && selected.following);
         selected.following = false;
         apply_tap(&mut selection, Tap::Vehicle(a.clone()), &api);
-        assert!(selection.as_ref().is_some_and(|s| s.id == a && s.following));
+        let vehicle = |selection: &Option<Selected>| {
+            let vehicle = selection.as_ref().and_then(Selected::vehicle);
+            vehicle.map(|vehicle| (vehicle.id.clone(), vehicle.following))
+        };
+        assert_eq!(vehicle(&selection), Some((a, true)));
         apply_tap(&mut selection, Tap::Vehicle(b.clone()), &api);
-        assert!(selection.as_ref().is_some_and(|s| s.id == b));
+        assert_eq!(vehicle(&selection), Some((b, true)));
+        let stop: Stop = serde_json::from_value(serde_json::json!({
+            "id": "s", "name": "S", "code": null, "latitude": 52.0, "longitude": 5.0,
+            "location_type": "stop", "parent_id": null, "platform_code": null,
+            "wheelchair_boarding": null, "bearing": null, "town": null, "modes": ["bus"],
+            "major": false, "line_color": null
+        }))
+        .unwrap();
+        apply_tap(&mut selection, Tap::Stop(Box::new(stop)), &api);
+        assert_eq!(vehicle(&selection), None);
+        let selected = selection.as_ref().and_then(Selected::stop);
+        assert!(selected.is_some_and(|stop| stop.id == "s"));
         apply_tap(&mut selection, Tap::Empty, &api);
         assert!(selection.is_none());
     }

@@ -16,8 +16,8 @@ use crate::{
 /// in the trails it sends, whose steps can be long where they are straight.
 const MAX_STEP_DEGREES: f64 = 0.02;
 /// How close (in points) the pointer or a tap must be to a vehicle to
-/// describe or select it: generous, for fingers.
-const TAP_RADIUS: f32 = 64.0;
+/// describe or select it, and so for stops: generous, for fingers.
+pub const TAP_RADIUS: f32 = 64.0;
 
 /// The ring of an estimated vehicle's dot, as a share of the dot's radius.
 const RING_SHARE: f32 = 0.45;
@@ -85,6 +85,15 @@ impl Settings {
     }
 }
 
+/// Which vehicles to draw.
+#[derive(Clone, Copy, Debug)]
+pub enum Show<'a> {
+    WithPaths,
+    WithoutPaths,
+    /// The selected one, if any, without its path.
+    Only(Option<&'a VehicleId>),
+}
+
 /// What the last frame drew.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PaintStats {
@@ -97,7 +106,7 @@ pub struct PaintStats {
 pub struct Dot<'a> {
     pub vehicle: &'a LivePosition,
     pub at: Pos2,
-    colour: Color32,
+    pub colour: Color32,
 }
 
 impl Dot<'_> {
@@ -272,14 +281,14 @@ impl Tracks {
         }
     }
 
-    /// The vehicles in view, each at its last position, with (when `paths`)
-    /// the path trailing it faded by age.
+    /// The vehicles in view that are to be shown, each at its last position,
+    /// with the path trailing it (when shown) faded by age.
     pub fn project(
         &self,
         projector: &Projector,
         settings: &Settings,
         pen: Pen,
-        paths: bool,
+        show: Show<'_>,
     ) -> Projected<'_> {
         let now = unix_seconds(Timestamp::now());
         let visible = projector.map_rect().expand(50.0);
@@ -290,6 +299,11 @@ impl Tracks {
         let mut screen = Vec::new();
         let mut path = Vec::new();
         for track in self.tracks.values() {
+            if let Show::Only(id) = show
+                && Some(&track.latest.id) != id
+            {
+                continue;
+            }
             screen.clear();
             screen.extend(track.points.iter().rev().map(|point| {
                 let position = lat_lon(point.latitude, point.longitude);
@@ -299,7 +313,7 @@ impl Tracks {
                 continue;
             }
             let colour = look::colour(&track.latest);
-            if paths {
+            if matches!(show, Show::WithPaths) {
                 fade(&screen, now, colour, settings, &mut path);
                 pen.add_path(&mut mesh, &path);
             }
@@ -326,14 +340,8 @@ impl Tracks {
 }
 
 impl<'a> Projected<'a> {
-    /// The vehicle nearest `point`, if within a finger's reach of it.
-    pub fn nearest(&self, point: Pos2) -> Option<&Dot<'a>> {
-        self.dots
-            .iter()
-            .map(|dot| (dot.at.distance_sq(point), dot))
-            .filter(|(distance, _)| *distance <= TAP_RADIUS * TAP_RADIUS)
-            .min_by(|(a, _), (b, _)| a.total_cmp(b))
-            .map(|(_, dot)| dot)
+    pub fn dots(&self) -> &[Dot<'a>] {
+        &self.dots
     }
 
     /// The paths and dots, the `selected` vehicle's dot ringed and apart.
@@ -547,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn the_nearest_vehicle_within_reach_is_found() {
+    fn the_selected_vehicle_is_drawn_apart() {
         let (near, far) = (at("A:1", 52.0, 5.0), at("A:2", 52.0, 5.0));
         let dot = |vehicle, x| Dot {
             vehicle,
@@ -560,11 +568,6 @@ mod tests {
             dot_radius: 3.0,
             stats: PaintStats::default(),
         };
-        let found = |x| projected.nearest(Pos2::new(x, 0.0)).map(|dot| dot.vehicle);
-        assert_eq!(found(0.0), Some(&near));
-        assert_eq!(found(45.0), Some(&far));
-        assert_eq!(found(50.0 + TAP_RADIUS + 1.0), None);
-
         let layers = projected.layers(Some(&near.id), 1.0);
         // The paths, and the other vehicle's dot; the selected one's dot and ring.
         assert_eq!((layers.others.len(), layers.selected.len()), (2, 2));

@@ -81,13 +81,14 @@ impl<T: Columns> Columns for Option<T> {
 }
 
 impl Columns for Stop {
-    const WIDTH: usize = 11;
+    const WIDTH: usize = 14;
 
     fn columns(s: &str) -> String {
         format!(
             "{s}.source_id, {s}.name, {s}.code, {s}.latitude, {s}.longitude,
              {s}.location_type, {s}_parent.source_id, {s}.platform_code,
-             {s}.wheelchair_boarding, {s}.bearing, {s}.town"
+             {s}.wheelchair_boarding, {s}.bearing, {s}.town,
+             {s}.modes, {s}.major, {s}.line_color"
         )
     }
 
@@ -108,6 +109,9 @@ impl Columns for Stop {
             wheelchair_boarding: gtfs_tristate(cols.get()?),
             bearing: cols.get()?,
             town: cols.get()?,
+            modes: serde_json::from_str(&cols.get::<String>()?).unwrap_or_default(),
+            major: cols.get()?,
+            line_color: cols.get()?,
         })
     }
 }

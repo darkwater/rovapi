@@ -139,6 +139,9 @@ pub struct Call {
     pub departure: Option<u32>,
     pub boarding: bool,
     pub alighting: bool,
+    /// Whether a vehicle that is early waits here for its departure time.
+    /// `None` where the timetable does not mark such stops at all.
+    pub waits: Option<bool>,
     /// Metres along the journey's shape.
     pub distance: Option<f64>,
 }

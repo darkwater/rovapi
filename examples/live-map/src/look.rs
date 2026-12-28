@@ -2,9 +2,9 @@
 //! the short description shown when pointing at it.
 
 use eframe::egui::{Color32, RichText, Ui};
-use rovapi_models::{EstimateBasis, LivePosition, Mode};
+use rovapi_models::{EstimateBasis, LivePosition, Mode, RouteSummary, Stop};
 
-use crate::times;
+use crate::{table::place_name, times};
 
 /// The least intensity (0 black, 1 white) a vehicle is drawn with. Some
 /// line colours, night buses' especially, are black or navy and vanish on
@@ -25,14 +25,9 @@ pub struct VehicleLook {
 impl VehicleLook {
     pub fn of(vehicle: &LivePosition) -> Self {
         let colour = colour(vehicle);
-        let text = if colour.intensity() > 0.5 {
-            Color32::BLACK
-        } else {
-            Color32::WHITE
-        };
         Self {
             colour,
-            text,
+            text: text_on(colour),
             title: title(vehicle),
         }
     }
@@ -49,13 +44,18 @@ fn legible(colour: Color32) -> Color32 {
     colour.lerp_to_gamma(Color32::WHITE, mix)
 }
 
-/// The colour of a vehicle: its line's colour when the operator publishes
-/// one, otherwise a muted colour for its mode, so the two are not confused.
+/// The colour of a vehicle: its line's.
 pub fn colour(vehicle: &LivePosition) -> Color32 {
-    if let Some(colour) = vehicle.color.as_deref().and_then(parse_hex) {
-        return legible(colour);
+    line_colour(vehicle.color.as_deref(), vehicle.mode)
+}
+
+/// The colour of a line: the one its operator publishes, if any, otherwise a
+/// muted colour for its mode, so the two are not confused.
+fn line_colour(published: Option<&str>, mode: Option<Mode>) -> Color32 {
+    if let Some(colour) = published.and_then(published_colour) {
+        return colour;
     }
-    match vehicle.mode {
+    match mode {
         Some(Mode::Bus | Mode::Trolleybus) => Color32::from_rgb(0x7d, 0x8a, 0xa3),
         Some(Mode::Tram | Mode::CableTram) => Color32::from_rgb(0xa8, 0x7f, 0x86),
         Some(Mode::Metro | Mode::Monorail) => Color32::from_rgb(0x94, 0x88, 0xad),
@@ -64,6 +64,30 @@ pub fn colour(vehicle: &LivePosition) -> Color32 {
         // Runs that are not in the schedule, and rarer modes.
         _ => Color32::from_rgb(0x8c, 0x8c, 0x8c),
     }
+}
+
+/// A line colour as operators publish them, legible on the map.
+pub fn published_colour(hex: &str) -> Option<Color32> {
+    parse_hex(hex).map(legible)
+}
+
+/// The colour of text on `background`.
+fn text_on(background: Color32) -> Color32 {
+    if background.intensity() > 0.5 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// A line's number on its colour.
+pub fn line_badge(route: &RouteSummary) -> RichText {
+    let colour = line_colour(route.color.as_deref(), Some(route.mode));
+    let name = route.short_name.as_deref().unwrap_or("?");
+    RichText::new(format!("\u{a0}{name}\u{a0}"))
+        .strong()
+        .color(text_on(colour))
+        .background_color(colour)
 }
 
 /// `RRGGBB`, as GTFS route colours are written.
@@ -100,6 +124,30 @@ pub fn title(vehicle: &LivePosition) -> String {
         (Some(mode), Some(line)) => format!("{} {line}", mode_name(mode)),
         (Some(mode), None) => mode_name(mode).to_owned(),
         (None, _) => "Not on a scheduled trip".to_owned(),
+    }
+}
+
+/// What stops there and at which platform: "Platform 5 · Train".
+pub fn about_stop(stop: &Stop) -> String {
+    let platform = stop
+        .platform_code
+        .as_ref()
+        .map(|platform| format!("Platform {platform}"));
+    let modes = stop.modes.iter().map(|&mode| mode_name(mode).to_owned());
+    platform
+        .into_iter()
+        .chain(modes)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// A stop's name and what stops there, for a tooltip.
+pub fn describe_stop(ui: &mut Ui, stop: &Stop) {
+    let name = place_name(ui, &stop.name, stop.town.as_deref(), RichText::strong);
+    ui.label(name);
+    let about = about_stop(stop);
+    if !about.is_empty() {
+        ui.label(about);
     }
 }
 

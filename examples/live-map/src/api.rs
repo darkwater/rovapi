@@ -7,11 +7,13 @@ use std::{
 };
 
 use eframe::egui;
-use rovapi_models::{Date, TripId, VehicleId, encode_path_segment};
+use rovapi_models::{Bounds, Date, StopDetail, StopId, TripId, VehicleId, encode_path_segment};
 use serde::de::DeserializeOwned;
 
 /// Seconds before a failed fetch is tried again.
 const RETRY_SECONDS: f64 = 30.0;
+/// The most stops asked for at once, far more than fit on a screen.
+const MAX_STOPS: usize = 5_000;
 
 /// Where the HTTP API's resources are.
 pub struct Client {
@@ -56,6 +58,32 @@ impl Client {
         format!("{}?date={date}", self.trip_path(id))
     }
 
+    /// The stops within `bounds` for a map with this much detail.
+    pub fn stops(&self, bounds: &Bounds, detail: StopDetail) -> String {
+        let Bounds {
+            min_lat,
+            min_lon,
+            max_lat,
+            max_lon,
+        } = bounds;
+        format!(
+            "{}/stops/in-rect?min_lat={min_lat}&min_lon={min_lon}&max_lat={max_lat}\
+             &max_lon={max_lon}&limit={MAX_STOPS}&detail={}",
+            self.base,
+            detail.as_str()
+        )
+    }
+
+    /// The stop with the lines calling there.
+    pub fn stop(&self, id: &StopId) -> String {
+        format!("{}/stops/{}", self.base, encode_path_segment(id.as_str()))
+    }
+
+    /// What departs from the stop, or from any of a station's platforms.
+    pub fn departures(&self, id: &StopId) -> String {
+        format!("{}/departures", self.stop(id))
+    }
+
     pub fn shape(&self, id: &TripId) -> String {
         format!("{}/shape", self.trip_path(id))
     }
@@ -93,7 +121,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// when first polled and again every so often, the last one kept through
 /// failed refreshes.
 pub struct Remote<T> {
-    url: String,
+    /// Where to fetch it from, asked for each time.
+    url: Box<dyn Fn() -> String>,
     /// Seconds between fetches, on the UI's clock.
     every: f64,
     requested_at: f64,
@@ -113,8 +142,13 @@ struct Received<T> {
 
 impl<T: DeserializeOwned + Send + Sync + 'static> Remote<T> {
     pub fn new(url: String, every: f64) -> Self {
+        Self::changing(move || url.clone(), every)
+    }
+
+    /// A value whose URL depends on the time.
+    pub fn changing(url: impl Fn() -> String + 'static, every: f64) -> Self {
         Self {
-            url,
+            url: Box::new(url),
             every,
             requested_at: f64::NEG_INFINITY,
             sent: 0,
@@ -134,8 +168,8 @@ impl<T: DeserializeOwned + Send + Sync + 'static> Remote<T> {
             self.sent += 1;
             let request = self.sent;
             let shared = Arc::clone(&self.shared);
-            let url = self.url.clone();
-            fetch_json::<T>(context, self.url.clone(), move |result| {
+            let url = (self.url)();
+            fetch_json::<T>(context, url.clone(), move |result| {
                 if let Err(error) = &result {
                     log::warn!("could not fetch {url}: {error}");
                 }

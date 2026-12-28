@@ -190,7 +190,7 @@ impl SqliteStore {
                     headsign: cols.get()?,
                     pickup: BoardingRule::from_gtfs(cols.get()?),
                     drop_off: BoardingRule::from_gtfs(cols.get()?),
-                    timepoint: cols.get::<Option<u8>>()? != Some(0),
+                    timepoint: cols.get()?,
                     shape_distance: cols.get()?,
                     realtime: None,
                 })

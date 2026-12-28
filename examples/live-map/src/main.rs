@@ -4,9 +4,11 @@
 //!
 //! The background is CARTO Dark Matter (see `basemap`).
 //!
-//! Tapping a vehicle selects it: a panel shows its details, on the right
-//! in landscape or below the map in portrait, where the map then follows
-//! the vehicle.
+//! Stops are squares, more of them the further the map is zoomed in.
+//!
+//! Tapping a vehicle or a stop selects it: a panel shows its details, on the
+//! right in landscape or below the map in portrait. The map follows a
+//! selected vehicle.
 //!
 //! Holding Ctrl+Shift+Alt, or touching with five fingers, toggles a debug
 //! window with statistics and drawing options.
@@ -22,20 +24,22 @@ mod live;
 mod look;
 mod route;
 mod selection;
+mod stop_panel;
+mod stops;
 mod stroke;
 mod table;
 mod times;
 mod tracks;
 
-use eframe::egui;
+use eframe::egui::{self, Pos2};
 use rovapi_models::{Bounds, TripShape};
 use walkers::{HttpTiles, Map, MapMemory, Projector, lat_lon};
 
 use debug::Debug;
 use live::LiveStream;
-use selection::{Selection, Tap};
+use selection::{Selected, Tap};
 use stroke::Pen;
-use tracks::{PaintStats, Tracks};
+use tracks::{Dot, PaintStats, Show, TAP_RADIUS, Tracks};
 
 const DEFAULT_URL: &str = "wss://rovapi.dark.red/vehicles/live";
 
@@ -54,12 +58,31 @@ const BOTTOM_PANEL_SHARE: f32 = 0.55;
 /// Trip shapes kept; a shape never changes for a trip.
 const CACHED_SHAPES: usize = 64;
 
-/// What can be adjusted (in the debug window, for now): how trails are
-/// drawn and how times are shown.
+/// What the map shows; chosen on the map.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Shown {
+    pub vehicles: bool,
+    pub stops: bool,
+}
+
+impl Default for Shown {
+    fn default() -> Self {
+        Self {
+            vehicles: true,
+            stops: true,
+        }
+    }
+}
+
+/// What can be adjusted (mostly in the debug window, for now): what is on the
+/// map, how it is drawn and how times are shown.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub shown: Shown,
     pub trails: tracks::Settings,
+    pub stops: stops::Settings,
     pub times: times::Format,
 }
 
@@ -99,7 +122,8 @@ struct LiveMap {
     preferences: Preferences,
     tracks: Tracks,
     debug: Debug,
-    selection: Option<Selection>,
+    stops: stops::StopLayer,
+    selection: Option<Selected>,
     shapes: api::Cache<TripShape>,
 }
 
@@ -125,6 +149,7 @@ impl LiveMap {
             preferences: saved.preferences(),
             tracks: Tracks::default(),
             debug: Debug::default(),
+            stops: stops::StopLayer::default(),
             selection: None,
             shapes: api::Cache::new(CACHED_SHAPES),
         }
@@ -142,6 +167,29 @@ impl LiveMap {
                 .apply(message, self.preferences.trails.fade_seconds);
         }
     }
+}
+
+/// What the pointer is on.
+enum Near<'a> {
+    Vehicle(&'a Dot<'a>),
+    Stop(&'a stops::Marker<'a>),
+}
+
+/// The vehicle or stop nearest `point`, if within a finger's reach of it.
+fn nearest<'a>(
+    point: Pos2,
+    dots: &'a [Dot<'a>],
+    stops: &'a [stops::Marker<'a>],
+) -> Option<Near<'a>> {
+    let dots = dots.iter().map(|dot| (dot.at, Near::Vehicle(dot)));
+    let stops = stops.iter().map(|stop| (stop.at, Near::Stop(stop)));
+    // Of several at the same distance the first is taken: vehicles, as they
+    // are on top.
+    dots.chain(stops)
+        .map(|(at, near)| (at.distance_sq(point), near))
+        .filter(|(distance, _)| *distance <= TAP_RADIUS * TAP_RADIUS)
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, near)| near)
 }
 
 /// The area the map shows.
@@ -197,32 +245,47 @@ impl eframe::App for LiveMap {
 }
 
 impl LiveMap {
-    /// The selected vehicle's details: beside the map when there is room,
-    /// below it on tall screens, where the map then follows the vehicle.
+    /// Details of the selected vehicle or stop: beside the map when there is
+    /// room, below it on tall screens. The map follows a selected vehicle.
     fn panel(&mut self, ui: &mut egui::Ui, now: f64) {
         let Some(selection) = &mut self.selection else {
             return;
         };
         let context = ui.ctx().clone();
-        selection.refresh(&context, &self.api, &self.shapes, now);
-        selection.remember(self.tracks.latest(&selection.id));
+        let key = match &mut *selection {
+            Selected::Vehicle(vehicle) => {
+                vehicle.refresh(&context, &self.api, &self.shapes, now);
+                vehicle.remember(self.tracks.latest(&vehicle.id));
+                vehicle.id.to_string()
+            }
+            Selected::Stop(stop) => {
+                stop.refresh(&context, now);
+                stop.stop.id.to_string()
+            }
+        };
         let portrait = ui.available_height() > ui.available_width();
         let panel = if portrait {
-            egui::Panel::bottom("vehicle").exact_size(ui.available_height() * BOTTOM_PANEL_SHARE)
+            egui::Panel::bottom("details").exact_size(ui.available_height() * BOTTOM_PANEL_SHARE)
         } else {
-            egui::Panel::right("vehicle").exact_size(SIDE_PANEL_WIDTH)
+            egui::Panel::right("details").exact_size(SIDE_PANEL_WIDTH)
         };
         let times = self.preferences.times;
         let open = panel
             .resizable(false)
             .show(ui, |ui| {
+                // Each has its own place in its list.
                 egui::ScrollArea::vertical()
-                    .show(ui, |ui| selection.show(ui, times))
+                    .id_salt(key)
+                    .show(ui, |ui| match &mut *selection {
+                        Selected::Vehicle(vehicle) => vehicle.show(ui, times),
+                        Selected::Stop(stop) => stop.show(ui, times),
+                    })
                     .inner
             })
             .inner;
-        if let Some(live) = selection.live()
-            && selection.following
+        if let Some(vehicle) = selection.vehicle()
+            && let Some(live) = vehicle.live()
+            && vehicle.following
         {
             self.memory
                 .center_at(lat_lon(live.latitude, live.longitude));
@@ -232,14 +295,24 @@ impl LiveMap {
         }
     }
 
-    /// The map with the vehicles and the selected one's route; handles taps
-    /// and panning, and keeps the subscription around the viewport. Returns
-    /// what was drawn and where.
+    /// The map with the vehicles, the stops and the selected vehicle's route;
+    /// handles taps and panning, and keeps what is fetched around the
+    /// viewport. Returns what was drawn and where.
     fn map(&mut self, ui: &mut egui::Ui, now: f64) -> (PaintStats, egui::Rect) {
-        let overlay = self.selection.as_ref().map(Selection::overlay);
+        let vehicle = self.selection.as_ref().and_then(Selected::vehicle);
+        let overlay = vehicle.map(|vehicle| vehicle.overlay());
+        let selected = vehicle.map(|vehicle| &vehicle.id);
+        let selected_stop = self.selection.as_ref().and_then(Selected::stop);
         let tracks = &self.tracks;
         let full_size = &self.preferences.trails;
-        let selected = self.selection.as_ref().map(|selection| &selection.id);
+        let stop_settings = &self.preferences.stops;
+        let shown = self.preferences.shown;
+        let stops: &[_] = if shown.stops { self.stops.stops() } else { &[] };
+        let special = stops::Special {
+            trip: overlay.as_ref().and_then(|overlay| overlay.trip.as_deref()),
+            vehicle_selected: selected.is_some(),
+            selected: selected_stop,
+        };
         let map = Map::new(
             Some(&mut self.tiles),
             &mut self.memory,
@@ -250,51 +323,97 @@ impl LiveMap {
         .show(ui, |ui, response, projector, memory| {
             // Smaller when zoomed out, where more vehicles share the screen.
             let settings = &full_size.at_zoom(memory.zoom());
+            let half = stop_settings.half_side(full_size.scale(memory.zoom()));
             // With a vehicle selected, its route shows instead of any paths.
-            let projected = tracks.project(
-                projector,
-                settings,
-                Pen::for_screen(ui.ctx()),
-                selected.is_none(),
-            );
+            let show = match selected {
+                _ if !shown.vehicles => Show::Only(selected),
+                Some(_) => Show::WithoutPaths,
+                None => Show::WithPaths,
+            };
+            let projected = tracks.project(projector, settings, Pen::for_screen(ui.ctx()), show);
+            let markers = stops::place(projector, stops, special);
             let tap = response
                 .clicked()
                 .then(|| response.interact_pointer_pos())
                 .flatten()
-                .map(|at| match projected.nearest(at) {
-                    Some(dot) => Tap::Vehicle(dot.vehicle.id.clone()),
+                .map(|at| match nearest(at, projected.dots(), &markers) {
+                    Some(Near::Vehicle(dot)) => Tap::Vehicle(dot.vehicle.id.clone()),
+                    Some(Near::Stop(marker)) => Tap::Stop(Box::new(marker.stop.clone())),
                     None => Tap::Empty,
                 });
+            // What the pointer is on is marked, unless it is selected.
+            let highlight = ui.visuals().strong_text_color();
+            let tooltip = |at| {
+                egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, at)
+            };
             let hovered = response
                 .hover_pos()
-                .and_then(|at| projected.nearest(at))
-                .filter(|dot| Some(&dot.vehicle.id) != selected)
-                .map(|dot| (dot.vehicle, dot.at));
+                .and_then(|at| nearest(at, projected.dots(), &markers));
+            let marks = match hovered {
+                Some(Near::Vehicle(dot)) if Some(&dot.vehicle.id) != selected => {
+                    tooltip(dot.at)
+                        .gap(settings.dot_radius + 6.0)
+                        .show(|ui| look::describe(ui, dot.vehicle));
+                    vec![settings.hover_ring(dot.at, highlight)]
+                }
+                Some(Near::Stop(marker))
+                    if Some(&marker.stop.id) != selected_stop.map(|stop| &stop.id) =>
+                {
+                    tooltip(marker.at)
+                        // Clear of the arrow.
+                        .gap(half + 19.0)
+                        .show(|ui| look::describe_stop(ui, marker.stop));
+                    stops::hover(marker, half, highlight)
+                }
+                _ => Vec::new(),
+            };
             let stats = projected.stats;
             let layers = projected.layers(selected, ui.pixels_per_point());
-            // Within the map, not over panels beside it. Other vehicles go
-            // lowest; then the selected vehicle's route and stops (no paths
-            // are drawn while one is selected), its dot, and the ring of the
-            // vehicle the pointer is on.
+            // Within the map, not over panels beside it. From the bottom up:
+            // the selected vehicle's route, stops, vehicles, the selected
+            // one, and the mark of what the pointer is on.
             let painter = ui.painter().with_clip_rect(projector.map_rect());
-            painter.extend(layers.others);
             if let Some(overlay) = &overlay {
                 route::paint(&painter, projector, overlay, settings);
             }
+            painter.extend(stops::squares(
+                &markers,
+                stop_settings.colours,
+                half,
+                selected_stop.map(|stop| &stop.id),
+            ));
+            painter.extend(layers.others);
             painter.extend(layers.selected);
-            if let Some((vehicle, at)) = hovered {
-                painter.add(settings.hover_ring(at, ui.visuals().strong_text_color()));
-                egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, at)
-                    .gap(settings.dot_radius + 6.0)
-                    .show(|ui| look::describe(ui, vehicle));
-            }
-            (viewport(projector), tap, stats, projector.map_rect())
+            painter.extend(marks);
+            let hidden_stop = selected_stop.filter(|stop| {
+                !markers.iter().any(|marker| {
+                    marker.stop.id == stop.id
+                        && projector.map_rect().shrink(half).contains(marker.at)
+                })
+            });
+            let hidden_stop = hidden_stop.and_then(|stop| stop.latitude.zip(stop.longitude));
+            (
+                viewport(projector),
+                tap,
+                stats,
+                projector.map_rect(),
+                hidden_stop,
+            )
         });
-        let (viewport, tap, paint, map_rect) = map.inner;
+        let (viewport, tap, paint, map_rect, hidden_stop) = map.inner;
+        // The panel that opens for a stop can cover it: bring it back into
+        // view, once.
+        if let Some(Selected::Stop(stop)) = &mut self.selection
+            && !std::mem::replace(&mut stop.revealed, true)
+            && let Some((latitude, longitude)) = hidden_stop
+        {
+            self.memory.center_at(lat_lon(latitude, longitude));
+            ui.ctx().request_repaint();
+        }
         // Panning by hand stops following; pinching to zoom does not.
         let panned = map.response.dragged() && ui.ctx().multi_touch().is_none();
-        if panned && let Some(selection) = &mut self.selection {
-            selection.following = false;
+        if panned && let Some(Selected::Vehicle(vehicle)) = &mut self.selection {
+            vehicle.following = false;
         }
         self.live.follow(
             ui.ctx(),
@@ -302,14 +421,19 @@ impl LiveMap {
             self.preferences.trails.fade_seconds,
             now,
         );
+        if self.preferences.shown.stops {
+            let detail = self.preferences.stops.detail(self.memory.zoom());
+            self.stops
+                .follow(ui.ctx(), &self.api, detail, viewport, now);
+        }
         if let Some(tap) = tap {
             selection::apply_tap(&mut self.selection, tap, &self.api);
         }
         (paint, map_rect)
     }
 
-    /// What floats over the map: the debug window, the connection's status
-    /// and the map's credits.
+    /// What floats over the map: the debug window, the connection's status,
+    /// what to show and the map's credits.
     fn hud(
         &mut self,
         context: &egui::Context,
@@ -319,6 +443,7 @@ impl LiveMap {
     ) {
         let zoom = self.memory.zoom();
         let (vehicles, points) = (self.tracks.len(), self.tracks.points());
+        let stop_detail = self.preferences.stops.detail(zoom);
         self.debug.show(
             context,
             &mut self.preferences,
@@ -326,6 +451,8 @@ impl LiveMap {
                 cpu_seconds: frame.info().cpu_usage,
                 paint,
                 vehicles,
+                stops: self.stops.stops().len(),
+                stop_detail,
                 points,
                 stream: &self.live.stats,
                 zoom,
@@ -340,7 +467,19 @@ impl LiveMap {
             .show(context, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(status));
             });
-        // In the map's own corner, clear of the details panel.
+        // In the map's own corners, clear of the details panel.
+        egui::Area::new(egui::Id::unique("shown"))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(map_rect.right_top() + egui::vec2(-10.0, 10.0))
+            .show(context, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let shown = &mut self.preferences.shown;
+                        ui.toggle_value(&mut shown.vehicles, "Vehicles");
+                        ui.toggle_value(&mut shown.stops, "Stops");
+                    });
+                });
+            });
         egui::Area::new(egui::Id::unique("credits"))
             .pivot(egui::Align2::RIGHT_BOTTOM)
             .fixed_pos(map_rect.right_bottom() - egui::vec2(6.0, 4.0))
@@ -396,6 +535,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_nearest_vehicle_or_stop_within_reach_is_found() {
+        let vehicle: rovapi_models::LivePosition = serde_json::from_value(serde_json::json!({
+            "id": "A:1", "latitude": 52.0, "longitude": 5.0,
+            "observed_at": "2026-12-05T12:00:00Z"
+        }))
+        .unwrap();
+        let stop: rovapi_models::Stop = serde_json::from_value(serde_json::json!({
+            "id": "s", "name": "S", "code": null, "latitude": 52.0, "longitude": 5.0,
+            "location_type": "stop", "parent_id": null, "platform_code": null,
+            "wheelchair_boarding": null, "bearing": null, "town": null, "modes": [],
+            "major": false, "line_color": null
+        }))
+        .unwrap();
+        let dots = [Dot {
+            vehicle: &vehicle,
+            at: Pos2::new(10.0, 0.0),
+            colour: egui::Color32::WHITE,
+        }];
+        let stops = [10.0, 50.0].map(|x| stops::Marker {
+            stop: &stop,
+            at: Pos2::new(x, 0.0),
+            part: stops::Part::Plain,
+        });
+        let found = |x| match nearest(Pos2::new(x, 0.0), &dots, &stops) {
+            Some(Near::Vehicle(dot)) => Some(("vehicle", dot.at.x)),
+            Some(Near::Stop(marker)) => Some(("stop", marker.at.x)),
+            None => None,
+        };
+        // At the same place, the vehicle is on top.
+        assert_eq!(found(0.0), Some(("vehicle", 10.0)));
+        assert_eq!(found(45.0), Some(("stop", 50.0)));
+        assert_eq!(found(50.0 + TAP_RADIUS + 1.0), None);
+    }
 
     #[test]
     fn a_time_format_saved_alone_is_kept() {

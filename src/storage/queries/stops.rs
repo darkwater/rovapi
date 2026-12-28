@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use rovapi_models::{Bounds, NearbyStop, Stop, StopDetails, StopWithLines, StopsInRect};
+use rovapi_models::{
+    Bounds, NearbyStop, Stop, StopDetail, StopDetails, StopWithLines, StopsInRect,
+};
 use rusqlite::{OptionalExtension, Row, params};
 
 use super::{
@@ -163,15 +165,18 @@ impl SqliteStore {
         bounds: &Bounds,
         limit: usize,
         lines: Option<LinesWindow>,
+        detail: Option<StopDetail>,
     ) -> Result<StopsInRect, StorageError> {
         let mut statement = self.connection.prepare_cached(&format!(
             "SELECT s.id, {columns}
              FROM stop_spatial AS sp JOIN stops AS s ON s.id = sp.stop_id {joins}
              WHERE sp.min_latitude <= ?3 AND sp.max_latitude >= ?1
                AND sp.min_longitude <= ?4 AND sp.max_longitude >= ?2
+               AND {shown}
              LIMIT ?5",
             columns = Stop::columns("s"),
             joins = Stop::joins("s"),
+            shown = shown_at(detail),
         ))?;
         let rows = statement.query_map(
             params![
@@ -262,6 +267,25 @@ impl SqliteStore {
 }
 
 /// A stop with its internal ID, from `s.id` followed by its columns.
+/// Which stops, `s` in the query, a map with this much detail shows.
+fn shown_at(detail: Option<StopDetail>) -> &'static str {
+    match detail {
+        None => "TRUE",
+        Some(StopDetail::Train) => r#"s.parent_id IS NULL AND s.modes LIKE '%"rail"%'"#,
+        Some(StopDetail::Metro) => {
+            r#"s.parent_id IS NULL AND (s.modes LIKE '%"rail"%' OR s.modes LIKE '%"metro"%')"#
+        }
+        Some(StopDetail::Major) => {
+            r#"s.parent_id IS NULL
+               AND (s.major OR s.modes LIKE '%"rail"%' OR s.modes LIKE '%"metro"%')"#
+        }
+        Some(StopDetail::Places) => "s.parent_id IS NULL AND s.modes != '[]'",
+        Some(StopDetail::Platforms) => {
+            "EXISTS (SELECT 1 FROM pattern_stops AS ps WHERE ps.stop_id = s.id)"
+        }
+    }
+}
+
 fn stop_with_id(row: &Row<'_>) -> rusqlite::Result<(i64, Stop)> {
     let mut cols = Cols::new(row);
     Ok((cols.get()?, cols.take()?))

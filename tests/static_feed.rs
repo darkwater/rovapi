@@ -107,6 +107,25 @@ fn fixture_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/static_feed")
 }
 
+/// A copy of the fixture feed, to add rows to with [`append`].
+fn copy_fixture(temporary: &TemporaryDirectory, name: &str) -> PathBuf {
+    let directory = temporary.0.join(name);
+    fs::create_dir_all(&directory).unwrap();
+    for entry in fs::read_dir(fixture_directory()).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, directory.join(path.file_name().unwrap())).unwrap();
+    }
+    directory
+}
+
+fn append(directory: &Path, name: &str, rows: &str) {
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(directory.join(name))
+        .unwrap();
+    file.write_all(rows.as_bytes()).unwrap();
+}
+
 async fn fixture_app_with(
     temporary: &TemporaryDirectory,
     realtime: Option<Arc<RealtimeState>>,
@@ -1038,19 +1057,8 @@ async fn metrics_report_requests_queries_and_realtime_state() {
 /// The fixture feed plus two trips without a block that one vehicle
 /// runs in turn: EX:8:200 (09:00 to 09:10) and EX:8:202 (09:15 to 09:25).
 fn fixture_without_blocks(temporary: &TemporaryDirectory) -> PathBuf {
-    let directory = temporary.0.join("feed");
-    fs::create_dir_all(&directory).unwrap();
-    for entry in fs::read_dir(fixture_directory()).unwrap() {
-        let path = entry.unwrap().path();
-        fs::copy(&path, directory.join(path.file_name().unwrap())).unwrap();
-    }
-    let append = |name: &str, rows: &str| {
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(directory.join(name))
-            .unwrap();
-        file.write_all(rows.as_bytes()).unwrap();
-    };
+    let directory = copy_fixture(temporary, "feed");
+    let append = |name: &str, rows: &str| append(&directory, name, rows);
     append(
         "trips.txt",
         "route-8,weekday,trip-solo-out,EX:8:200,Noordlaan,200,,0,shape-8,1,,\n\
@@ -1064,6 +1072,112 @@ fn fixture_without_blocks(temporary: &TemporaryDirectory) -> PathBuf {
          trip-solo-back,09:25:00,09:25:00,platform-a,2,1,\n",
     );
     directory
+}
+
+/// Line 9 passes bus-north without waiting, line 8 waits there, and line 7
+/// starts there five times a day.
+fn fixture_with_waits(temporary: &TemporaryDirectory) -> PathBuf {
+    let directory = copy_fixture(temporary, "waits");
+    let append = |name: &str, rows: &str| append(&directory, name, rows);
+    append(
+        "routes.txt",
+        "route-7,example,7,,3,FF0000,\nroute-9,example,9,,3,,\n",
+    );
+    append(
+        "trips.txt",
+        "route-8,weekday,waits,,,,,0,,,,\nroute-9,weekday,passes,,,,,0,,,,\n",
+    );
+    let through = |trip: &str, waits: &str| {
+        format!(
+            "{trip},09:00:00,09:00:00,platform-a,1,,\n\
+             {trip},09:10:00,09:10:00,bus-north,2,{waits},\n\
+             {trip},09:20:00,09:20:00,bus-north-opposite,3,1,\n"
+        )
+    };
+    append("stop_times.txt", &through("waits", "1"));
+    append("stop_times.txt", &through("passes", "0"));
+    for hour in 10..15 {
+        append(
+            "trips.txt",
+            &format!("route-7,weekday,starts-{hour},,,,,0,,,,\n"),
+        );
+        append(
+            "stop_times.txt",
+            &format!(
+                "starts-{hour},{hour}:00:00,{hour}:00:00,bus-north,1,,\n\
+                 starts-{hour},{hour}:10:00,{hour}:10:00,platform-b,2,,\n"
+            ),
+        );
+    }
+    directory
+}
+
+#[tokio::test]
+async fn stops_tell_what_calls_there_and_a_map_gets_those_for_its_detail() {
+    let temporary = TemporaryDirectory::new();
+    let fixture = fixture_with_waits(&temporary);
+    let app = app_from(&temporary, &fixture, None, |_| {}).await;
+
+    let stop = async |id: &str| {
+        json::<rovapi_models::StopDetails>(&app, &format!("/stops/{id}"))
+            .await
+            .stop
+    };
+    let north = stop("bus-north").await;
+    assert_eq!(north.modes, [Mode::Bus]);
+    assert!(north.major, "8 waits and 7 starts there");
+    // Lines 7 and 8 both have a colour.
+    assert_eq!(north.line_color, None);
+    let opposite = stop("bus-north-opposite").await;
+    assert!(!opposite.major, "trips only end there");
+    assert_eq!(opposite.line_color.as_deref(), Some("005AA3"));
+    // A station counts what calls at its platforms.
+    let station = stop("station-ut").await;
+    assert_eq!((station.modes, station.major), (vec![Mode::Bus], false));
+    assert_eq!(stop("NL:S:ut").await.modes, [Mode::Rail]);
+    assert_eq!(stop("NL:S:ut").await.line_color, None);
+
+    let shown = async |detail: &str| {
+        let uri = format!(
+            "/stops/in-rect?min_lat=-1&min_lon=-1&max_lat=53&max_lon=6&limit=100&detail={detail}"
+        );
+        let mut ids: Vec<_> = json::<StopsInRect>(&app, &uri)
+            .await
+            .stops
+            .into_iter()
+            .map(|stop| stop.stop.id.to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(shown("train").await, ["NL:S:asd", "NL:S:ut"]);
+    assert_eq!(shown("metro").await, ["NL:S:asd", "NL:S:ut"]);
+    assert_eq!(shown("major").await, ["NL:S:asd", "NL:S:ut", "bus-north"]);
+    assert_eq!(
+        shown("places").await,
+        [
+            "NL:S:asd",
+            "NL:S:ut",
+            "bus-north",
+            "bus-north-opposite",
+            "station-ut"
+        ]
+    );
+    assert_eq!(
+        shown("platforms").await,
+        [
+            "NL:S:asd:7",
+            "NL:S:ut:5",
+            "bus-north",
+            "bus-north-opposite",
+            "platform-a",
+            "platform-b"
+        ]
+    );
+
+    let trip: TripDetails = json(&app, "/trips/waits").await;
+    let waits: Vec<_> = trip.calls.iter().map(|call| call.timepoint).collect();
+    assert_eq!(waits, [None, Some(true), Some(true)]);
 }
 
 #[tokio::test]

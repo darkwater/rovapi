@@ -145,6 +145,22 @@ fn stop_times_accumulate_run_and_wait_times() {
         ]
     );
     assert!(j.calls.iter().all(|c| c.boarding && c.alighting));
+    assert_eq!(
+        j.calls.iter().map(|c| c.waits).collect::<Vec<_>>(),
+        [Some(true), Some(false), Some(false)]
+    );
+}
+
+#[test]
+fn an_operator_that_marks_no_waits_leaves_them_unknown() {
+    let xml = MINI.replace("<IsWaitPoint>true</IsWaitPoint>", "");
+    let table = parse(xml.as_bytes()).unwrap();
+    assert!(
+        journey(&table, 31484)
+            .calls
+            .iter()
+            .all(|c| c.waits.is_none())
+    );
 }
 
 #[test]

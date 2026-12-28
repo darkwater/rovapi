@@ -188,6 +188,9 @@ pub(super) struct StopTimeRow {
     /// Whether riders can alight here.
     #[serde(rename = "drop_off_type", serialize_with = "regular_or_none")]
     pub drop_off: bool,
+    /// Whether a vehicle that is early waits here, if known.
+    #[serde(rename = "timepoint", serialize_with = "one_or_zero")]
+    pub waits: Option<bool>,
     pub shape_dist_traveled: Option<Metres>,
 }
 
@@ -319,6 +322,15 @@ fn tristate<S: Serializer>(value: &Option<bool>, serializer: S) -> Result<S::Ok,
     })
 }
 
+/// Empty when not known.
+fn one_or_zero<S: Serializer>(value: &Option<bool>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match value {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "",
+    })
+}
+
 /// GTFS pickup and drop-off types: empty for regular, 1 for not possible.
 fn regular_or_none<S: Serializer>(possible: &bool, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(if *possible { "" } else { "1" })
@@ -377,9 +389,10 @@ mod tests {
             stop_sequence: 3,
             pickup: false,
             drop_off: true,
+            waits: Some(false),
             shape_dist_traveled: Some(Metres(12.345)),
         };
-        assert_eq!(line(&stop_time), "t,25:01:01,,s,3,1,,12.3\n");
+        assert_eq!(line(&stop_time), "t,25:01:01,,s,3,1,,0,12.3\n");
         let stop = StopRow {
             stop_id: "s".to_owned(),
             stop_name: "Stop, with comma".to_owned(),

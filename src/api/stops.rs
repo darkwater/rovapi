@@ -106,7 +106,7 @@ pub(crate) async fn in_rect(
     let bounds = bounds(params.bounds())?;
     Ok(Json(
         run(&state, move |store, _| {
-            store.stops_in_rect(&bounds, limit, window)
+            store.stops_in_rect(&bounds, limit, window, params.detail)
         })
         .await?,
     ))

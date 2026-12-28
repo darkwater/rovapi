@@ -1,49 +1,28 @@
-//! The selected vehicle's route on the map: its trip's shape and stops.
+//! The selected vehicle's route on the map: its trip's shape. Its stops are
+//! drawn with the others; see `stops`.
 
-use eframe::egui::{self, Color32, Mesh, Painter, Stroke};
-use rovapi_models::CallStatus;
+use eframe::egui::{self, Mesh, Painter};
 use walkers::{Projector, lat_lon};
 
 use crate::{selection::Overlay, stroke::Pen, tracks::Settings};
 
 /// The route is drawn this much narrower than vehicle paths.
 const SHAPE_WIDTH_SHARE: f32 = 0.6;
-const STOP_RADIUS: f32 = 3.75;
-const STOP_FILL: Color32 = Color32::from_gray(24);
 
 pub fn paint(painter: &Painter, projector: &Projector, overlay: &Overlay, settings: &Settings) {
-    let colour = overlay.colour;
-    if let Some(shape) = &overlay.shape {
-        let width = settings.line_width * SHAPE_WIDTH_SHARE;
-        let points: Vec<_> = shape
-            .coordinates
-            .iter()
-            .map(|&[longitude, latitude]| {
-                let at = projector.project(lat_lon(latitude, longitude)).to_pos2();
-                (at, colour, width)
-            })
-            .collect();
-        let mut mesh = Mesh::default();
-        Pen::for_screen(painter.ctx()).add_path(&mut mesh, &points);
-        painter.add(egui::Shape::mesh(mesh));
-    }
-    let Some(trip) = &overlay.trip else {
+    let Some(shape) = &overlay.shape else {
         return;
     };
-    for call in &trip.calls {
-        let (Some(latitude), Some(longitude)) = (call.stop.latitude, call.stop.longitude) else {
-            continue;
-        };
-        let at = projector.project(lat_lon(latitude, longitude)).to_pos2();
-        let passed = matches!(
-            call.realtime.as_ref().and_then(|live| live.status),
-            Some(CallStatus::Departed | CallStatus::Skipped)
-        );
-        let ring = if passed {
-            colour.gamma_multiply(0.4)
-        } else {
-            colour
-        };
-        painter.circle(at, STOP_RADIUS, STOP_FILL, Stroke::new(2.25, ring));
-    }
+    let width = settings.line_width * SHAPE_WIDTH_SHARE;
+    let points: Vec<_> = shape
+        .coordinates
+        .iter()
+        .map(|&[longitude, latitude]| {
+            let at = projector.project(lat_lon(latitude, longitude)).to_pos2();
+            (at, overlay.colour, width)
+        })
+        .collect();
+    let mut mesh = Mesh::default();
+    Pen::for_screen(painter.ctx()).add_path(&mut mesh, &points);
+    painter.add(egui::Shape::mesh(mesh));
 }

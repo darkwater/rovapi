@@ -52,6 +52,13 @@ CREATE TABLE stops (
     -- Derived: scheduled departures over the feed period, including those
     -- of a station's platforms. Ranks search results.
     departure_count      INTEGER NOT NULL DEFAULT 0,
+    -- Derived, a station counting what calls at its platforms: the modes
+    -- calling here as a JSON array, whether at least two lines start or wait
+    -- here (stations and stops without one), and the colour of the only line
+    -- with a colour.
+    modes                TEXT NOT NULL DEFAULT '[]',
+    major                INTEGER NOT NULL DEFAULT 0,
+    line_color           TEXT,
     CHECK ((latitude IS NULL) = (longitude IS NULL))
 ) STRICT;
 
@@ -187,6 +194,7 @@ CREATE TABLE stop_times (
     stop_headsign       TEXT,
     pickup_type         INTEGER,
     drop_off_type       INTEGER,
+    -- 1 where a vehicle that is early waits, 0 where not, NULL if unknown.
     timepoint           INTEGER,
     shape_dist_traveled REAL,
     PRIMARY KEY (trip_id, stop_sequence)

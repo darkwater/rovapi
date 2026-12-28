@@ -19,6 +19,8 @@ pub(super) struct PatternPoint {
     pub link: Option<String>,
     pub is_stop: bool,
     pub access: Access,
+    /// Whether vehicles that are early wait here for their departure time.
+    pub waits: bool,
 }
 
 /// Whether riders may board and alight at a stop, where the data says.
@@ -581,6 +583,7 @@ impl Collected {
                     link: p.ref_of("OnwardTimingLinkRef").map(Into::into),
                     is_stop,
                     access: Access::of(p),
+                    waits: p.text_of("IsWaitPoint").and_then(parse_bool) == Some(true),
                 });
             }
         }

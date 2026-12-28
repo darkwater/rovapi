@@ -154,7 +154,7 @@ publications; to remember a trip run, use its `realtime_id` and service date.
 | `GET /schedule`, `GET /agencies` | Loaded schedule version, timezone, date range; operators |
 | `GET /stops/search?q=utrecht cs` | Stations and stops without a station, by name or code, with their lines |
 | `GET /stops/nearby?lat=&lon=&radius=` | Stops (not stations) within 5 km, nearest first, with their lines |
-| `GET /stops/in-rect?min_lat=&min_lon=&max_lat=&max_lon=&limit=&lines=` | All locations in a map viewport, with a `truncated` flag; lines on request |
+| `GET /stops/in-rect?min_lat=&min_lon=&max_lat=&max_lon=&limit=&lines=&detail=` | All locations in a map viewport, or those for a level of `detail` (see below), with a `truncated` flag; lines on request |
 | `GET /stops/{id}` | A stop or station with its parent, platforms, and the lines departing there |
 | `GET /stops/{id}/departures` | Departure board; see below |
 | `GET /routes/search?q=12` | Routes by number, name or ID |
@@ -193,6 +193,18 @@ treated as unset). The two agree within 20° for 92.5% of quays; where they
 conflict, the route-derived one was judged more reliable, as the register
 often has the directions of a stop's two quays swapped. Stations, and stops
 served in opposite directions, have none.
+
+Stops also tell what calls there: `modes`, `line_color` (the colour of the only
+line with one, absent when there are none or several), and `major`: whether at
+least two lines start there or wait there when they are early. Stations count
+what calls at their platforms. For maps, `/stops/in-rect` takes a `detail`:
+`train` (train stations), `metro` (and metro stations), `major` (and major
+stops), `places` (every station, and every stop without one) or `platforms`
+(every stop and platform instead of stations).
+
+A trip's calls have a `timepoint`: whether a vehicle that is early waits there
+for its departure time. It is absent for operators that do not say, and for
+trains.
 
 ### Departures
 
@@ -354,15 +366,17 @@ kept in `data/state/lines.json`.
 ### Example map
 
 A small example client, an egui map that draws the recent path of every
-vehicle in view, coloured by mode, lives in
-`examples/live-map`. Estimated vehicles are rings instead of dots, unless they
+vehicle in view, coloured by line, and the stops lives in
+`examples/live-map`. Zooming in shows more stops: train stations, then metro
+stations, major stops, all stops, and finally separate platforms. A tap on a
+vehicle or stop shows its details. Estimated vehicles are rings instead of dots, unless they
 are drawn too small to tell; selecting one tells what its place is based on. Run it natively with `cargo run -p rovapi-live-map`
 (`ROVAPI_LIVE_URL=ws://127.0.0.1:4941/vehicles/live` for a local server), or
 in the browser with `trunk serve` in that directory (`?api=` to override the
 URL). Its background is CARTO's Dark Matter, using the key in
 `examples/live-map/src/basemap.rs` (`CARTO_API_KEY` at build time overrides
 it). Holding Ctrl+Shift+Alt, or touching with five fingers, opens a debug
-window with drawing and stream statistics and trail settings. The `Live map`
+window with drawing and stream statistics and settings for trails and stops. The `Live map`
 workflow publishes it on GitHub Pages.
 
 ## Rust API models

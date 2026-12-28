@@ -327,6 +327,7 @@ impl FeedBuilder {
                     stop_sequence: sequence,
                     pickup: call.boarding,
                     drop_off: call.alighting,
+                    waits: call.waits,
                     shape_dist_traveled: call.distance.map(Metres),
                 });
             }
@@ -490,6 +491,7 @@ impl FeedBuilder {
                     // alight everywhere but at the first.
                     pickup: sequence < stop_count,
                     drop_off: sequence > 1,
+                    waits: None,
                     shape_dist_traveled: shape
                         .as_ref()
                         .and_then(|shape| shape.call_distances[index])
@@ -652,7 +654,7 @@ fn pack(directory: &Path, names: &[&str], output: &Path) -> Result<(), BuildErro
 
 /// Bumped whenever the converter's output changes, so installed schedules
 /// are rebuilt even when the sources have not changed.
-pub const CONVERTER_VERSION: u32 = 7;
+pub const CONVERTER_VERSION: u32 = 8;
 
 fn netex_route_type(mode: super::netex::Mode) -> u16 {
     use super::netex::Mode;

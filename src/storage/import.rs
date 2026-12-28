@@ -1,10 +1,11 @@
 use std::{
-    collections::{BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     fmt,
     io::{Read, Seek},
     time::Instant,
 };
 
+use rovapi_models::Mode;
 use rusqlite::{Transaction, params};
 
 use super::{
@@ -136,7 +137,7 @@ impl Importer<'_> {
         self.stop_codes(archive)?;
         self.train_numbers(archive)?;
         self.phase("loaded GTFS files");
-        self.derive_trip_patterns()?;
+        let waits = self.derive_trip_patterns()?;
         self.phase("derived trip patterns");
         self.transaction.execute_batch(POST_LOAD_INDEXES)?;
         self.phase("built indexes");
@@ -152,6 +153,8 @@ impl Importer<'_> {
              WHERE location_type = 1;",
         )?;
         self.phase("counted departures");
+        self.derive_stop_lines(&waits)?;
+        self.phase("derived what calls at stops");
         self.metadata()?;
         Ok(())
     }
@@ -514,18 +517,23 @@ impl Importer<'_> {
 
     /// Groups trips into patterns (route, direction, ordered stops) and records
     /// each trip's first and last call.
-    fn derive_trip_patterns(&mut self) -> Result<(), StorageError> {
-        let (patterns, spans) = self.group_trips_into_patterns()?;
+    /// Returns where trips wait, for [`Self::derive_stop_lines`].
+    fn derive_trip_patterns(&mut self) -> Result<Waits, StorageError> {
+        let (patterns, spans, waits) = self.group_trips_into_patterns()?;
         self.insert_patterns(&patterns)?;
         self.summary.patterns = patterns.len() as u64;
         self.derive_stop_bearings(&patterns)?;
-        self.update_trip_spans(spans)
+        self.update_trip_spans(spans)?;
+        Ok(waits)
     }
 
     /// Streams the trips and their calls (both ordered by trip) once,
     /// numbering patterns in the order their first trip appears.
-    fn group_trips_into_patterns(&self) -> Result<(PatternMap, Vec<TripSpan>), StorageError> {
+    fn group_trips_into_patterns(
+        &self,
+    ) -> Result<(PatternMap, Vec<TripSpan>, Waits), StorageError> {
         let mut patterns = PatternMap::new();
+        let mut waits = Waits::new();
         let mut spans = Vec::with_capacity(self.trips.len());
 
         let mut trip_statement = self.transaction.prepare(
@@ -534,7 +542,7 @@ impl Importer<'_> {
         let mut trips = trip_statement.query_map([], read_trip)?;
         let mut call_statement = self.transaction.prepare(
             "SELECT trip_id, stop_sequence, stop_id, arrival_seconds, departure_seconds,
-                    shape_dist_traveled
+                    shape_dist_traveled, timepoint
              FROM stop_times ORDER BY trip_id, stop_sequence",
         )?;
         let mut calls = call_statement.query([])?;
@@ -554,6 +562,12 @@ impl Importer<'_> {
             };
             let (first, last) = (calls[0], calls[calls.len() - 1]);
             let stops = calls.iter().map(|call| call.stop_id).collect();
+            let on_the_way = calls.iter().skip(1).take(calls.len().saturating_sub(2));
+            waits.extend(
+                on_the_way
+                    .filter(|call| call.waits)
+                    .map(|call| (call.stop_id, trip.route_id)),
+            );
             let next_id = patterns.len() as i64 + 1;
             let pattern = patterns
                 .entry((trip.route_id, trip.direction_id, stops))
@@ -581,7 +595,7 @@ impl Importer<'_> {
             });
             Ok(())
         })?;
-        Ok((patterns, spans))
+        Ok((patterns, spans, waits))
     }
 
     fn insert_patterns(&self, patterns: &PatternMap) -> Result<(), StorageError> {
@@ -702,6 +716,110 @@ impl Importer<'_> {
         Ok(())
     }
 
+    /// Sets what calls at each stop: its modes, the colour of its only
+    /// coloured line, and whether it is a major one. A line is an operator's
+    /// public line number, whose directions can be several routes.
+    fn derive_stop_lines(&self, waits: &Waits) -> Result<(), StorageError> {
+        #[derive(Default)]
+        struct Calling {
+            modes: BTreeSet<Mode>,
+            /// The colour of each line that has one.
+            colours: HashMap<i64, String>,
+        }
+        self.transaction.execute_batch(
+            "CREATE TEMP TABLE route_lines AS
+                 SELECT id AS route_id,
+                        min(id) OVER (PARTITION BY agency_id, COALESCE(short_name, source_id))
+                            AS line_id
+                 FROM main.routes;
+             CREATE UNIQUE INDEX temp.route_lines_by_route ON route_lines(route_id);
+             CREATE TEMP TABLE waits(stop_id INTEGER NOT NULL, route_id INTEGER NOT NULL);",
+        )?;
+        let mut insert = self
+            .transaction
+            .prepare("INSERT INTO temp.waits(stop_id, route_id) VALUES (?1, ?2)")?;
+        for (stop, route) in waits {
+            insert.execute(params![stop, route])?;
+        }
+        drop(insert);
+        let mut statement = self.transaction.prepare(
+            "SELECT DISTINCT ps.stop_id, s.parent_id, l.line_id, r.route_type, r.color
+             FROM pattern_stops AS ps
+             JOIN patterns AS p ON p.id = ps.pattern_id
+             JOIN routes AS r ON r.id = p.route_id
+             JOIN route_lines AS l ON l.route_id = r.id
+             JOIN stops AS s ON s.id = ps.stop_id
+             ORDER BY r.id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut calling: HashMap<i64, Calling> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let (stop, parent): (i64, Option<i64>) = (row.get(0)?, row.get(1)?);
+            let line: i64 = row.get(2)?;
+            let mode = Mode::from_route_type(row.get(3)?);
+            let colour: Option<String> = row.get(4)?;
+            for place in std::iter::once(stop).chain(parent) {
+                let calling = calling.entry(place).or_default();
+                calling.modes.insert(mode);
+                if let Some(colour) = &colour {
+                    calling
+                        .colours
+                        .entry(line)
+                        .or_insert_with(|| colour.clone());
+                }
+            }
+        }
+        drop(rows);
+        let mut update = self
+            .transaction
+            .prepare("UPDATE stops SET modes = ?2, line_color = ?3 WHERE id = ?1")?;
+        for (stop, calling) in calling {
+            let only_colour = match calling.colours.len() {
+                1 => calling.colours.into_values().next(),
+                _ => None,
+            };
+            let modes = serde_json::to_string(&calling.modes).expect("modes serialize");
+            update.execute(params![stop, modes, only_colour])?;
+        }
+        drop(update);
+
+        // A trip waits at the stops it is marked to on its way; where it
+        // starts, it waits by itself. Lines starting somewhere only now and
+        // then, such as a first trip from the depot, do not count.
+        self.transaction.execute(
+            "WITH waiting AS (
+                 SELECT COALESCE(s.parent_id, s.id) AS place_id, l.line_id
+                 FROM temp.waits AS w
+                 JOIN stops AS s ON s.id = w.stop_id
+                 JOIN route_lines AS l ON l.route_id = w.route_id
+             ),
+             starts AS (
+                 SELECT COALESCE(s.parent_id, s.id) AS place_id, l.line_id, t.service_id,
+                        count(*) AS trips
+                 FROM trips AS t
+                 JOIN pattern_stops AS ps ON ps.pattern_id = t.pattern_id AND ps.position = 0
+                 JOIN stops AS s ON s.id = ps.stop_id
+                 JOIN route_lines AS l ON l.route_id = t.route_id
+                 GROUP BY 1, 2, 3
+             ),
+             regular_starts AS (
+                 SELECT DISTINCT place_id, line_id FROM (
+                     SELECT starts.place_id, starts.line_id
+                     FROM starts JOIN service_dates AS sd ON sd.service_id = starts.service_id
+                     GROUP BY starts.place_id, starts.line_id, sd.date
+                     HAVING sum(starts.trips) >= ?1
+                 )
+             ),
+             timed AS (SELECT * FROM waiting UNION SELECT * FROM regular_starts)
+             UPDATE stops SET major = 1
+             WHERE id IN (SELECT place_id FROM timed GROUP BY place_id HAVING count(*) >= 2)",
+            [REGULAR_STARTS],
+        )?;
+        self.transaction
+            .execute_batch("DROP TABLE temp.route_lines; DROP TABLE temp.waits;")?;
+        Ok(())
+    }
+
     fn metadata(&self) -> Result<(), StorageError> {
         let (first, last): (Option<u32>, Option<u32>) = self.transaction.query_row(
             "SELECT min(date), max(date) FROM service_dates",
@@ -718,6 +836,10 @@ impl Importer<'_> {
         Ok(())
     }
 }
+
+/// How many trips of a line must start at a stop on some day for the line to
+/// count as starting there.
+const REGULAR_STARTS: u32 = 5;
 
 struct PatternAccumulator {
     id: i64,
@@ -739,6 +861,10 @@ impl PatternAccumulator {
 
 /// Patterns keyed by (route, direction, ordered stops).
 type PatternMap = HashMap<(i64, Option<i64>, Vec<i64>), PatternAccumulator>;
+
+/// The stops where trips of a route wait on their way when they are early, as
+/// (stop, route).
+type Waits = HashSet<(i64, i64)>;
 
 /// A trip's place in the derived tables: its pattern and its first and last
 /// call.
@@ -776,6 +902,8 @@ struct Call {
     arrival: Option<i64>,
     departure: Option<i64>,
     shape_distance: Option<f64>,
+    /// Whether a vehicle that is early waits here.
+    waits: bool,
 }
 
 /// A stop time keyed by its trip.
@@ -786,6 +914,7 @@ fn read_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Call)> {
         arrival: row.get(3)?,
         departure: row.get(4)?,
         shape_distance: row.get(5)?,
+        waits: row.get::<_, Option<u8>>(6)? == Some(1),
     };
     Ok((row.get(0)?, call))
 }

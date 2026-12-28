@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use eframe::egui;
-use rovapi_models::{Bounds, LiveMessage, MAX_TRAIL_SECONDS};
+use rovapi_models::{Bounds, LiveMessage, MAX_TRAIL_SECONDS, StopDetail};
 
-use crate::{Preferences, tracks::PaintStats};
+use crate::{Preferences, stops::Colours, tracks::PaintStats};
 
 /// Fingers touching at once that toggle the window.
 const TOGGLE_TOUCHES: usize = 5;
@@ -58,6 +58,8 @@ pub struct Stats<'a> {
     pub cpu_seconds: Option<f32>,
     pub paint: PaintStats,
     pub vehicles: usize,
+    pub stops: usize,
+    pub stop_detail: StopDetail,
     pub points: usize,
     pub stream: &'a StreamStats,
     pub zoom: f64,
@@ -213,6 +215,39 @@ impl Debug {
                 ui.add(
                     egui::Slider::new(&mut settings.min_scale, 0.05..=1.0).text("smallest size"),
                 );
+
+                ui.separator();
+                ui.heading("Stops");
+                ui.label(format!(
+                    "{} {} at zoom {:.1}",
+                    stats.stops,
+                    match stats.stop_detail {
+                        StopDetail::Train => "train stations",
+                        StopDetail::Metro => "train and metro stations",
+                        StopDetail::Major => "stations and major stops",
+                        StopDetail::Places => "stations and stops",
+                        StopDetail::Platforms => "platforms and separate stops",
+                    },
+                    stats.zoom
+                ));
+                let settings = &mut preferences.stops;
+                for (from, text) in [
+                    (&mut settings.metro_zoom, "metro stations from zoom"),
+                    (&mut settings.major_zoom, "major stops from zoom"),
+                    (&mut settings.places_zoom, "all stops from zoom"),
+                    (&mut settings.platforms_zoom, "separate platforms from zoom"),
+                ] {
+                    ui.add(egui::Slider::new(from, 5.0..=20.0).step_by(0.1).text(text));
+                }
+                egui::ComboBox::from_label("stop colours")
+                    .selected_text(settings.colours.name())
+                    .show_ui(ui, |ui| {
+                        for colours in Colours::ALL {
+                            ui.selectable_value(&mut settings.colours, colours, colours.name());
+                        }
+                    });
+                ui.add(egui::Slider::new(&mut settings.size, 1.0..=20.0).text("stop size"));
+                ui.add(egui::Slider::new(&mut settings.min_size, 0.5..=8.0).text("smallest size"));
 
                 ui.separator();
                 ui.heading("Display");
