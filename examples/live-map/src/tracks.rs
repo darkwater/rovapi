@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use eframe::egui::{Color32, Mesh, Pos2, Shape, Stroke, epaint::CircleShape};
+use eframe::egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, epaint::CircleShape};
 use rovapi_models::{LiveMessage, LivePosition, Timestamp, VehicleId};
 use walkers::{Projector, lat_lon};
 
@@ -295,7 +295,7 @@ impl Tracks {
                 let position = lat_lon(point.latitude, point.longitude);
                 (projector.project(position).to_pos2(), point.at)
             }));
-            if !screen.iter().any(|(point, _)| visible.contains(*point)) {
+            if !comes_through(&screen, visible) {
                 continue;
             }
             let colour = look::colour(&track.latest);
@@ -360,6 +360,15 @@ impl<'a> Projected<'a> {
             selected: chosen,
         }
     }
+}
+
+/// Whether a path may be seen in `area`: also when it has no points there,
+/// but passes between two of them.
+fn comes_through(screen: &[(Pos2, f64)], area: Rect) -> bool {
+    screen.first().is_some_and(|(at, _)| area.contains(*at))
+        || screen
+            .windows(2)
+            .any(|step| Rect::from_two_pos(step[0].0, step[1].0).intersects(area))
 }
 
 /// The visible part of a path, `screen` being its points newest first with
@@ -611,6 +620,24 @@ mod tests {
             widths,
             [settings.line_width, settings.line_width / 2.0, 0.0]
         );
+    }
+
+    #[test]
+    fn paths_are_seen_between_their_points() {
+        let area = Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 100.0));
+        let seen = |points: &[(f32, f32)]| {
+            let screen: Vec<_> = points
+                .iter()
+                .map(|&(x, y)| (Pos2::new(x, y), 0.0))
+                .collect();
+            comes_through(&screen, area)
+        };
+        assert!(seen(&[(50.0, 50.0)]));
+        assert!(!seen(&[(150.0, 50.0)]));
+        assert!(seen(&[(-900.0, 40.0), (900.0, 60.0)]));
+        assert!(seen(&[(50.0, -900.0), (50.0, 900.0)]));
+        assert!(!seen(&[(-900.0, 140.0), (900.0, 160.0)]));
+        assert!(!seen(&[]));
     }
 
     #[test]
