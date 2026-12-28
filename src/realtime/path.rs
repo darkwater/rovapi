@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use jiff::Timestamp;
-use rovapi_models::{Bounds, Waypoint};
+use rovapi_models::{Bounds, MAX_TRAIL_SECONDS, Waypoint};
 
 use crate::geo::LatLon;
 
@@ -63,6 +63,9 @@ pub(super) struct Path {
     before_last: Point,
     /// Where the last point starts in the last block.
     last_start: usize,
+    /// The rectangle around the longest trail there can be, as of the last
+    /// position.
+    trail_bounds: Option<Bounds>,
 }
 
 #[derive(Debug)]
@@ -135,6 +138,7 @@ impl Path {
         block.corners = block
             .corners
             .saturating_add(u16::try_from(corners.len()).unwrap_or(u16::MAX));
+        self.measure_trail();
     }
 
     /// Moves the last reported position, now that it is known better.
@@ -143,7 +147,21 @@ impl Path {
             self.last = Point::new(position, self.last.at);
             block.packed.truncate(self.last_start);
             pack(&mut block.packed, self.before_last, self.last, true);
+            self.measure_trail();
         }
+    }
+
+    fn measure_trail(&mut self) {
+        let trail = self.since(self.last.at - i64::from(MAX_TRAIL_SECONDS));
+        self.trail_bounds = trail
+            .iter()
+            .map(|point| Bounds::spanning((point.0, point.1), (point.0, point.1)))
+            .reduce(|around, point| Bounds {
+                min_lat: around.min_lat.min(point.min_lat),
+                min_lon: around.min_lon.min(point.min_lon),
+                max_lat: around.max_lat.max(point.max_lat),
+                max_lon: around.max_lon.max(point.max_lon),
+            });
     }
 
     /// Forgets blocks that ended before `oldest`, in Unix seconds.
@@ -191,10 +209,13 @@ impl Path {
         points.into_iter().map(Point::waypoint).collect()
     }
 
-    /// Whether the path since `start`, in Unix seconds, comes through
-    /// `bounds`.
+    /// Whether the path since `start`, in Unix seconds and no more than
+    /// [`MAX_TRAIL_SECONDS`] ago, comes through `bounds`.
     pub(super) fn crosses(&self, bounds: &Bounds, start: i64) -> bool {
-        last_inside(&self.since(start), bounds).is_some()
+        // Few come near, and only for those the path is unpacked.
+        self.trail_bounds
+            .is_some_and(|trail| trail.overlaps(bounds))
+            && last_inside(&self.since(start), bounds).is_some()
     }
 
     pub(super) fn size(&self) -> PathSize {
@@ -359,6 +380,13 @@ mod tests {
         // Between two positions.
         let between = Bounds::spanning((52.1002, 4.9), (52.1008, 5.1));
         assert!(path.crosses(&between, START));
+        // The rectangle follows the trail.
+        let trail = path.trail_bounds.unwrap();
+        assert_eq!((trail.min_lat, trail.max_lon), (52.0, 5.299));
+        let later = START + 600 + i64::from(MAX_TRAIL_SECONDS);
+        path.push(&[], Point::new(LatLon::new(52.3, 5.3), later), 1000);
+        let trail = path.trail_bounds.unwrap();
+        assert_eq!((trail.min_lat, trail.min_lon), (52.3, 5.299));
         assert!(!Path::default().crosses(&around(0.0, 0.0), 0));
     }
 
