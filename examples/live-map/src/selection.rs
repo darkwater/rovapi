@@ -579,7 +579,7 @@ mod tests {
             "id": "s", "name": "S", "code": null, "latitude": 52.0, "longitude": 5.0,
             "location_type": "stop", "parent_id": null, "platform_code": null,
             "wheelchair_boarding": null, "bearing": null, "town": null, "modes": ["bus"],
-            "major": false, "line_color": null
+            "major": false, "all_lines": []
         }))
         .unwrap();
         apply_tap(&mut selection, Tap::Stop(Box::new(stop)), &api);

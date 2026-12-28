@@ -88,7 +88,7 @@ impl Columns for Stop {
             "{s}.source_id, {s}.name, {s}.code, {s}.latitude, {s}.longitude,
              {s}.location_type, {s}_parent.source_id, {s}.platform_code,
              {s}.wheelchair_boarding, {s}.bearing, {s}.town,
-             {s}.modes, {s}.major, {s}.line_color"
+             {s}.modes, {s}.major, {s}.lines"
         )
     }
 
@@ -111,7 +111,7 @@ impl Columns for Stop {
             town: cols.get()?,
             modes: serde_json::from_str(&cols.get::<String>()?).unwrap_or_default(),
             major: cols.get()?,
-            line_color: cols.get()?,
+            all_lines: serde_json::from_str(&cols.get::<String>()?).unwrap_or_default(),
         })
     }
 }

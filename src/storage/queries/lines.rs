@@ -6,7 +6,7 @@ use std::{
 };
 
 use jiff::Timestamp;
-use rovapi_models::{Mode, Stop, StopLine, StopWithLines};
+use rovapi_models::{LineRef, Mode, Stop, StopLine, StopWithLines};
 use rusqlite::params;
 
 use super::{
@@ -190,6 +190,15 @@ fn line_order(left: &StopLine, right: &StopLine) -> Ordering {
         .then_with(|| right.departures.cmp(&left.departures))
         .then_with(|| left.headsign.cmp(&right.headsign))
         .then_with(|| left.next_departure.cmp(&right.next_departure))
+}
+
+/// The same order for lines without their directions.
+pub(in crate::storage) fn line_ref_order(left: &LineRef, right: &LineRef) -> Ordering {
+    let name = |line: &LineRef| line.name.clone().unwrap_or_default();
+    mode_rank(left.mode)
+        .cmp(&mode_rank(right.mode))
+        .then_with(|| natural_cmp(&name(left), &name(right)))
+        .then_with(|| left.color.cmp(&right.color))
 }
 
 fn mode_rank(mode: Mode) -> u8 {

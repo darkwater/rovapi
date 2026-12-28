@@ -346,9 +346,19 @@ pub struct Stop {
     /// Whether at least two lines start here or wait here when they are
     /// early. Only for stations and stops without one.
     pub major: bool,
-    /// The colour (`RRGGBB`) of the lines calling here, if those that have
-    /// one all have the same; absent when there are none or several.
-    pub line_color: Option<String>,
+    /// Every line that calls here in the timetable, or at any of a station's
+    /// platforms, whenever it runs.
+    pub all_lines: Vec<LineRef>,
+}
+
+/// The few line fields needed to label a stop.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LineRef {
+    /// The public number, such as `12` or `IC28`.
+    pub name: Option<String>,
+    pub mode: Mode,
+    /// `RRGGBB`, where the operator publishes one.
+    pub color: Option<String>,
 }
 
 /// How many stops a map shows, each step adding to the one before, until

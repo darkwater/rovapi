@@ -26,7 +26,7 @@ use crate::gtfs::{GtfsError, ValidationReport};
 
 /// Version of `schema.sql`. Bump it whenever the schema or the meaning of the
 /// imported data changes; databases with another version are rebuilt.
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 
 #[derive(Debug)]
 pub enum StorageError {

@@ -1129,17 +1129,29 @@ async fn stops_tell_what_calls_there_and_a_map_gets_those_for_its_detail() {
     let north = stop("bus-north").await;
     assert_eq!(north.modes, [Mode::Bus]);
     assert!(north.major, "8 waits and 7 starts there");
-    // Lines 7 and 8 have different colours.
-    assert_eq!(north.line_color, None);
-    // Line 9 has none, and lines 8 and 10 have the same.
+    let lines = |stop: &rovapi_models::Stop| -> Vec<_> {
+        let line = |line: &rovapi_models::LineRef| (line.name.clone().unwrap(), line.color.clone());
+        stop.all_lines.iter().map(line).collect()
+    };
+    let expected = |lines: &[(&str, Option<&str>)]| -> Vec<_> {
+        let line = |(name, color): &(&str, Option<&str>)| (name.to_string(), color.map(Into::into));
+        lines.iter().map(line).collect()
+    };
+    let passing = [
+        ("7", Some("FF0000")),
+        ("8", Some("005AA3")),
+        ("9", None),
+        ("10", Some("005AA3")),
+    ];
+    assert_eq!(lines(&north), expected(&passing));
     let opposite = stop("bus-north-opposite").await;
     assert!(!opposite.major, "trips only end there");
-    assert_eq!(opposite.line_color.as_deref(), Some("005AA3"));
+    assert_eq!(lines(&opposite), expected(&passing[1..]));
     // A station counts what calls at its platforms.
     let station = stop("station-ut").await;
+    assert_eq!(lines(&station), expected(&passing));
     assert_eq!((station.modes, station.major), (vec![Mode::Bus], false));
     assert_eq!(stop("NL:S:ut").await.modes, [Mode::Rail]);
-    assert_eq!(stop("NL:S:ut").await.line_color, None);
 
     let shown = async |detail: &str| {
         let uri = format!(

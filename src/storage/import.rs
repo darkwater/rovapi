@@ -5,12 +5,13 @@ use std::{
     time::Instant,
 };
 
-use rovapi_models::Mode;
+use rovapi_models::{LineRef, Mode};
 use rusqlite::{Transaction, params};
 
 use super::{
     SqliteStore, StorageError,
     bearing::{Bearings, Shape},
+    queries::line_ref_order,
 };
 use crate::geo::LatLon;
 use crate::gtfs::{
@@ -716,15 +717,15 @@ impl Importer<'_> {
         Ok(())
     }
 
-    /// Sets what calls at each stop: its modes, the colour its lines
-    /// share, and whether it is a major one. A line is an operator's
+    /// Sets what calls at each stop: its modes, its lines, and whether it is
+    /// a major one. A line is an operator's
     /// public line number, whose directions can be several routes.
     fn derive_stop_lines(&self, waits: &Waits) -> Result<(), StorageError> {
         #[derive(Default)]
         struct Calling {
             modes: BTreeSet<Mode>,
-            /// Those of the lines that have one.
-            colours: BTreeSet<String>,
+            /// By the ID of the line; a colour of any of its routes counts.
+            lines: HashMap<i64, LineRef>,
         }
         self.transaction.execute_batch(
             "CREATE TEMP TABLE route_lines AS
@@ -743,35 +744,48 @@ impl Importer<'_> {
         }
         drop(insert);
         let mut statement = self.transaction.prepare(
-            "SELECT DISTINCT ps.stop_id, s.parent_id, r.route_type, r.color
+            "SELECT DISTINCT ps.stop_id, s.parent_id, r.route_type, r.color,
+                             l.line_id, r.short_name
              FROM pattern_stops AS ps
              JOIN patterns AS p ON p.id = ps.pattern_id
              JOIN routes AS r ON r.id = p.route_id
-             JOIN stops AS s ON s.id = ps.stop_id",
+             JOIN route_lines AS l ON l.route_id = r.id
+             JOIN stops AS s ON s.id = ps.stop_id
+             ORDER BY r.id",
         )?;
         let mut rows = statement.query([])?;
         let mut calling: HashMap<i64, Calling> = HashMap::new();
         while let Some(row) = rows.next()? {
             let (stop, parent): (i64, Option<i64>) = (row.get(0)?, row.get(1)?);
             let mode = Mode::from_route_type(row.get(2)?);
-            let colour: Option<String> = row.get(3)?;
+            let color: Option<String> = row.get(3)?;
+            let line_id: i64 = row.get(4)?;
+            let name: Option<String> = row.get(5)?;
             for place in std::iter::once(stop).chain(parent) {
                 let calling = calling.entry(place).or_default();
                 calling.modes.insert(mode);
-                calling.colours.extend(colour.clone());
+                let line = calling.lines.entry(line_id).or_insert_with(|| LineRef {
+                    name: name.clone(),
+                    mode,
+                    color: None,
+                });
+                if line.color.is_none() {
+                    line.color.clone_from(&color);
+                }
             }
         }
         drop(rows);
         let mut update = self
             .transaction
-            .prepare("UPDATE stops SET modes = ?2, line_color = ?3 WHERE id = ?1")?;
+            .prepare("UPDATE stops SET modes = ?2, lines = ?3 WHERE id = ?1")?;
         for (stop, calling) in calling {
-            let only_colour = match calling.colours.len() {
-                1 => calling.colours.into_iter().next(),
-                _ => None,
-            };
+            let mut lines: Vec<LineRef> = calling.lines.into_values().collect();
+            lines.sort_by(line_ref_order);
+            // Two operators' lines can look the same.
+            lines.dedup();
+            let lines = serde_json::to_string(&lines).expect("lines serialize");
             let modes = serde_json::to_string(&calling.modes).expect("modes serialize");
-            update.execute(params![stop, modes, only_colour])?;
+            update.execute(params![stop, modes, lines])?;
         }
         drop(update);
 

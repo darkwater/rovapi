@@ -2,9 +2,9 @@
 //! the short description shown when pointing at it.
 
 use eframe::egui::{Color32, RichText, Ui};
-use rovapi_models::{EstimateBasis, LivePosition, Mode, RouteSummary, Stop, StopDetails};
+use rovapi_models::{EstimateBasis, LineRef, LivePosition, Mode, Stop};
 
-use crate::{stop_panel::distinct_lines, table::place_name, times};
+use crate::{table::place_name, times};
 
 /// The least intensity (0 black, 1 white) a vehicle is drawn with. Some
 /// line colours, night buses' especially, are black or navy and vanish on
@@ -81,9 +81,9 @@ fn text_on(background: Color32) -> Color32 {
 }
 
 /// A line's number on its colour.
-pub fn line_badge(route: &RouteSummary) -> RichText {
-    let colour = line_colour(route.color.as_deref(), Some(route.mode));
-    let name = route.short_name.as_deref().unwrap_or("?");
+pub fn line_badge(line: &LineRef) -> RichText {
+    let colour = line_colour(line.color.as_deref(), Some(line.mode));
+    let name = line.name.as_deref().unwrap_or("?");
     RichText::new(format!("\u{a0}{name}\u{a0}"))
         .strong()
         .color(text_on(colour))
@@ -144,19 +144,18 @@ pub fn about_stop(stop: &Stop) -> String {
 /// How many lines a tooltip has on a row.
 const LINES_PER_ROW: usize = 8;
 
-/// A stop's name and what stops there, for a tooltip; its lines once known.
-pub fn describe_stop(ui: &mut Ui, stop: &Stop, details: Option<&StopDetails>) {
+/// A stop's name and what stops there, for a tooltip.
+pub fn describe_stop(ui: &mut Ui, stop: &Stop) {
     let name = place_name(ui, &stop.name, stop.town.as_deref(), RichText::strong);
     ui.label(name);
     let about = about_stop(stop);
     if !about.is_empty() {
         ui.label(about);
     }
-    let lines = details.map_or_else(Vec::new, |details| distinct_lines(&details.lines));
-    for row in lines.chunks(LINES_PER_ROW) {
+    for row in stop.all_lines.chunks(LINES_PER_ROW) {
         ui.horizontal(|ui| {
             for line in row {
-                ui.label(line_badge(&line.route));
+                ui.label(line_badge(line));
             }
         });
     }

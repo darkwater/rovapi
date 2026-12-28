@@ -23,6 +23,7 @@ use super::StorageError;
 
 pub use departures::{DepartureFilter, DepartureWindow};
 pub use lines::LinesWindow;
+pub(in crate::storage) use lines::line_ref_order;
 pub use paging::{
     DepartureCursor, RouteTripsCursor, decode_departure_cursor, decode_route_trips_cursor,
 };

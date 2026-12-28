@@ -53,12 +53,12 @@ CREATE TABLE stops (
     -- of a station's platforms. Ranks search results.
     departure_count      INTEGER NOT NULL DEFAULT 0,
     -- Derived, a station counting what calls at its platforms: the modes
-    -- calling here as a JSON array, whether at least two lines start or wait
-    -- here (stations and stops without one), and the colour of its lines,
-    -- if those with one all have the same.
+    -- calling here and every line that does (`LineRef`), as JSON arrays, and
+    -- whether at least two lines start or wait here (stations and stops
+    -- without one).
     modes                TEXT NOT NULL DEFAULT '[]',
     major                INTEGER NOT NULL DEFAULT 0,
-    line_color           TEXT,
+    lines                TEXT NOT NULL DEFAULT '[]',
     CHECK ((latitude IS NULL) = (longitude IS NULL))
 ) STRICT;
 

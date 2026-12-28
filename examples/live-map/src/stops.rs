@@ -53,11 +53,14 @@ impl Colours {
     fn of(self, stop: &Stop) -> Color32 {
         match self {
             Self::Grey => GREY,
-            Self::Line => stop
-                .line_color
-                .as_deref()
-                .and_then(look::published_colour)
-                .unwrap_or(Color32::WHITE),
+            Self::Line => {
+                let mut colours = stop.all_lines.iter().filter_map(|line| line.color.as_ref());
+                let first = colours.next();
+                first
+                    .filter(|first| colours.all(|colour| colour == *first))
+                    .and_then(|colour| look::published_colour(colour))
+                    .unwrap_or(Color32::WHITE)
+            }
         }
     }
 }
@@ -381,6 +384,8 @@ pub fn arrow(marker: &Marker<'_>, half: f32) -> Option<Shape> {
 
 #[cfg(test)]
 mod tests {
+    use rovapi_models::{LineRef, Mode};
+
     use super::*;
 
     fn stop(id: &str, parent: Option<&str>) -> Stop {
@@ -398,7 +403,7 @@ mod tests {
             town: None,
             modes: Vec::new(),
             major: false,
-            line_color: None,
+            all_lines: Vec::new(),
         }
     }
 
@@ -425,8 +430,16 @@ mod tests {
         let mut stop = stop("a", None);
         assert_eq!(Colours::Grey.of(&stop), GREY);
         assert_eq!(Colours::Line.of(&stop), Color32::WHITE);
-        stop.line_color = Some("FF0000".to_owned());
+        let line = |color: Option<&str>| LineRef {
+            name: None,
+            mode: Mode::Bus,
+            color: color.map(ToOwned::to_owned),
+        };
+        // Lines without a colour do not count, nor do more with the same.
+        stop.all_lines = [None, Some("FF0000"), Some("FF0000")].map(line).to_vec();
         assert_eq!(Colours::Line.of(&stop), Color32::from_rgb(255, 0, 0));
+        stop.all_lines.push(line(Some("00FF00")));
+        assert_eq!(Colours::Line.of(&stop), Color32::WHITE);
     }
 
     #[test]

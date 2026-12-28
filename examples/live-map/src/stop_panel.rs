@@ -1,11 +1,7 @@
 //! The selected stop: what departs from it, and the panel that shows it.
 
-use std::collections::HashSet;
-
 use eframe::egui::{self, RichText};
-use rovapi_models::{
-    CallStatus, Departure, DeparturesPage, Stop, StopDetails, StopId, StopLine, Timestamp,
-};
+use rovapi_models::{CallStatus, Departure, DeparturesPage, LineRef, Stop, StopId, Timestamp};
 
 use crate::{
     api::{self, Remote},
@@ -17,8 +13,6 @@ use crate::{
 
 /// Seconds between refreshing the departures while selected.
 const REFRESH_SECONDS: f64 = 15.0;
-/// The lines hardly change.
-const LINES_REFRESH_SECONDS: f64 = 600.0;
 /// Departures planned this many seconds ago are asked for too, as late
 /// vehicles may be yet to come.
 const LOOK_BACK_SECONDS: i64 = 20 * 60;
@@ -29,7 +23,6 @@ const LISTED: usize = 30;
 
 pub struct StopSelection {
     pub stop: Stop,
-    details: Remote<StopDetails>,
     departures: Remote<DeparturesPage>,
     /// Whether the map was moved, if needed, for the stop not to be hidden
     /// by the panel.
@@ -39,7 +32,6 @@ pub struct StopSelection {
 impl StopSelection {
     pub fn new(stop: Stop, api: &api::Client) -> Self {
         Self {
-            details: Remote::new(api.stop(&stop.id), LINES_REFRESH_SECONDS),
             departures: Remote::changing(departures_url(api, &stop.id), REFRESH_SECONDS),
             stop,
             revealed: false,
@@ -47,7 +39,6 @@ impl StopSelection {
     }
 
     pub fn refresh(&mut self, context: &egui::Context, now: f64) {
-        self.details.poll(context, now);
         self.departures.poll(context, now);
     }
 
@@ -63,16 +54,13 @@ impl StopSelection {
         if !about.is_empty() {
             ui.label(RichText::new(about).weak());
         }
-        if let Some(details) = self.details.value() {
-            let lines = distinct_lines(&details.lines);
-            if !lines.is_empty() {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for line in lines {
-                        ui.label(look::line_badge(&line.route));
-                    }
-                });
-            }
+        if !self.stop.all_lines.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for line in &self.stop.all_lines {
+                    ui.label(look::line_badge(line));
+                }
+            });
         }
         ui.separator();
         match (self.departures.value(), self.departures.error()) {
@@ -97,13 +85,13 @@ fn departures_url(api: &api::Client, stop: &StopId) -> impl Fn() -> String + 'st
     }
 }
 
-/// Each line once: the API lists them per direction and destination.
-pub fn distinct_lines(lines: &[StopLine]) -> Vec<&StopLine> {
-    let mut seen = HashSet::new();
-    lines
-        .iter()
-        .filter(|line| seen.insert((&line.route.agency_id, &line.route.short_name)))
-        .collect()
+/// The line of a departure, for its badge.
+fn line_of(departure: &Departure) -> LineRef {
+    LineRef {
+        name: departure.route.short_name.clone(),
+        mode: departure.route.mode,
+        color: departure.route.color.clone(),
+    }
 }
 
 /// Whether the vehicle is yet to leave, or was to if it is cancelled.
@@ -167,7 +155,7 @@ fn departures(ui: &mut egui::Ui, departures: &[Departure], times: times::Format)
             Columns::<3>::widest(
                 ui,
                 rows.iter()
-                    .map(|(departure, ..)| look::line_badge(&departure.route)),
+                    .map(|(departure, ..)| look::line_badge(&line_of(departure))),
             ),
             Columns::<3>::widest(
                 ui,
@@ -190,7 +178,7 @@ fn departures(ui: &mut egui::Ui, departures: &[Departure], times: times::Format)
                 .as_ref()
                 .map(|(text, colour)| RichText::new(text).color(*colour));
             row.cell(0, delay);
-            row.cell(1, Some(look::line_badge(&departure.route)));
+            row.cell(1, Some(look::line_badge(&line_of(departure))));
             row.cell(2, platform.as_ref().map(platform_text));
             let destination = departure.destination.as_ref();
             match (&departure.headsign, destination) {
