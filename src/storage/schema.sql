@@ -54,8 +54,8 @@ CREATE TABLE stops (
     departure_count      INTEGER NOT NULL DEFAULT 0,
     -- Derived, a station counting what calls at its platforms: the modes
     -- calling here as a JSON array, whether at least two lines start or wait
-    -- here (stations and stops without one), and the colour of the only line
-    -- with a colour.
+    -- here (stations and stops without one), and the colour of its lines,
+    -- if those with one all have the same.
     modes                TEXT NOT NULL DEFAULT '[]',
     major                INTEGER NOT NULL DEFAULT 0,
     line_color           TEXT,

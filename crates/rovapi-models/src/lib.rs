@@ -346,8 +346,8 @@ pub struct Stop {
     /// Whether at least two lines start here or wait here when they are
     /// early. Only for stations and stops without one.
     pub major: bool,
-    /// The colour (`RRGGBB`) of the only line with one that calls here;
-    /// absent when there are none or several.
+    /// The colour (`RRGGBB`) of the lines calling here, if those that have
+    /// one all have the same; absent when there are none or several.
     pub line_color: Option<String>,
 }
 

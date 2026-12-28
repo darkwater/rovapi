@@ -716,15 +716,15 @@ impl Importer<'_> {
         Ok(())
     }
 
-    /// Sets what calls at each stop: its modes, the colour of its only
-    /// coloured line, and whether it is a major one. A line is an operator's
+    /// Sets what calls at each stop: its modes, the colour its lines
+    /// share, and whether it is a major one. A line is an operator's
     /// public line number, whose directions can be several routes.
     fn derive_stop_lines(&self, waits: &Waits) -> Result<(), StorageError> {
         #[derive(Default)]
         struct Calling {
             modes: BTreeSet<Mode>,
-            /// The colour of each line that has one.
-            colours: HashMap<i64, String>,
+            /// Those of the lines that have one.
+            colours: BTreeSet<String>,
         }
         self.transaction.execute_batch(
             "CREATE TEMP TABLE route_lines AS
@@ -743,30 +743,22 @@ impl Importer<'_> {
         }
         drop(insert);
         let mut statement = self.transaction.prepare(
-            "SELECT DISTINCT ps.stop_id, s.parent_id, l.line_id, r.route_type, r.color
+            "SELECT DISTINCT ps.stop_id, s.parent_id, r.route_type, r.color
              FROM pattern_stops AS ps
              JOIN patterns AS p ON p.id = ps.pattern_id
              JOIN routes AS r ON r.id = p.route_id
-             JOIN route_lines AS l ON l.route_id = r.id
-             JOIN stops AS s ON s.id = ps.stop_id
-             ORDER BY r.id",
+             JOIN stops AS s ON s.id = ps.stop_id",
         )?;
         let mut rows = statement.query([])?;
         let mut calling: HashMap<i64, Calling> = HashMap::new();
         while let Some(row) = rows.next()? {
             let (stop, parent): (i64, Option<i64>) = (row.get(0)?, row.get(1)?);
-            let line: i64 = row.get(2)?;
-            let mode = Mode::from_route_type(row.get(3)?);
-            let colour: Option<String> = row.get(4)?;
+            let mode = Mode::from_route_type(row.get(2)?);
+            let colour: Option<String> = row.get(3)?;
             for place in std::iter::once(stop).chain(parent) {
                 let calling = calling.entry(place).or_default();
                 calling.modes.insert(mode);
-                if let Some(colour) = &colour {
-                    calling
-                        .colours
-                        .entry(line)
-                        .or_insert_with(|| colour.clone());
-                }
+                calling.colours.extend(colour.clone());
             }
         }
         drop(rows);
@@ -775,7 +767,7 @@ impl Importer<'_> {
             .prepare("UPDATE stops SET modes = ?2, line_color = ?3 WHERE id = ?1")?;
         for (stop, calling) in calling {
             let only_colour = match calling.colours.len() {
-                1 => calling.colours.into_values().next(),
+                1 => calling.colours.into_iter().next(),
                 _ => None,
             };
             let modes = serde_json::to_string(&calling.modes).expect("modes serialize");

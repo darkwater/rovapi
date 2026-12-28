@@ -1081,11 +1081,13 @@ fn fixture_with_waits(temporary: &TemporaryDirectory) -> PathBuf {
     let append = |name: &str, rows: &str| append(&directory, name, rows);
     append(
         "routes.txt",
-        "route-7,example,7,,3,FF0000,\nroute-9,example,9,,3,,\n",
+        "route-7,example,7,,3,FF0000,\nroute-9,example,9,,3,,\n\
+         route-10,example,10,,3,005AA3,\n",
     );
     append(
         "trips.txt",
-        "route-8,weekday,waits,,,,,0,,,,\nroute-9,weekday,passes,,,,,0,,,,\n",
+        "route-8,weekday,waits,,,,,0,,,,\nroute-9,weekday,passes,,,,,0,,,,\n\
+         route-10,weekday,passes-too,,,,,0,,,,\n",
     );
     let through = |trip: &str, waits: &str| {
         format!(
@@ -1096,6 +1098,7 @@ fn fixture_with_waits(temporary: &TemporaryDirectory) -> PathBuf {
     };
     append("stop_times.txt", &through("waits", "1"));
     append("stop_times.txt", &through("passes", "0"));
+    append("stop_times.txt", &through("passes-too", "0"));
     for hour in 10..15 {
         append(
             "trips.txt",
@@ -1126,8 +1129,9 @@ async fn stops_tell_what_calls_there_and_a_map_gets_those_for_its_detail() {
     let north = stop("bus-north").await;
     assert_eq!(north.modes, [Mode::Bus]);
     assert!(north.major, "8 waits and 7 starts there");
-    // Lines 7 and 8 both have a colour.
+    // Lines 7 and 8 have different colours.
     assert_eq!(north.line_color, None);
+    // Line 9 has none, and lines 8 and 10 have the same.
     let opposite = stop("bus-north-opposite").await;
     assert!(!opposite.major, "trips only end there");
     assert_eq!(opposite.line_color.as_deref(), Some("005AA3"));

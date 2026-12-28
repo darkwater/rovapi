@@ -35,8 +35,8 @@ const OUTLINE: Color32 = Color32::from_gray(24);
 pub enum Colours {
     #[default]
     Grey,
-    /// The colour of the only line with one that stops there; white when
-    /// there are none or several.
+    /// The colour of the lines that stop there, if those with one all have
+    /// the same; white when there are none or several.
     Line,
 }
 
@@ -46,7 +46,7 @@ impl Colours {
     pub fn name(self) -> &'static str {
         match self {
             Self::Grey => "All grey",
-            Self::Line => "Their only line's",
+            Self::Line => "Their lines'",
         }
     }
 
@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_has_its_only_lines_colour_or_white() {
+    fn a_stop_has_its_lines_colour_or_white() {
         let mut stop = stop("a", None);
         assert_eq!(Colours::Grey.of(&stop), GREY);
         assert_eq!(Colours::Line.of(&stop), Color32::WHITE);

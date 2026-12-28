@@ -194,8 +194,8 @@ conflict, the route-derived one was judged more reliable, as the register
 often has the directions of a stop's two quays swapped. Stations, and stops
 served in opposite directions, have none.
 
-Stops also tell what calls there: `modes`, `line_color` (the colour of the only
-line with one, absent when there are none or several), and `major`: whether at
+Stops also tell what calls there: `modes`, `line_color` (the colour of
+the lines there, if those with one all have the same), and `major`: whether at
 least two lines start there or wait there when they are early. Stations count
 what calls at their platforms. For maps, `/stops/in-rect` takes a `detail`:
 `train` (train stations), `metro` (and metro stations), `major` (and major
