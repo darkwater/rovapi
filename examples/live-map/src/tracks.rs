@@ -51,11 +51,11 @@ impl Default for Settings {
         Self {
             fade_seconds: 8.0 * 60.0,
             taper: true,
-            line_width: 3.5,
-            dot_radius: 3.5,
-            full_size_zoom: 13.0,
+            line_width: 7.0,
+            dot_radius: 10.0,
+            full_size_zoom: 18.0,
             shrink_per_zoom: 0.8,
-            min_scale: 0.3,
+            min_scale: 0.05,
         }
     }
 }
