@@ -229,6 +229,18 @@ async fn reported_positions_replace_estimates_until_they_stop() {
 }
 
 #[tokio::test]
+async fn vehicles_that_went_quiet_are_dropped() {
+    let mut world = World::new(unchanged).await;
+    world.realtime.apply_kv6([departed("06:02:00", None)]);
+    assert_eq!(world.ids_at("06:16:30").await, ["EX:4321"]);
+    // It would be on its way for another five minutes.
+    assert_eq!(world.ids_at("06:17:00").await, NONE);
+    // And back once it is heard of.
+    world.realtime.apply_kv6([departed("06:17:20", None)]);
+    assert_eq!(world.ids_at("06:17:30").await, ["EX:4321"]);
+}
+
+#[tokio::test]
 async fn on_demand_trips_are_not_estimated() {
     let mut world = World::new(with_route("1,1")).await;
     assert_eq!(world.ids_at("06:05:00").await, NONE);

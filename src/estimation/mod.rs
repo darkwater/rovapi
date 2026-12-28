@@ -53,6 +53,9 @@ const STAY_SECONDS: f64 = 60.0;
 const MAX_DELAY_SECONDS: u32 = 60 * 60;
 /// Vehicles of lines that report get this long to do so after they leave.
 const REPORT_GRACE_SECONDS: i64 = 120;
+/// Vehicles that report, but not where they are, are lost after this long
+/// without a word. Trains are not: their times change around stations only.
+const LOST_AFTER: SignedDuration = SignedDuration::from_mins(15);
 /// Trips read per query, to let other queries in between.
 const BATCH: usize = 100;
 /// How far from its shape a vehicle's last reported position can be to go
@@ -320,7 +323,9 @@ impl Estimator {
                     vehicle,
                     last,
                     reported_at,
-                } => (vehicle, last, Some(reported_at)),
+                } if now.duration_since(reported_at) < LOST_AFTER => {
+                    (vehicle, last, Some(reported_at))
+                }
                 Tracking::Silent
                     if trip.may_run_silently(realtime, key.1, now)
                         && !known.contains(&trip.running, key.1) =>

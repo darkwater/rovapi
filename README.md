@@ -344,7 +344,8 @@ stops reporting for three minutes, the estimate goes on from there. For NS's
 trains, whose real positions are known, the estimates by live times were about
 400 m off (the median).
 
-Not estimated are trips that only run when booked, copies of a trip that
+Not estimated are buses, trams and metros that reported before but not in the
+last fifteen minutes, trips that only run when booked, copies of a trip that
 another operator has in its timetable too, and trips without reports on lines
 that should report but have not for two weeks. When each line last reported is
 kept in `data/state/lines.json`.
